@@ -1,0 +1,67 @@
+{
+  "name": "depart",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Cantos AI",
+    "url": "https://cantosai.com"
+  },
+  "description": "Depart by Cantos AI - local-first interactive fiction studio and cross-device PWA.",
+  "homepage": "https://cantosai.com",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "depart": "./bin/depart.mjs"
+  },
+  "files": [
+    "bin/",
+    "docs/",
+    "scripts/",
+    "server/",
+    "shared/",
+    "tests/",
+    "web/",
+    "examples/",
+    "config.example.json",
+    "package-lock.json",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
+    "README.md",
+    "SECURITY.md",
+    "!**/*.local.json",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!tests/.cache/**"
+  ],
+  "scripts": {
+    "start": "node server/index.mjs",
+    "depart": "node bin/depart.mjs",
+    "status": "node bin/depart.mjs status",
+    "stop": "node bin/depart.mjs stop",
+    "doctor": "node bin/depart.mjs doctor",
+    "setup": "node bin/depart.mjs setup",
+    "init": "node bin/depart.mjs init",
+    "pair": "node bin/depart.mjs gate pair",
+    "backup": "node bin/depart.mjs backup",
+    "build:release": "node scripts/build_release.mjs",
+    "verify:release": "node scripts/build_release.mjs --verify-only",
+    "lint": "node tests/lint.mjs",
+    "test": "node tests/run_all.mjs",
+    "test:fast": "node tests/run_all.mjs --fast",
+    "test:devices": "node tests/run_all.mjs --devices",
+    "test:e2e": "node tests/run_all.mjs --e2e",
+    "test:story": "node tests/story_test.mjs",
+    "test:live": "node tests/story_test.mjs --live"
+  },
+  "dependencies": {
+    "@agnai/sentencepiece-js": "^1.0.2",
+    "express": "^4.21.2",
+    "sanitize-filename": "^1.6.3"
+  },
+  "devDependencies": {
+    "acorn": "^8.14.0"
+  }
+}

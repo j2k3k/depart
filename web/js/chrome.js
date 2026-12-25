@@ -1,0 +1,389 @@
+/**
+ * Depart PWA Shell Chrome:
+ * DOM element collection, header/banner/panel sync, live turn announcer,
+ * theme/typography appearance sync, and shell control / More-menu bindings.
+ */
+import { applyDocumentTheme, colorSchemeQuery, writeSavedThemePref } from './theme.js';
+import { transactLines } from './persistence.js';
+import { describeRecoveryStatus } from '../../shared/lib/engine-status.js';
+
+const $ = (id) => document.getElementById(id);
+
+export function collectShellElements() {
+    return {
+        app: $('app'), storyScroll: $('storyScroll'), storyList: $('storyList'),
+        turnAnnouncer: $('turnAnnouncer'), emptyState: $('emptyState'), emptySetupBanner: $('emptySetupBanner'),
+        btnLatest: $('btnLatest'), storyTitle: $('storyTitle'), btnUndo: $('btnUndo'), btnRedo: $('btnRedo'),
+        btnLibNew: $('btnLibNew'), btnScene: $('btnScene'), btnTools: $('btnTools'), btnTryKeep: $('btnTryKeep'),
+        tryBar: $('tryBar'), tryTurns: $('tryTurns'), unfinishedTryBanner: $('unfinishedTryBanner'),
+        statusBanner: $('statusBanner'), statusBannerText: $('statusBannerText'), btnStatusStart: $('btnStatusStart'),
+        readProgress: $('readProgress'), readProgressLabel: $('readProgressLabel'), readProgressTime: $('readProgressTime'),
+        moreMenu: $('moreMenu'), menuParentBtn: $('menuParentBtn'), menuDeleteForkBtn: $('menuDeleteForkBtn'),
+        menuAccountBadge: $('menuAccountBadge'), menuGateBtn: $('menuGateBtn'), menuSignOutBtn: $('menuSignOutBtn'),
+        toolsSheet: $('toolsSheet'), sceneSheet: $('sceneSheet'), librarySheet: $('librarySheet'),
+        modalBackdrop: $('modalBackdrop'), gateCover: $('gateCover'),
+        composerEls: {
+            restingBar: $('restingBar'), composer: $('composer'), btnTakeTurn: $('btnTakeTurn'),
+            btnContinue: $('btnContinue'), retryGroup: $('retryGroup'), btnRetry: $('btnRetry'),
+            btnRetryMore: $('btnRetryMore'), retryPopover: $('retryPopover'), btnRetryVersions: $('btnRetryVersions'),
+            btnStop: $('btnStop'), draftDot: $('draftDot'), composerMirror: $('composerMirror'),
+            composerLead: $('composerLead'), composerMirrorText: $('composerMirrorText'), composerTrail: $('composerTrail'),
+            composerFooter: $('composerFooter'), modeTrigger: $('btnModeTrigger'), modeTriggerLabel: $('modeTriggerLabel'),
+            toneToken: $('btnToneToken'), toneTokenLabel: $('toneTokenLabel'), vibeToken: $('btnVibeToken'),
+            vibeTokenLabel: $('vibeTokenLabel'), btnCueExact: $('btnCueExact'), btnSeeNsfw: $('btnSeeNsfw'),
+            btnCloseComposer: $('btnCloseComposer'), composerStrip: $('composerStrip'), btnStripBack: $('btnStripBack'),
+            stripBody: $('composerStripBody'), input: $('composerInput'), btnSend: $('btnSend'),
+        },
+    };
+}
+
+export function createChromeController({
+    els,
+    store,
+    api,
+    onVoiceRate = null,
+    onModelSwitched = null,
+    getDeps = () => ({}),
+}) {
+    let prevGeneratingActive = false;
+    let lastAnnouncedGen = -1;
+    let lastSyncedModelId = '';
+
+    function applyAppearance({ themeOverride = '', persistThemeHint = true } = {}) {
+        const s = store.activeSettings();
+        const pref = themeOverride || s.theme || 'default';
+        applyDocumentTheme(pref, { appEl: els.app });
+        els.app.dataset.font = s.font || 'book';
+        document.documentElement.style.setProperty('--dep-font-scale', String(s.fontScale || 1));
+        if (persistThemeHint && !store.state.session.tryId) writeSavedThemePref(pref);
+        if (s.voiceRate) onVoiceRate?.(s.voiceRate);
+    }
+
+    colorSchemeQuery?.addEventListener?.('change', () => {
+        if ((store.activeSettings().theme || 'default') === 'auto') applyAppearance();
+    });
+
+    function syncSidePanel() {
+        const { ui } = store.state;
+        els.app.classList.toggle('has-side-panel', !!(ui.toolsOpen || ui.sceneOpen));
+        els.app.classList.toggle('has-library', !!ui.libraryOpen);
+        els.toolsSheet.hidden = !ui.toolsOpen;
+        els.sceneSheet.hidden = !ui.sceneOpen;
+        els.librarySheet.hidden = !ui.libraryOpen;
+        els.btnScene?.classList.toggle('is-active', !!ui.sceneOpen);
+        els.btnTools?.classList.toggle('is-active', !!ui.toolsOpen);
+    }
+
+    function syncTurnAnnouncer() {
+        const el = els.turnAnnouncer;
+        if (!el) return;
+        const { session, generating } = store.state;
+        if (lastAnnouncedGen !== session.generation) {
+            lastAnnouncedGen = session.generation;
+            prevGeneratingActive = !!generating.active;
+            el.textContent = '';
+            return;
+        }
+        if (prevGeneratingActive && !generating.active) {
+            const last = store.getMessages().at(-1);
+            const text = last && !last.is_user && !last.is_system ? String(last.mes || '').trim() : '';
+            if (text) {
+                el.textContent = '';
+                el.textContent = text;
+            }
+        }
+        prevGeneratingActive = !!generating.active;
+    }
+
+    function renderHeader() {
+        const { session, generating, ui } = store.state;
+        els.app.dataset.generating = generating.active ? '1' : '0';
+        syncTurnAnnouncer();
+        const meta = session.lines.length ? store.getMeta() : {};
+        const title = meta.title || session.file || 'Depart';
+        els.storyTitle.textContent = title;
+        document.title = (meta.title || session.file) ? `${title} - Depart` : 'Depart';
+
+        const turnBusy = Boolean(generating.active || generating.submitting);
+        els.btnUndo.disabled = turnBusy || !session.undoStack.length;
+        els.btnRedo.disabled = turnBusy || !session.redoStack.length;
+        if (els.btnLibNew) {
+            els.btnLibNew.disabled = !!session.tryId;
+            els.btnLibNew.title = session.tryId ? 'Keep or discard Try first' : '';
+        }
+        syncSidePanel();
+
+        els.tryBar.hidden = !session.tryId;
+        if (els.btnTryKeep) els.btnTryKeep.disabled = turnBusy;
+        if (session.tryId) {
+            const startCount = Number.isInteger(meta.forkOf?.at) ? Math.max(0, meta.forkOf.at + 1) : 0;
+            const turns = store.getMessages()
+                .slice(startCount)
+                .filter(m => m && !m.is_user && !m.is_system && String(m.mes || '').trim().length > 0).length;
+            els.tryTurns.textContent = `${turns} turn${turns === 1 ? '' : 's'}`;
+        }
+
+        const hasOpen = !!(session.avatar && session.file);
+        const isKeptFork = hasOpen && !session.tryId && !!meta.forkOf?.chat;
+        els.menuParentBtn.hidden = !isKeptFork;
+        els.menuDeleteForkBtn.hidden = !isKeptFork;
+        const acct = store.state.account;
+        if (els.menuAccountBadge) {
+            const showBadge = Boolean(api.gateEnabled && acct?.multiAccount && acct?.username);
+            els.menuAccountBadge.hidden = !showBadge;
+            if (showBadge) els.menuAccountBadge.textContent = `Signed in as ${acct.username}`;
+        }
+        els.menuGateBtn.hidden = !api.gateEnabled;
+        els.menuGateBtn.textContent = 'Sign-in & security';
+        if (els.menuSignOutBtn) els.menuSignOutBtn.hidden = !api.gateEnabled;
+        const newMenuBtn = els.moreMenu.querySelector('[data-menu="new"]');
+        if (newMenuBtn) newMenuBtn.disabled = !!session.tryId;
+        const tryBtn = els.moreMenu.querySelector('[data-menu="try"]');
+        const forkBtn = els.moreMenu.querySelector('[data-menu="fork"]');
+        if (tryBtn) tryBtn.hidden = !hasOpen || !!session.tryId;
+        if (forkBtn) forkBtn.hidden = !hasOpen || !!session.tryId;
+
+        els.unfinishedTryBanner.hidden = !hasOpen || !ui.unfinishedTry || !!session.tryId;
+        const hideOfflineOnEmpty = !ui.offlineMessage && ui.recoveryReason === 'offline' && !hasOpen && !ui.engineStarting;
+        const bannerMsg = ui.offlineMessage || (hideOfflineOnEmpty ? '' : (ui.recoveryMessage || ''));
+        els.statusBanner.hidden = !bannerMsg;
+        els.statusBannerText.textContent = bannerMsg;
+        if (els.btnStatusStart) {
+            const showStart = !ui.offlineMessage && ui.recoveryReason === 'offline' && !ui.engineStarting && store.state.account?.isAdmin !== false;
+            els.btnStatusStart.hidden = !showStart;
+            els.btnStatusStart.disabled = Boolean(ui.engineStarting);
+        }
+    }
+
+    let recoveryRecheckTimer = null;
+
+    async function checkRelayRecovery() {
+        if (store.state.account?.isAdmin === false || typeof api?.relayHealth !== 'function') return null;
+        if (recoveryRecheckTimer) {
+            clearTimeout(recoveryRecheckTimer);
+            recoveryRecheckTimer = null;
+        }
+        const health = await api.relayHealth().catch(() => null);
+        const rec = health?.frontDoor?.recovery;
+        if (rec) {
+            const info = describeRecoveryStatus(rec.reason);
+            store.state.ui.recoveryReason = info.reason;
+            if (!store.state.ui.engineStarting) {
+                store.state.ui.recoveryMessage = info.message;
+            }
+            renderHeader();
+            recoveryRecheckTimer = setTimeout(() => {
+                recoveryRecheckTimer = null;
+                void checkRelayRecovery();
+            }, (info.transient || store.state.ui.engineStarting) ? 1500 : 5000);
+            return rec;
+        }
+        if (health?.ok && (store.state.ui.recoveryMessage || store.state.ui.recoveryReason || store.state.ui.engineStarting)) {
+            store.state.ui.recoveryMessage = '';
+            store.state.ui.recoveryReason = '';
+            store.state.ui.engineStarting = false;
+            renderHeader();
+            void getDeps().turnRunner?.refreshModels?.();
+        }
+        return null;
+    }
+
+    function formatSplashModelLabel(raw) {
+        return String(raw || '')
+            .replace(/^koboldcpp\//i, '')
+            .replace(/\.gguf$/i, '')
+            .trim();
+    }
+
+    function syncEmptySetupBanner(st) {
+        const isMember = st.account?.isAdmin === false;
+        const el = els.emptySetupBanner;
+        const noModel = !!(st.models.checked && !st.models.list?.length && !st.models.current && !st.models.loadedName);
+        if (el) el.hidden = isMember || !noModel;
+
+        const setupLink = $('btnEmptySetupLink');
+        const setupSep = $('emptySetupSep');
+        if (setupLink) setupLink.hidden = isMember;
+        if (setupSep) setupSep.hidden = isMember;
+
+        const pill = $('emptyStatusPill');
+        const pillText = $('emptyStatusText');
+        if (pill && pillText) {
+            const activeName = formatSplashModelLabel(st.models.loadedName || st.models.current);
+            if (activeName && !/^protected-model$/i.test(activeName)) {
+                pill.dataset.state = 'ready';
+                pillText.textContent = `Ready · ${activeName}`;
+            } else if (st.models.list?.length) {
+                pill.dataset.state = 'ready';
+                const n = st.models.list.length;
+                pillText.textContent = `Local AI ready · ${n} ${n === 1 ? 'model' : 'models'}`;
+            } else if (!st.models.checked) {
+                pill.dataset.state = 'checking';
+                pillText.textContent = 'Connecting to local AI…';
+            } else {
+                pill.dataset.state = 'offline';
+                pillText.textContent = 'No local AI connected yet';
+            }
+        }
+    }
+
+    syncEmptySetupBanner(store.state);
+
+    store.subscribe(['models', 'account'], (st) => {
+        syncEmptySetupBanner(st);
+        const curId = `${st.models.current || ''}|${st.models.loadedName || ''}`;
+        if (lastSyncedModelId && curId !== lastSyncedModelId) {
+            st.session.lastStoryPromptToken = '';
+            st.session.nameBreakersKey = '';
+            onModelSwitched?.();
+        }
+        lastSyncedModelId = curId;
+    });
+
+    function toggleToolsPanel() {
+        const { composer, tools, turnRunner, painter } = getDeps();
+        composer?.closePopover?.();
+        if (store.state.ui.toolsOpen) {
+            tools?.close?.();
+        } else {
+            tools?.open?.();
+            turnRunner?.refreshModels?.();
+            painter?.refreshImageModels?.().then(() => tools?.render?.({ preserveActiveForm: true, onlyTab: 'ai' }));
+        }
+        renderHeader();
+    }
+
+    function toggleScenePanel() {
+        const { composer, sceneDrawer } = getDeps();
+        composer?.closePopover?.();
+        if (store.state.ui.sceneOpen) sceneDrawer?.close?.();
+        else sceneDrawer?.open?.();
+        renderHeader();
+    }
+
+    function bindShellControls({
+        toast,
+        persistCurrentStory,
+        deleteStoryOrFork,
+        cancelBackgroundWork,
+        openLocalSetup,
+        openWorldPacks,
+        gateUi,
+        onRetryBoot,
+    }) {
+        const { composer, library, voices, sceneDrawer, tools, extras, sessionFlow, renderAll } = getDeps();
+        $('btnStories').addEventListener('click', () => { composer.closePopover?.(); library.open('list'); });
+        $('btnEmptyLibrary').addEventListener('click', () => library.open('list'));
+        $('btnEmptyNew').addEventListener('click', () => library.open('new'));
+        $('btnEmptySetup')?.addEventListener('click', openLocalSetup);
+        $('btnEmptySetupLink')?.addEventListener('click', openLocalSetup);
+        $('btnEmptyAbout')?.addEventListener('click', () => extras.openAboutModal());
+        els.btnLibNew.addEventListener('click', () => {
+            if (store.state.session.tryId) return;
+            store.state.ui.libraryView = 'new';
+            library.render();
+        });
+        $('btnLibPacks')?.addEventListener('click', openWorldPacks);
+        $('btnLibImport').addEventListener('click', () => { store.state.ui.libraryView = 'import'; library.render(); });
+        $('btnCloseLibrary').addEventListener('click', () => library.close());
+        $('btnReadAloud').addEventListener('click', () => voices.readLast());
+        els.btnScene?.addEventListener('click', toggleScenePanel);
+        $('btnCloseScene')?.addEventListener('click', () => { sceneDrawer.close(); renderHeader(); });
+        els.btnTools.addEventListener('click', toggleToolsPanel);
+        $('btnCloseTools').addEventListener('click', () => { tools.close(); renderHeader(); });
+
+        const runHistoryStep = (direction) => async () => {
+            cancelBackgroundWork();
+            await transactLines(store, persistCurrentStory, () => (direction === 'undo' ? store.undo() : store.redo()), {
+                toast,
+                errorMessage: `Could not save ${direction}`,
+                onMutated: renderAll,
+                onRollback: renderAll,
+            });
+        };
+        els.btnUndo.addEventListener('click', runHistoryStep('undo'));
+        els.btnRedo.addEventListener('click', runHistoryStep('redo'));
+
+        els.btnTryKeep.addEventListener('click', sessionFlow.keepCurrentTry);
+        $('btnTryDiscard').addEventListener('click', () => { if (confirm('Discard this Try? Nothing from it will be saved.')) sessionFlow.discardTry(); });
+        $('btnOpenUnfinishedTry').addEventListener('click', () => { if (store.state.ui.unfinishedTry) sessionFlow.openTry(store.state.ui.unfinishedTry); });
+        $('btnDiscardUnfinishedTry').addEventListener('click', () => {
+            if (store.state.ui.unfinishedTry && confirm('Discard this unfinished Try?')) sessionFlow.discardTry(store.state.ui.unfinishedTry);
+        });
+        $('btnStatusStart')?.addEventListener('click', async () => {
+            if (store.state.ui.engineStarting || typeof api.startLocalEngine !== 'function') return;
+            store.state.ui.engineStarting = true;
+            store.state.ui.recoveryMessage = 'Starting your local Story AI (usually 15–60s on first launch)…';
+            renderHeader();
+            try {
+                const r = await api.startLocalEngine();
+                if (r?.alreadyRunning) {
+                    store.state.ui.engineStarting = false;
+                    await checkRelayRecovery();
+                    return;
+                }
+                void checkRelayRecovery();
+            } catch (err) {
+                store.state.ui.engineStarting = false;
+                if (err?.code === 'account-changed') return;
+                if (err?.status === 400) {
+                    toast(err.message || 'Finish Local AI Setup first.', 'info', 4500);
+                    openLocalSetup();
+                } else {
+                    toast(err?.message || 'Could not start local Story AI.', 'error', 5000);
+                }
+                void checkRelayRecovery();
+            }
+        });
+        $('btnStatusRetry').addEventListener('click', () => {
+            store.state.ui.offlineMessage = '';
+            store.state.ui.recoveryMessage = '';
+            store.state.ui.recoveryReason = '';
+            store.state.ui.engineStarting = false;
+            onRetryBoot?.();
+        });
+
+        return function handleMenuAction(action) {
+            if (action === 'new') { if (!store.state.session.tryId) library.open('new'); }
+            else if (action === 'try') sessionFlow.startTry();
+            else if (action === 'fork') sessionFlow.forkStoryHere();
+            else if (action === 'parent') {
+                const p = store.getMeta().forkOf?.chat;
+                if (p) sessionFlow.openStory(store.state.session.avatar, p);
+            } else if (action === 'delete-fork') {
+                if (confirm('Delete this fork permanently?')) {
+                    const { avatar, file } = store.state.session;
+                    void deleteStoryOrFork({
+                        avatar, file, isFork: true,
+                        openParentAfter: store.getMeta().forkOf?.chat || '',
+                        successMessage: 'Fork deleted',
+                    });
+                }
+            } else if (action === 'scene') { sceneDrawer.open(); renderHeader(); }
+            else if (action === 'listen') voices.readLast();
+            else if (action === 'find') { composer.closePopover?.(); extras.openStoryFinder($('btnMore')); }
+            else if (action === 'share') extras.openShareModal();
+            else if (action === 'debug') extras.openDebugModal();
+            else if (action === 'gate') location.href = '/__gate/settings';
+            else if (action === 'signout') { void gateUi.signOut(); }
+            else if (action === 'guide') location.href = '/guide';
+            else if (action === 'help') location.href = '/help';
+            else if (action === 'about') extras.openAboutModal();
+            else if (action === 'reload') {
+                cancelBackgroundWork();
+                extras.clearSession();
+                location.replace(`/?reconnect=1&r=${Date.now()}`);
+            }
+        };
+    }
+
+    return {
+        applyAppearance,
+        syncSidePanel,
+        renderHeader,
+        checkRelayRecovery,
+        toggleToolsPanel,
+        toggleScenePanel,
+        bindShellControls,
+    };
+}

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en" class="dep-about-html">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Depart">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#030914">
+<link rel="manifest" href="/manifest.json?v=3">
+<link rel="icon" href="/favicon.ico?v=2" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=2">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
+<title>About - Depart</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="modulepreload" href="/js/theme.js">
+</head>
+<body class="dep-about-body">
+  <div class="dep-about-shell">
+    <nav class="dep-about-nav" aria-label="About navigation">
+      <a class="dep-btn dep-btn-sm dep-about-back" href="/">&lt;- Back to Depart</a>
+      <a class="dep-about-maker" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">cantosai.com</a>
+    </nav>
+
+    <main class="dep-about-main">
+      <header class="dep-about-hero">
+        <img class="dep-brand-mark dep-about-mark" src="/icons/icon.svg?v=2" alt="Depart logo" width="84" height="84">
+        <div class="dep-about-eyebrow">Cantos AI</div>
+        <h1 class="dep-about-title">Depart</h1>
+        <p class="dep-about-lead">An interactive fiction studio for living stories — combining expressive play modes, cast narration, scene painting, and modular worlds on your own hardware.</p>
+        <div class="dep-about-meta">
+          <span class="dep-chip" id="aboutVersion">v0.1.0</span>
+          <span class="dep-chip">Interactive Fiction</span>
+          <span class="dep-chip">Voice &amp; Art</span>
+          <span class="dep-chip">Local-First</span>
+        </div>
+      </header>
+
+      <section class="dep-about-grid" aria-label="Highlights">
+        <article class="dep-card dep-about-card">
+          <h2>Expressive Storytelling</h2>
+          <p>Act with <strong>Do</strong>, speak with delivery tones and scene vibes in <strong>Say</strong>, steer or write verbatim prose with <strong>Cue</strong>, or tap <strong>Continue</strong>. Undo, redo, retry with notes, and branch into alternate <strong>Tries</strong> whenever you want to explore another path.</p>
+        </article>
+
+        <article class="dep-card dep-about-card">
+          <h2>Living Worlds &amp; Story Cards</h2>
+          <p>Keep characters, locations, and lore consistent with <strong>Story Cards</strong>, automatic story memory, and timeline forks. Bundle scenarios, cards, narrator styles, and cast rules into portable <strong>World Packs</strong> for any universe.</p>
+        </article>
+
+        <article class="dep-card dep-about-card">
+          <h2>Full-Cast Read Aloud</h2>
+          <p>Hear every passage performed aloud with automatic speaker casting, character-specific voices, and emotional delivery cues. Audition, direct, and attach custom voices to any character in <strong>Voice Studio</strong>.</p>
+        </article>
+
+        <article class="dep-card dep-about-card">
+          <h2>Scene Painting &amp; Portraits</h2>
+          <p>Illustrate key moments inline with <strong>See</strong> mode and paint portraits for your cast and Story Cards, with style presets, reference consistency, and selectable local image models.</p>
+        </article>
+
+        <article class="dep-card dep-about-card">
+          <h2>Your Models, Any Device</h2>
+          <p>Connects to <strong>KoboldCpp</strong>, <strong>Ollama</strong>, <strong>LM Studio</strong>, or <strong>llama-server</strong> through a graphical step-by-step Setup &amp; Help walkthrough (skip any optional feature you don't need). Install as a responsive mobile or desktop web app while keeping your library local.</p>
+        </article>
+
+        <article class="dep-card dep-about-card">
+          <h2>Built for Any Screen &amp; Private Access</h2>
+          <p>Read comfortably with 5 curated themes, adjustable book typography, and live cross-device sync. Share your host over Tailscale HTTPS with Passkeys, Face ID, or passwords and isolated per-account libraries.</p>
+        </article>
+      </section>
+
+      <div class="dep-about-cta">
+        <a class="dep-btn dep-btn-primary dep-about-cta-btn" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Visit cantosai.com -&gt;</a>
+        <a class="dep-btn dep-about-cta-btn" href="/guide">User Guide</a>
+        <a class="dep-btn dep-about-cta-btn" href="/help">Setup &amp; Help</a>
+        <a class="dep-btn dep-about-cta-btn" href="/">Return to Depart</a>
+      </div>
+    </main>
+
+    <footer class="dep-about-footer">
+      <span>Depart by <a class="dep-inline-link" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Cantos AI</a></span>
+      <span aria-hidden="true">|</span>
+      <span id="aboutFooterVer">v0.1.0</span>
+    </footer>
+  </div>
+  <script type="module" src="/js/about.js"></script>
+</body>
+</html>

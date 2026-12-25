@@ -1,0 +1,35 @@
+/*{{GATE_CLIENT_THEME_CSS}}*/
+/*{{GATE_CORE_CSS}}*/
+.dgate_badge{display:inline-flex;align-self:center;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;background:var(--dg-sec-bg);border:1px solid var(--dg-sec-border);font-size:13px;color:var(--dg-text)}
+.dgate_secondary{background:var(--dg-sec-bg);color:var(--dg-sec-text);border-color:var(--dg-sec-border)}
+.dgate_secondary:active{background:var(--dg-sec-active)}
+.dgate_link{background:none;color:var(--dg-link)}
+.dgate_link:active{background:var(--dg-sec-bg)}
+.dgate form{display:flex;flex-direction:column;gap:12px;margin:0}
+.dgate_input{appearance:none;width:100%;min-height:46px;border-radius:10px;border:1px solid var(--dg-select-border);background:var(--dg-select-bg);color:var(--dg-text);font:600 17px/1.35 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;letter-spacing:.08em;text-align:center;text-transform:uppercase;padding:10px 14px}
+.dgate_input::placeholder{color:var(--dg-muted);opacity:.55;font-weight:400}
+.dgate_text_input{appearance:none;width:100%;min-height:46px;border-radius:10px;border:1px solid var(--dg-select-border);background:var(--dg-select-bg);color:var(--dg-text);font:400 16px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:left;padding:10px 14px}
+.dgate_text_input::placeholder{color:var(--dg-muted);opacity:.6}
+.dgate_text_input[aria-invalid="true"],.dgate_input[aria-invalid="true"]{border-color:var(--dg-err)}
+.dgate_pw_wrap{display:flex;align-items:stretch;gap:8px}
+.dgate_pw_wrap .dgate_text_input{flex:1;min-width:0}
+.dgate_pw_toggle{width:auto;min-width:66px;min-height:46px;padding:0 12px;flex:none;font-size:14px}
+.dgate_code{display:inline-block;padding:2px 7px;border-radius:6px;background:var(--dg-sec-bg);border:1px solid var(--dg-sec-border);font:500 13px/1.4 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;color:var(--dg-text)}
+.dgate_hint{font-size:13px;color:var(--dg-muted);margin:0;text-align:left}
+.dgate_hint.center{text-align:center}
+.dgate_warn{padding:10px 12px;border-radius:10px;border:1px solid var(--dg-sec-border);background:var(--dg-sec-bg);font-size:14px;color:var(--dg-text);text-align:left;display:flex;flex-direction:column;gap:8px}
+.dgate_panel{display:flex;flex-direction:column;gap:12px;padding:14px;border-radius:12px;background:var(--dg-sec-bg);border:1px solid var(--dg-sec-border);text-align:left}
+.dgate_panel[hidden]{display:none}
+.dgate_list{list-style:none;margin:0;padding:0;text-align:left}
+.dgate_list li{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--dg-rule);padding:10px 0}
+.dgate_list .dgate_meta{flex:1;min-width:0;font-size:15px}
+.dgate_list small{display:block;color:var(--dg-muted);font-size:13px}
+.dgate_list .dgate_btn{width:auto;min-height:44px;padding:8px 12px;font-size:14px;color:var(--dg-err)}
+.dgate_field{display:flex;flex-direction:column;gap:6px;text-align:left}
+.dgate_field label{font-size:14px;color:var(--dg-muted)}
+.dgate select{appearance:none;-webkit-appearance:none;width:100%;min-width:0;min-height:46px;border-radius:10px;border:1px solid var(--dg-select-border);
+  background-color:var(--dg-select-bg);background-image:var(--dg-chevron);background-repeat:no-repeat;background-position:right 14px center;
+  color:var(--dg-text);font:inherit;padding:10px 36px 10px 12px;text-overflow:ellipsis}
+.dgate select option{background:var(--dg-select-bg);color:var(--dg-text)}
+.dgate_rule{height:1px;background:var(--dg-rule);margin:4px 0}
+.dgate_sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}

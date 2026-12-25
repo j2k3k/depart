@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Silky zero-banding Cantos midnight-navy sky & room backdrop -->
+    <linearGradient id="bgSky" x1="512" y1="0" x2="512" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#030814"/>
+      <stop offset="44%" stop-color="#061227"/>
+      <stop offset="76%" stop-color="#0B1C3C"/>
+      <stop offset="100%" stop-color="#040B1A"/>
+    </linearGradient>
+
+    <!-- Subtle warm ambient halo radiating softly behind the doorway -->
+    <radialGradient id="ambientHalo" cx="536" cy="530" r="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E3BC6A" stop-opacity="0.17"/>
+      <stop offset="42%" stop-color="#1A3260" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#030814" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous parchment-to-candlelight doorway interior -->
+    <radialGradient id="portalGlow" cx="578" cy="510" r="375" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF7"/>
+      <stop offset="30%" stop-color="#FBF6E7"/>
+      <stop offset="68%" stop-color="#F1D698"/>
+      <stop offset="100%" stop-color="#D7A955"/>
+    </radialGradient>
+
+    <!-- Soft top vault warmth inside the inner arch -->
+    <linearGradient id="vaultShade" x1="512" y1="215" x2="512" y2="385" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B88636" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#B88636" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Continuous seamless floor gradient from inside room (y=720) smoothly fading into midnight floor (y=968) -->
+    <linearGradient id="continuousFloorLight" x1="570" y1="720" x2="538" y2="968" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D5A652"/>
+      <stop offset="22%" stop-color="#EBC97C"/>
+      <stop offset="40%" stop-color="#F5DFAA"/>
+      <stop offset="56%" stop-color="#D8AF5E" stop-opacity="0.72"/>
+      <stop offset="78%" stop-color="#6F5E42" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#071226" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Soft diffused outer floor glow melting seamlessly before polygon edge -->
+    <linearGradient id="softFloorGlow" x1="556" y1="755" x2="528" y2="985" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7E3B4" stop-opacity="0.58"/>
+      <stop offset="40%" stop-color="#D2A757" stop-opacity="0.34"/>
+      <stop offset="75%" stop-color="#4A453F" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#040B1A" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle penumbra under the swung-open door shadow -->
+    <linearGradient id="doorShadowSpill" x1="418" y1="780" x2="215" y2="965" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A88950" stop-opacity="0.18"/>
+      <stop offset="52%" stop-color="#2E3F62" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#040B1A" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Burnished theatre-gold metallic gradient for the classical archway -->
+    <linearGradient id="goldFrame" x1="276" y1="145" x2="748" y2="835" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFBC6D"/>
+      <stop offset="26%" stop-color="#F2D791"/>
+      <stop offset="54%" stop-color="#C9A14A"/>
+      <stop offset="82%" stop-color="#E5C172"/>
+      <stop offset="100%" stop-color="#A88034"/>
+    </linearGradient>
+
+    <!-- Warm golden rim light along the open door edge -->
+    <linearGradient id="doorEdgeGold" x1="556" y1="252" x2="556" y2="770" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0BD6E"/>
+      <stop offset="46%" stop-color="#F8E3A8"/>
+      <stop offset="100%" stop-color="#CEA44D"/>
+    </linearGradient>
+
+    <!-- Deep midnight-navy open door panel with subtle warm bounce near right edge -->
+    <linearGradient id="doorPanel" x1="338" y1="510" x2="558" y2="530" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#051025"/>
+      <stop offset="70%" stop-color="#091A3B"/>
+      <stop offset="100%" stop-color="#112752"/>
+    </linearGradient>
+
+    <!-- Deep recessed arch jamb fill -->
+    <linearGradient id="jambFill" x1="280" y1="500" x2="744" y2="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#051025"/>
+      <stop offset="50%" stop-color="#081633"/>
+      <stop offset="100%" stop-color="#051025"/>
+    </linearGradient>
+
+    <!-- Clip strictly inside the glowing inner archway (r=174 around 512,398) -->
+    <clipPath id="innerPortalClip">
+      <path d="M 338 814 L 338 398 A 174 174 0 0 1 686 398 L 686 814 Z"/>
+    </clipPath>
+
+    <filter id="softBloom" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <filter id="beamSoft" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+  </defs>
+
+  <!-- 1. Full-bleed silky midnight-navy background -->
+  <rect width="1024" height="1024" fill="url(#bgSky)"/>
+  <rect width="1024" height="1024" fill="url(#ambientHalo)"/>
+
+  <!-- 2. Soft outer halo bloom behind the glowing doorway -->
+  <ellipse cx="566" cy="515" rx="195" ry="265" fill="#F2D48D" opacity="0.16" filter="url(#softBloom)"/>
+
+  <!-- 3. Soft diffused penumbra & main floor light spill (fades to 0% well inside canvas — zero cutoff line!) -->
+  <polygon points="338,814 558,762 276,996 135,980" fill="url(#doorShadowSpill)" filter="url(#beamSoft)"/>
+  <polygon points="558,762 686,814 855,1016 250,1016" fill="url(#softFloorGlow)" filter="url(#beamSoft)"/>
+
+  <!-- 4. Symmetrical dark archway jamb body (outer r=232, inner r=174, center 512,398) -->
+  <path d="M 280 824 L 280 398 A 232 232 0 0 1 744 398 L 744 824 L 686 814 L 686 398 A 174 174 0 0 0 338 398 L 338 814 Z"
+        fill="url(#jambFill)"/>
+
+  <!-- 5. Glowing doorway interior wall (terminates cleanly at interior floor line y=722 — zero peek under door!) -->
+  <g clip-path="url(#innerPortalClip)">
+    <rect x="334" y="216" width="356" height="508" fill="url(#portalGlow)"/>
+    <rect x="334" y="216" width="356" height="175" fill="url(#vaultShade)"/>
+  </g>
+
+  <!-- 6. ONE seamless continuous lit floor plane from inside room (y=722) through threshold out onto the dark floor! -->
+  <!-- Left edge follows the exact shadow ray from the open door's bottom-right corner (558,762) out to (272,1010) -->
+  <polygon points="558,722 686,722 686,814 832,1010 272,1010 558,762"
+           fill="url(#continuousFloorLight)"/>
+  <!-- Subtle interior back-wall / floor crease -->
+  <line x1="558" y1="722" x2="686" y2="722" stroke="#B88A38" stroke-opacity="0.34" stroke-width="2.5"/>
+
+  <!-- 7. Open midnight-navy arched door swung gracefully inward on the left hinge (clipped inside inner arch) -->
+  <g clip-path="url(#innerPortalClip)">
+    <!-- Perspective arched door panel -->
+    <path d="M 338 814 L 338 398 C 338 280, 411 244, 467 254 C 524 264, 558 325, 558 412 L 558 762 Z"
+          fill="url(#doorPanel)"/>
+    <!-- Crisp burnished-gold rim highlight along the open door -->
+    <path d="M 338 814 L 338 398 C 338 280, 411 244, 467 254 C 524 264, 558 325, 558 412 L 558 762 Z"
+          fill="none" stroke="url(#doorEdgeGold)" stroke-width="9.5" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 8. Mathematically symmetrical burnished-gold concentric archway (uniform 29px step: r=232, 203, 174) -->
+  <path d="M 280 824 L 280 398 A 232 232 0 0 1 744 398 L 744 824"
+        fill="none" stroke="url(#goldFrame)" stroke-width="11.5" stroke-linecap="square" stroke-linejoin="miter"/>
+
+  <path d="M 309 824 L 309 398 A 203 203 0 0 1 715 398 L 715 824"
+        fill="none" stroke="url(#goldFrame)" stroke-width="9.5" stroke-linecap="square" stroke-linejoin="miter"/>
+
+  <path d="M 338 814 L 338 398 A 174 174 0 0 1 686 398 L 686 814"
+        fill="none" stroke="url(#goldFrame)" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Identically symmetrical left & right classical threshold jamb bases -->
+  <polyline points="280,824 309,824 338,814"
+            fill="none" stroke="url(#goldFrame)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="744,824 715,824 686,814"
+            fill="none" stroke="url(#goldFrame)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

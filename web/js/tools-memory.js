@@ -1,0 +1,85 @@
+/**
+ * Story Tools — Tab 3: Memory (Continuity Worker, Summary, World State Facts).
+ */
+import { escapeHtml } from '../../shared/lib/text.js';
+import { WINDOW_PRESETS } from '../../shared/prompt-presets.mjs';
+import { bindSettingControls } from './tools.js';
+
+export function renderMemoryTab(ctx) {
+    const { bodyEl, store, continuity, onSaveSettings } = ctx;
+    const s = store.activeSettings();
+    const meta = store.getMeta();
+    const memories = Array.isArray(meta.memories) ? meta.memories : [];
+    const total = store.getMessages().length;
+    const pending = continuity ? continuity.pendingMemoryCount() : 0;
+    const busy = !!continuity?.memoryBusy;
+    const rerender = () => renderMemoryTab(ctx);
+
+    bodyEl.innerHTML = `
+        <div class="dep-card">
+            <div class="dep-card-row">
+                <strong>Story Window</strong>
+                <span class="dep-mono dep-muted">${total} passages</span>
+            </div>
+            <div class="dep-row-wrap">
+                ${Object.entries(WINDOW_PRESETS).map(([k, v]) => `
+                    <button type="button" class="dep-chip ${s.windowPreset === k ? 'is-active' : ''}" data-win="${k}">${v.label} (${Math.round(v.tokens / 1024)}k)</button>
+                `).join('')}
+            </div>
+        </div>
+
+        <div class="dep-card">
+            <div class="dep-card-row">
+                <strong>Memory &amp; Continuity</strong>
+                <span id="memPendingStatus" class="dep-muted">${pending ? `${pending} block${pending === 1 ? '' : 's'} pending` : 'Up to date'}</span>
+            </div>
+            ${busy ? `<div id="memProgressLine" class="dep-muted" style="color:var(--dep-accent);">${escapeHtml(continuity.memoryProgress || 'Working…')}</div>` : ''}
+            <div class="dep-row-wrap">
+                <button id="btnCatchUpMem" type="button" class="dep-chip dep-chip-accent" ${busy || store.state.generating.active ? 'disabled' : ''}>Catch up memories${pending ? ` (${pending})` : ''}</button>
+                <button id="btnUpdateSum" type="button" class="dep-chip" ${busy || store.state.generating.active ? 'disabled' : ''}>Update summary</button>
+                <button id="btnRebuildMem" type="button" class="dep-chip dep-chip-danger" ${busy || store.state.generating.active ? 'disabled' : ''}>Rebuild</button>
+            </div>
+        </div>
+
+        <div id="factsEditorSlot"></div>
+
+        <label class="dep-toggle-row"><span>Memory system</span><input type="checkbox" data-set="memoryEnabled" ${s.memoryEnabled !== false ? 'checked' : ''} /></label>
+        <label class="dep-toggle-row"><span>Steady window (KV cache pinning)</span><input type="checkbox" data-set="steadyWindow" ${s.steadyWindow !== false ? 'checked' : ''} /></label>
+        <label class="dep-toggle-row"><span>4K extra story buffer (32k+ models)</span><input type="checkbox" data-set="storyBuffer" ${s.storyBuffer !== false ? 'checked' : ''} /></label>
+        <label class="dep-toggle-row"><span>Place Story Cards near the scene</span><input type="checkbox" data-set="stableCards" ${s.stableCards !== false ? 'checked' : ''} /></label>
+
+        <div class="dep-card">
+            <strong>Memory Bank (${memories.length})</strong>
+            ${memories.length ? memories.slice(-12).reverse().map(m => `
+                <div style="padding:8px 0; border-top:1px solid var(--dep-border);">
+                    <div class="dep-card-row">
+                        <span class="dep-muted dep-text-2xs">${m.title ? `<strong style="color:var(--dep-text);">${escapeHtml(m.title)}</strong> &middot; ` : ''}Passages ${(m.from ?? 0) + 1}–${(m.to ?? 0) + 1}${m.manual ? ' · edited' : ''}${m.dirty ? ' · outdated' : ''}</span>
+                        <button type="button" class="dep-chip" data-edit-mem="${escapeHtml(m.id || '')}">Edit</button>
+                    </div>
+                    <div style="font-size:13px; margin-top:3px;">${escapeHtml(m.text || '(Empty)')}</div>
+                </div>`).join('') : '<div class="dep-muted">No archived memory blocks yet.</div>'}
+        </div>`;
+
+    (ctx.bindSettingControls || bindSettingControls)(bodyEl, {
+        store,
+        onSaveSettings,
+        rerender,
+        controls: [
+            { sel: '[data-win]', kind: 'chip', attr: 'win', key: 'windowPreset', rerender: true },
+            { sel: '[data-set]', kind: 'toggle', attr: 'set' },
+        ],
+    });
+    bodyEl.querySelector('#btnCatchUpMem').addEventListener('click', () => continuity?.catchUpMemories());
+    bodyEl.querySelector('#btnUpdateSum').addEventListener('click', () => continuity?.updateStorySummary());
+    bodyEl.querySelector('#btnRebuildMem').addEventListener('click', () => continuity?.rebuildAllMemories());
+    bodyEl.querySelectorAll('[data-edit-mem]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const mem = memories.find(m => m.id === btn.dataset.editMem);
+            if (!mem) return;
+            const next = globalThis.prompt?.('Edit memory block:', mem.text || '');
+            if (next !== null && next.trim()) await continuity?.editMemoryBlock(mem.id, next);
+        });
+    });
+
+    continuity?.renderFactsEditor(bodyEl.querySelector('#factsEditorSlot'));
+}

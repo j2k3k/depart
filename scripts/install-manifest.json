@@ -1,0 +1,121 @@
+{
+  "repoUrl": "https://github.com/j2k3k/depart",
+  "appDirs": [
+    "bin",
+    "docs",
+    "examples",
+    "scripts",
+    "server",
+    "shared",
+    "tests",
+    "web"
+  ],
+  "appFiles": [
+    "package.json",
+    "package-lock.json",
+    "config.example.json",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
+    ".gitignore"
+  ],
+  "generatedFiles": [
+    ".depart.pid.json",
+    ".depart-install.json",
+    "Uninstall_Depart.bat",
+    "Uninstall_Depart.command",
+    "Uninstall_Depart.sh"
+  ],
+  "generatedDirPrefixes": [
+    ".depart-update-tmp-"
+  ],
+  "execScripts": [
+    "bin/depart.mjs",
+    "scripts/install.sh",
+    "scripts/uninstall.sh",
+    "scripts/Start_Depart.command",
+    "scripts/Start_Depart.sh",
+    "scripts/Backup_Depart.command",
+    "scripts/Backup_Depart.sh"
+  ],
+  "koboldBinaries": {
+    "win32": [
+      "koboldcpp.exe",
+      "koboldcpp_cu13.exe",
+      "koboldcpp_cu12.exe",
+      "koboldcpp-nocuda.exe",
+      "koboldcpp_nocuda.exe",
+      "koboldcpp_rocm.exe",
+      "koboldcpp-oldpc.exe",
+      "koboldcpp_oldcpu.exe"
+    ],
+    "darwin": {
+      "arm64": [
+        "koboldcpp-mac-arm64",
+        "koboldcpp"
+      ],
+      "x64": [
+        "koboldcpp-mac-x64",
+        "koboldcpp"
+      ]
+    },
+    "linux": {
+      "arm64": [
+        "koboldcpp-linux-arm64",
+        "koboldcpp"
+      ],
+      "x64": [
+        "koboldcpp-linux-x64",
+        "koboldcpp-linux-x64-cuda1210",
+        "koboldcpp-linux-x64-nocuda",
+        "koboldcpp"
+      ]
+    },
+    "posix": [
+      "koboldcpp",
+      "koboldcpp-mac-arm64",
+      "koboldcpp-mac-x64",
+      "koboldcpp-linux-x64",
+      "koboldcpp-linux-x64-nocuda",
+      "koboldcpp-linux-x64-cuda1210",
+      "koboldcpp-linux-arm64"
+    ],
+    "downloadAssets": {
+      "darwin": {
+        "arm64": [
+          "koboldcpp-mac-arm64"
+        ],
+        "x64": [
+          "koboldcpp-mac-x64"
+        ]
+      },
+      "win32": {
+        "nvidia": [
+          "koboldcpp.exe",
+          "koboldcpp_cu12.exe",
+          "koboldcpp-nocuda.exe"
+        ],
+        "default": [
+          "koboldcpp-nocuda.exe",
+          "koboldcpp.exe"
+        ]
+      },
+      "linux": {
+        "arm64": [
+          "koboldcpp-linux-arm64"
+        ],
+        "x64": {
+          "nvidia": [
+            "koboldcpp-linux-x64",
+            "koboldcpp-linux-x64-nocuda"
+          ],
+          "default": [
+            "koboldcpp-linux-x64-nocuda",
+            "koboldcpp-linux-x64"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1, interactive-widget=resizes-content">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Depart">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#030914">
+<link rel="manifest" href="/manifest.json?v=3">
+<link rel="icon" href="/favicon.ico?v=2" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=2">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
+<title>Depart</title>
+<style>
+html{background:#030914;color:#fbf7ec;color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+body{margin:0}
+.dep-app{display:none}
+.dep-reload-fallback{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:24px;text-align:center}
+.dep-reload-fallback p{margin:0;color:rgba(251,247,236,.72);font-size:15px}
+.dep-reload-fallback a{color:#e3bc6a;border:1px solid rgba(227,188,106,.48);background:rgba(201,161,74,.14);padding:12px 22px;border-radius:999px;text-decoration:none;font:600 15px/1 -apple-system,BlinkMacSystemFont,sans-serif}
+</style>
+<link rel="stylesheet" href="/style.css">
+<link rel="modulepreload" href="/js/app.js">
+<link rel="modulepreload" href="/js/api.js">
+<link rel="modulepreload" href="/js/store.js">
+<link rel="modulepreload" href="/js/html.js">
+<link rel="modulepreload" href="/js/viewport.js">
+<link rel="modulepreload" href="/js/render.js">
+<link rel="modulepreload" href="/js/composer.js">
+<link rel="modulepreload" href="/js/stream.js">
+</head>
+<body>
+<div class="dep-reload-fallback" role="status"><p>Depart couldn’t finish loading.</p><a href="/?reconnect=1">Reload Depart</a></div>
+<div id="app" class="dep-app" data-font="book">
+
+  <!-- ROW 1: Fixed-height top header (always visible, never pushed off-screen) -->
+  <header id="depHeader" class="dep-header">
+    <div class="dep-header-row">
+      <button id="btnStories" class="dep-title-pill" type="button" aria-label="Open Stories">
+        <svg class="dep-ico dep-ico-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+        </svg>
+        <span id="storyTitle" class="dep-title-text">Depart</span>
+      </button>
+
+      <div class="dep-header-actions">
+        <button id="btnReadAloud" class="dep-roundbtn" type="button" title="Read last passage" aria-label="Read last passage">
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        </button>
+        <button id="btnUndo" class="dep-roundbtn" type="button" title="Undo" aria-label="Undo" disabled>
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+        </button>
+        <button id="btnRedo" class="dep-roundbtn" type="button" title="Redo" aria-label="Redo" disabled>
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>
+        </button>
+        <button id="btnScene" class="dep-roundbtn dep-wide-only" type="button" title="Scene &amp; Chapters" aria-label="Scene and Chapters">
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+        </button>
+        <button id="btnTools" class="dep-roundbtn" type="button" title="Story Tools" aria-label="Story Tools">
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+        </button>
+        <button id="btnMore" class="dep-roundbtn" type="button" title="More" aria-label="More options" aria-expanded="false">
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Try bar (visible only inside an active Try — clean "Try" label) -->
+    <div id="tryBar" class="dep-try-bar" hidden>
+      <div class="dep-try-meta">
+        <span class="dep-try-dot" aria-hidden="true"></span>
+        <strong class="dep-try-label">Try</strong>
+        <span id="tryTurns" class="dep-try-count">0 turns</span>
+      </div>
+      <div class="dep-try-actions">
+        <button id="btnTryKeep" class="dep-chip dep-chip-accent" type="button">Save as fork</button>
+        <button id="btnTryDiscard" class="dep-chip dep-chip-danger" type="button">Discard</button>
+      </div>
+    </div>
+
+    <!-- Unfinished Try recovery banner (on parent story) -->
+    <div id="unfinishedTryBanner" class="dep-banner" hidden>
+      <span>You have an unfinished Try for this story.</span>
+      <div class="dep-banner-actions">
+        <button id="btnOpenUnfinishedTry" class="dep-chip dep-chip-accent" type="button">Open</button>
+        <button id="btnDiscardUnfinishedTry" class="dep-chip dep-chip-danger" type="button">Discard</button>
+      </div>
+    </div>
+
+    <!-- Offline / Status banner -->
+    <div id="statusBanner" class="dep-banner dep-banner-warn" hidden>
+      <span id="statusBannerText"></span>
+      <div class="dep-banner-actions">
+        <button id="btnStatusStart" class="dep-chip dep-chip-accent dep-no-shrink" type="button" hidden>Start Story AI</button>
+        <button id="btnStatusRetry" class="dep-chip dep-no-shrink" type="button">Retry</button>
+      </div>
+    </div>
+
+    <!-- Reading progress bar (shows elapsed time while model reads/thinks) -->
+    <div id="readProgress" class="dep-progress" hidden>
+      <span id="readProgressLabel">Reading…</span>
+      <span id="readProgressTime" class="dep-mono">0.0s</span>
+    </div>
+
+    <!-- Painting progress banner -->
+    <div id="paintBanner" class="dep-banner" hidden>
+      <span id="paintBannerText">Painting…</span>
+      <button id="btnCancelPaint" class="dep-chip dep-chip-danger" type="button">Cancel</button>
+    </div>
+  </header>
+
+  <!-- More dropdown menu -->
+  <div id="moreMenu" class="dep-popover-menu" role="menu" hidden>
+    <button class="dep-menu-item" type="button" data-menu="new">New story</button>
+    <button class="dep-menu-item" type="button" data-menu="try">Start a Try</button>
+    <button class="dep-menu-item" type="button" data-menu="fork">Fork story here</button>
+    <button class="dep-menu-item" type="button" data-menu="parent" id="menuParentBtn" hidden>Back to original</button>
+    <button class="dep-menu-item" type="button" data-menu="delete-fork" id="menuDeleteForkBtn" hidden>Delete this fork</button>
+    <div class="dep-menu-rule"></div>
+    <button class="dep-menu-item" type="button" data-menu="scene">Scene &amp; Chapters</button>
+    <button class="dep-menu-item" type="button" data-menu="listen">Read last passage</button>
+    <button class="dep-menu-item" type="button" data-menu="find">Find in story…</button>
+    <button class="dep-menu-item" type="button" data-menu="share">Share / Export .txt</button>
+    <div class="dep-menu-rule"></div>
+    <button class="dep-menu-item" type="button" data-menu="debug">Debug &amp; Status</button>
+    <div class="dep-menu-account" id="menuAccountBadge" hidden></div>
+    <button class="dep-menu-item" type="button" data-menu="gate" id="menuGateBtn" hidden>Sign-in &amp; security</button>
+    <button class="dep-menu-item" type="button" data-menu="signout" id="menuSignOutBtn" hidden>Sign out</button>
+    <button class="dep-menu-item" type="button" data-menu="guide">User Guide</button>
+    <button class="dep-menu-item" type="button" data-menu="help">Setup &amp; Help</button>
+    <button class="dep-menu-item" type="button" data-menu="about">About Depart</button>
+    <button class="dep-menu-item" type="button" data-menu="reload">Reload app</button>
+  </div>
+
+  <!-- ROW 2: Independent scrolling story view (flex: 1; min-height: 0; overflow-y: auto) -->
+  <main id="storyScroll" class="dep-story-scroll" tabindex="-1">
+    <div class="dep-story-inner">
+      <div id="storyList" class="dep-story-list"></div>
+      <div id="turnAnnouncer" class="dep-sr-only" aria-live="polite" aria-atomic="true"></div>
+      <div id="emptyState" class="dep-empty dep-splash" hidden>
+        <div class="dep-splash-card">
+          <div class="dep-splash-emblem" aria-hidden="true">
+            <img class="dep-brand-mark dep-splash-mark" src="/icons/icon.svg?v=2" alt="" width="76" height="76">
+          </div>
+
+          <div id="emptyStatusPill" class="dep-splash-status" data-state="checking" role="status" aria-live="polite">
+            <span class="dep-splash-dot" aria-hidden="true"></span>
+            <span id="emptyStatusText">Connecting to local AI…</span>
+          </div>
+
+          <h1 class="dep-splash-title">Step into a living story</h1>
+          <p class="dep-splash-lead">Write, direct, listen, and illustrate interactive worlds — running privately on your own hardware.</p>
+
+          <div class="dep-empty-actions dep-splash-actions">
+            <button id="btnEmptyNew" class="dep-btn dep-btn-primary dep-splash-cta" type="button">
+              <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+              <span>New story</span>
+            </button>
+            <button id="btnEmptyLibrary" class="dep-btn dep-splash-secondary" type="button">
+              <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span>Open Stories</span>
+            </button>
+          </div>
+
+          <div id="emptySetupBanner" class="dep-splash-setup" hidden>
+            <span class="dep-muted dep-text-xs">No local AI backend connected yet.</span>
+            <button id="btnEmptySetup" class="dep-chip dep-chip-accent" type="button">Setup Local AI</button>
+          </div>
+
+          <div class="dep-splash-pillars" aria-label="Studio highlights">
+            <div class="dep-splash-pillar">
+              <svg class="dep-ico dep-ico-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <div>
+                <strong>Do · Say · Cue</strong>
+                <span>Act, speak with tone, or steer scenes</span>
+              </div>
+            </div>
+            <div class="dep-splash-pillar">
+              <svg class="dep-ico dep-ico-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>
+              <div>
+                <strong>Worlds &amp; Tries</strong>
+                <span>Story Cards, forks, and safe branches</span>
+              </div>
+            </div>
+            <div class="dep-splash-pillar">
+              <svg class="dep-ico dep-ico-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <div>
+                <strong>Voice &amp; Art</strong>
+                <span>Optional Read Aloud &amp; scene painting</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="dep-empty-credit">
+          <a class="dep-inline-link" href="/guide">User Guide</a>
+          <span class="dep-splash-sep" aria-hidden="true">&middot;</span>
+          <a class="dep-inline-link" href="/help">Setup &amp; Help</a>
+          <span class="dep-splash-sep" aria-hidden="true">&middot;</span>
+          <button id="btnEmptySetupLink" class="dep-link-btn" type="button">Local AI Setup</button>
+          <span class="dep-splash-sep" id="emptySetupSep" aria-hidden="true">&middot;</span>
+          <button id="btnEmptyAbout" class="dep-link-btn" type="button">About</button>
+          <span class="dep-splash-sep" aria-hidden="true">&middot;</span>
+          <span class="dep-nowrap">by <a class="dep-inline-link" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Cantos AI</a></span>
+        </p>
+      </div>
+    </div>
+    <button id="btnLatest" class="dep-latest-btn" type="button" hidden>Latest v</button>
+  </main>
+
+  <!-- ROW 3: Bottom resting bar / ultra-minimal 1-row composer dock (flex: none — always flush above keyboard) -->
+  <footer id="depDock" class="dep-dock">
+    <!-- Floating Read Aloud Mini-Player (hidden unless loading/playing/paused) -->
+    <div id="voicePlayer" class="dep-voice-player" role="region" aria-label="Read aloud player" hidden>
+      <div class="dep-vp-meta">
+        <span id="vpDot" class="dep-vp-dot" aria-hidden="true"></span>
+        <strong id="vpSpeaker" class="dep-vp-speaker">Narrator</strong>
+        <span id="vpProgress" class="dep-vp-progress dep-mono"></span>
+      </div>
+      <div class="dep-vp-controls">
+        <button id="btnVpRate" class="dep-vp-btn dep-mono" type="button" title="Playback speed" aria-label="Playback speed">1&times;</button>
+        <button id="btnVpPause" class="dep-vp-btn" type="button" title="Pause or resume" aria-label="Pause audio">Pause</button>
+        <button id="btnVpSkip" class="dep-vp-btn" type="button" title="Skip to next line" aria-label="Skip line">Skip</button>
+        <button id="btnVpFix" class="dep-vp-btn dep-vp-fix" type="button" title="Edit or fix speaker voice" aria-label="Fix voice" hidden>Fix voice</button>
+        <button id="btnVpStop" class="dep-vp-btn dep-vp-stop" type="button" title="Stop reading" aria-label="Stop reading">&times;</button>
+      </div>
+    </div>
+
+    <!-- Resting action bar -->
+    <div id="restingBar" class="dep-resting-bar">
+      <button id="btnTakeTurn" class="dep-act-btn dep-act-primary" type="button">
+        <svg class="dep-ico dep-ico-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        <span>Take a turn</span>
+        <span id="draftDot" class="dep-draft-dot" hidden aria-label="Unsent draft"></span>
+      </button>
+      <button id="btnContinue" class="dep-act-btn" type="button">Continue</button>
+      <div id="retryGroup" class="dep-retry-group">
+        <button id="btnRetry" class="dep-act-btn dep-act-icon dep-retry-main" type="button" title="Retry last passage (hold for more)" aria-label="Retry last passage">
+          <svg class="dep-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button id="btnRetryMore" class="dep-act-btn dep-retry-more" type="button" title="More passage options" aria-label="More passage options" aria-expanded="false" aria-controls="retryPopover">
+          <span class="dep-caret" aria-hidden="true">^</span>
+        </button>
+        <div id="retryPopover" class="dep-retry-popover" role="menu" aria-label="Passage options" hidden>
+          <button class="dep-menu-item" type="button" role="menuitem" data-retry-act="retry">Retry</button>
+          <button class="dep-menu-item" type="button" role="menuitem" data-retry-act="retry-note">Retry with a note…</button>
+          <button class="dep-menu-item" type="button" role="menuitem" data-retry-act="extend">Extend last passage</button>
+          <button class="dep-menu-item" type="button" role="menuitem" data-retry-act="versions" id="btnRetryVersions">Compare versions</button>
+        </div>
+      </div>
+      <button id="btnStop" class="dep-act-btn dep-act-danger" type="button" hidden>Stop</button>
+    </div>
+
+    <!-- Open Composer (Sentence Tokens: live golden grammar quotes + 34px token footer that swaps into picker strip) -->
+    <div id="composer" class="dep-composer" hidden>
+      <!-- Full-width open typing area with live Say lead-in or Cue Exact golden quotes -->
+      <div class="dep-input-wrap">
+        <div id="composerMirror" class="dep-input-mirror" aria-hidden="true" hidden><span id="composerLead" class="dep-grammar-lead"></span><span id="composerMirrorText" class="dep-mirror-text"></span><span id="composerTrail" class="dep-grammar-trail"></span></div>
+        <textarea id="composerInput" class="dep-textarea" rows="2" placeholder="Write, or tap Go to continue…" enterkeyhint="send" autocomplete="off" autocorrect="on" spellcheck="true"></textarea>
+      </div>
+
+      <!-- Quiet bottom token bar: [ × ] [ Mode ▾ ] [ contextual tokens ]       [ Go ] -->
+      <div id="composerFooter" class="dep-composer-footer">
+        <div class="dep-composer-footer-left">
+          <button id="btnCloseComposer" class="dep-ghost-btn" type="button" title="Close composer" aria-label="Close composer">&times;</button>
+          <button id="btnModeTrigger" class="dep-mode-trigger is-continue" type="button" aria-expanded="false" aria-controls="composerStrip">
+            <span id="modeTriggerLabel">Mode</span>
+            <span class="dep-caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <button id="btnToneToken" class="dep-tok is-dim" type="button" aria-label="Say tone" aria-expanded="false" aria-controls="composerStrip" hidden>
+            <span id="toneTokenLabel">Natural</span>
+            <span class="dep-caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <button id="btnVibeToken" class="dep-tok is-dim" type="button" aria-label="Exchange vibe" aria-expanded="false" aria-controls="composerStrip" hidden>
+            <span id="vibeTokenLabel">&#8596; Off</span>
+            <span class="dep-caret" aria-hidden="true">&#9662;</span>
+          </button>
+          <button id="btnCueExact" class="dep-tok is-dim" type="button" aria-label="Toggle exact story text" aria-pressed="false" hidden>Guide</button>
+          <button id="btnSeeNsfw" class="dep-tok is-dim" type="button" aria-pressed="false" hidden>NSFW: Off</button>
+        </div>
+        <button id="btnSend" class="dep-send-btn" type="button">Go</button>
+      </div>
+
+      <!-- In-place 34px picker strip (0px height added — never collides with header or status bar) -->
+      <div id="composerStrip" class="dep-composer-strip" role="region" aria-label="Composer options" hidden>
+        <button id="btnStripBack" class="dep-strip-back" type="button" title="Back" aria-label="Close options">&larr;</button>
+        <div id="composerStripBody" class="dep-strip-scroll"></div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Story Tools Sheet (Full-screen on mobile; docked right side-panel on wide desktop displays) -->
+  <section id="toolsSheet" class="dep-sheet dep-dockable-sheet" role="dialog" aria-modal="true" aria-label="Story Tools" hidden>
+    <div class="dep-sheet-header">
+      <h2>Story Tools</h2>
+      <button id="btnCloseTools" class="dep-btn dep-btn-sm" type="button">Done</button>
+    </div>
+    <nav class="dep-sheet-tabs" role="tablist">
+      <button class="dep-tab" type="button" role="tab" aria-selected="false" data-tab="plot">Plot</button>
+      <button class="dep-tab" type="button" role="tab" aria-selected="false" data-tab="cards">Cards</button>
+      <button class="dep-tab" type="button" role="tab" aria-selected="false" data-tab="memory">Memory</button>
+      <button class="dep-tab" type="button" role="tab" aria-selected="false" data-tab="ai">AI</button>
+    </nav>
+    <div id="toolsPaintBanner" class="dep-banner dep-sheet-banner" hidden>
+      <span id="toolsPaintBannerText">Painting…</span>
+      <button id="btnToolsCancelPaint" class="dep-chip dep-chip-danger" type="button">Cancel</button>
+    </div>
+    <div id="toolsBody" class="dep-sheet-body"></div>
+  </section>
+
+  <!-- Scene & Chapters Sheet (Zero-cost catch-up, cast, facts, bookmarks & chapters; docked on desktop) -->
+  <section id="sceneSheet" class="dep-sheet dep-dockable-sheet" role="dialog" aria-modal="true" aria-label="Scene and Chapters" hidden>
+    <div class="dep-sheet-header">
+      <h2>Scene &amp; Chapters</h2>
+      <button id="btnCloseScene" class="dep-btn dep-btn-sm" type="button">Done</button>
+    </div>
+    <div id="sceneBody" class="dep-sheet-body"></div>
+  </section>
+
+  <!-- Full-screen Sheet (centered desktop drawer): Stories Library + New Story + Native Import -->
+  <section id="librarySheet" class="dep-sheet dep-modal-sheet" role="dialog" aria-modal="true" aria-label="Stories" hidden>
+    <div class="dep-sheet-header">
+      <h2 id="libraryTitle">Stories</h2>
+      <div class="dep-sheet-header-actions">
+        <button id="btnLibNew" class="dep-btn dep-btn-sm dep-btn-primary" type="button">New</button>
+        <button id="btnLibPacks" class="dep-btn dep-btn-sm" type="button">Packs</button>
+        <button id="btnLibImport" class="dep-btn dep-btn-sm" type="button">Import</button>
+        <button id="btnCloseLibrary" class="dep-btn dep-btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div id="libraryBody" class="dep-sheet-body"></div>
+  </section>
+
+  <!-- Focused Passage Editor Sheet (full-height above iOS keyboard; spacious centered sheet on desktop) -->
+  <section id="passageEditor" class="dep-editor-overlay" role="dialog" aria-modal="true" aria-labelledby="passageEditorTitle" hidden>
+    <div class="dep-editor-sheet">
+      <div class="dep-editor-header">
+        <button type="button" class="dep-btn dep-btn-sm" data-act="cancel-edit">Cancel</button>
+        <div class="dep-editor-meta">
+          <h2 id="passageEditorTitle">Edit passage</h2>
+          <span id="passageEditorCount" class="dep-editor-count dep-mono"></span>
+        </div>
+        <button type="button" class="dep-btn dep-btn-sm dep-btn-primary" data-act="save-edit">Save</button>
+      </div>
+      <div class="dep-editor-body">
+        <textarea id="passageEditInput" class="dep-edit-input" autocomplete="off" autocorrect="on" spellcheck="true" placeholder="Write passage text…"></textarea>
+      </div>
+      <div class="dep-editor-foot">
+        <span class="dep-muted">Esc to cancel | Cmd/Ctrl+Enter to save</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Generic lightweight Modal (Retry note, Compare Versions, Keep Try review, Confirmations) -->
+  <div id="modalBackdrop" class="dep-modal-backdrop" hidden>
+    <div id="modalDialog" class="dep-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+      <div class="dep-modal-header">
+        <h3 id="modalTitle"></h3>
+        <button id="btnCloseModal" class="dep-icon-mini" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div id="modalBody" class="dep-modal-body"></div>
+      <div id="modalFooter" class="dep-modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- 5x Zoom Lightbox (closes immediately on story switch, Try discard, or Gate lock) -->
+  <div id="lightbox" class="dep-lightbox" role="dialog" aria-modal="true" aria-label="Picture viewer" hidden>
+    <div class="dep-lb-bar">
+      <span id="lbCounter" class="dep-muted dep-mono"></span>
+      <div class="dep-lb-controls">
+        <button id="lbZoomOut" class="dep-chip" type="button" aria-label="Zoom out">&minus;</button>
+        <span id="lbZoomLabel" class="dep-mono dep-muted">100%</span>
+        <button id="lbZoomIn" class="dep-chip" type="button" aria-label="Zoom in">+</button>
+        <button id="lbZoomReset" class="dep-chip" type="button">1:1</button>
+        <button id="lbClose" class="dep-btn dep-btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div id="lbStage" class="dep-lb-stage">
+      <button id="lbPrev" class="dep-lb-nav dep-lb-prev" type="button" aria-label="Previous picture" hidden>&lsaquo;</button>
+      <img id="lbImage" class="dep-lb-img" alt="Story picture" draggable="false" />
+      <button id="lbNext" class="dep-lb-nav dep-lb-next" type="button" aria-label="Next picture" hidden>&rsaquo;</button>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toastStack" class="dep-toasts" aria-live="polite"></div>
+
+</div>
+<!-- Gate privacy cover (direct child of body so it paints above body-mounted overlays like #dep_finder) -->
+<div id="gateCover" class="dep-gate-cover" hidden>
+  <img class="dep-brand-mark dep-gate-mark" src="/icons/icon.svg?v=2" alt="" width="84" height="84" aria-hidden="true">
+  <div id="gateCoverActions" class="dep-gate-cover-actions" hidden>
+    <p class="dep-muted">Reconnecting…</p>
+    <div class="dep-empty-actions">
+      <button id="btnGateCoverRetry" class="dep-btn dep-btn-sm" type="button">Check again</button>
+      <button id="btnGateCoverReload" class="dep-btn dep-btn-sm dep-btn-primary" type="button">Reload app</button>
+    </div>
+  </div>
+</div>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>

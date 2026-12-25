@@ -1,0 +1,56 @@
+{
+  "port": 8000,
+  "dataRoot": "./data",
+  "modelsDir": "./models",
+  "defaults": {
+    "playerName": "Traveler"
+  },
+  "kcpp": {
+    "backend": "koboldcpp",
+    "host": "127.0.0.1",
+    "port": 5011,
+    "binary": "",
+    "defaultModel": "",
+    "model": "",
+    "contextSize": 32768,
+    "gpuLayers": 99,
+    "threads": 4,
+    "batchSize": 512,
+    "defaultGenAmt": 2048,
+    "useMlock": false,
+    "minFreeGB": 10
+  },
+  "tts": {
+    "backend": "auto",
+    "endpoint": "",
+    "model": "tts-1",
+    "defaultVoice": "alloy",
+    "root": "./tts",
+    "presetsDir": ""
+  },
+  "painter": {
+    "provider": "auto",
+    "endpoint": "",
+    "remoteModel": "",
+    "unloadLlm": false,
+    "python": "",
+    "model": "",
+    "imageModelsDir": "",
+    "minFreeGB": 10
+  },
+  "profiles": {
+    "modelProfilesPath": ""
+  },
+  "gate": {
+    "enabled": false,
+    "tailscaleServe": false,
+    "separateProcess": true,
+    "port": 8001,
+    "hosts": [],
+    "statePath": "",
+    "passwordMinLength": 12
+  },
+  "update": {
+    "autoCheck": false
+  }
+}

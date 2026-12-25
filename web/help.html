@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en" class="dep-about-html">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Depart">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#030914">
+<link rel="manifest" href="/manifest.json?v=3">
+<link rel="icon" href="/favicon.ico?v=2" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=2">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
+<title>Setup &amp; Help - Depart</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="modulepreload" href="/js/theme.js">
+<link rel="modulepreload" href="/js/help.js">
+</head>
+<body class="dep-about-body">
+  <div class="dep-about-shell dep-docs-shell">
+    <nav class="dep-docs-nav" aria-label="Help navigation">
+      <a class="dep-btn dep-btn-sm dep-about-back" href="/">&lt;- Back to Depart</a>
+      <div class="dep-docs-tabs" role="navigation" aria-label="Documentation pages">
+        <a class="dep-docs-tab is-active" href="/help" aria-current="page">Setup &amp; Help</a>
+        <a class="dep-docs-tab" href="/guide">User Guide</a>
+      </div>
+      <a class="dep-about-maker" href="/about">About Depart</a>
+    </nav>
+
+    <header class="dep-about-hero dep-docs-hero">
+      <img class="dep-brand-mark dep-about-mark" src="/icons/icon.svg?v=2" alt="Depart logo" width="64" height="64">
+      <div class="dep-about-eyebrow">Depart Documentation</div>
+      <h1 class="dep-about-title">Setup &amp; Help</h1>
+      <p class="dep-about-lead">Walk through your local Story AI, optional Read Aloud voices, Scene Painting, and phone access step by step — or browse common questions and detailed setup guides below.</p>
+      <nav class="dep-about-meta dep-help-toc" aria-label="Guide sections">
+        <a class="dep-chip dep-chip-accent" href="#setup">Guided Setup</a>
+        <a class="dep-chip" href="#faq">Common Questions</a>
+        <a class="dep-chip" href="#quickstart">Quick start</a>
+        <a class="dep-chip" href="#models">Story models</a>
+        <a class="dep-chip" href="#voices">Voices</a>
+        <a class="dep-chip" href="#painting">Painting</a>
+        <a class="dep-chip" href="#remote">Phone &amp; tablet</a>
+        <a class="dep-chip" href="#troubleshooting">Troubleshooting</a>
+        <a class="dep-chip" href="#uninstall">Uninstall</a>
+      </nav>
+    </header>
+
+    <main class="dep-about-main">
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card dep-setup-shell" id="setup" aria-labelledby="h-setup">
+        <h2 id="h-setup">Guided Setup Walkthrough</h2>
+        <div id="setupWizardMount">
+          <p class="dep-muted">Loading your local hardware and AI server status…</p>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" aria-labelledby="h-full-guide">
+        <div class="dep-card-row">
+          <div>
+            <h2 id="h-full-guide">Full Searchable User Guide</h2>
+            <p>Want to know what every button, play mode, Story Tool tab, Voice Studio option, keyboard shortcut, and setting does? Open the illustrated, instant-search manual on its own dedicated page.</p>
+          </div>
+          <a class="dep-btn dep-btn-primary dep-no-shrink" href="/guide">Open User Guide -&gt;</a>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="faq" aria-labelledby="h-faq">
+        <div class="dep-card-row">
+          <h2 id="h-faq">Common Questions &amp; Answers</h2>
+          <span id="faqCount" class="dep-muted dep-text-xs"></span>
+        </div>
+        <p>Quick answers to the most common questions about installing, playing, voices, painting, and updates.</p>
+
+        <div class="dep-faq-toolbar">
+          <input id="faqSearch" class="dep-input" type="search" placeholder="Search questions (e.g. speech model, Windows, painting, slow, uninstall)…" aria-label="Search common questions">
+          <div id="faqCategories" class="dep-row-wrap" role="group" aria-label="Filter questions by topic">
+            <button type="button" class="dep-chip is-active" data-faq-cat="all" aria-pressed="true">All</button>
+            <button type="button" class="dep-chip" data-faq-cat="start" aria-pressed="false">Getting started</button>
+            <button type="button" class="dep-chip" data-faq-cat="voices" aria-pressed="false">Read Aloud</button>
+            <button type="button" class="dep-chip" data-faq-cat="painting" aria-pressed="false">Painting</button>
+            <button type="button" class="dep-chip" data-faq-cat="models" aria-pressed="false">Models &amp; Speed</button>
+            <button type="button" class="dep-chip" data-faq-cat="data" aria-pressed="false">Data &amp; Phone</button>
+          </div>
+        </div>
+
+        <div class="dep-faq-list">
+          <details class="dep-faq-item" data-cat="voices" data-keywords="read last passage speech model windows kokoro tts audio voice missing">
+            <summary>Why did "Read last passage" say Read Aloud isn't set up yet?</summary>
+            <div class="dep-faq-body">
+              <p>Read Aloud is optional so the base install stays fast and small. On Windows and Linux, Depart connects to any local OpenAI-compatible speech server such as <strong>Kokoro-FastAPI</strong> on <code>127.0.0.1:8880</code>. On Apple Silicon, it can also run <strong>Qwen3-TTS</strong> directly via <code>mlx-audio</code>.</p>
+              <p><button type="button" class="dep-link-btn" data-jump-step="voices">Open Step 2 (Read Aloud) in Guided Setup -&gt;</button></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="start" data-keywords="optional skip tailscale passkey painting voices required minimum">
+            <summary>Do I need Read Aloud, Scene Painting, or Tailscale to play?</summary>
+            <div class="dep-faq-body">
+              <p>No. To play on this computer, you only need a local AI engine (such as <strong>KoboldCpp</strong>, Ollama, LM Studio, or llama-server) and one story model. Read Aloud, Scene Painting, and phone/tablet access are all optional and can be skipped during setup or enabled later.</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="models" data-keywords="ram vram gpu model pick size gguf glistening qwen llama">
+            <summary>Which story model should I pick for my computer?</summary>
+            <div class="dep-faq-body">
+              <p>Match the model to your total memory (unified memory on Apple Silicon, or GPU VRAM + system RAM on Windows/Linux): <strong>32 GB+</strong> runs <code>Glistening-Gem-31B-v2.2</code> or <code>Qwen3.6-27B</code>; <strong>24–31 GB</strong> runs <code>Qwen4-35B-A3B</code>; <strong>8–16 GB</strong> runs <code>Qwen3-14B</code>, <code>Qwen3-8B</code>, or <code>Llama-3.1-8B</code>.</p>
+              <p><button type="button" class="dep-link-btn" data-jump-step="story">See models matched to your hardware in Step 1 -&gt;</button></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="models" data-keywords="own model gguf folder existing models download skip">
+            <summary>I already have my own .gguf models — how do I use them?</summary>
+            <div class="dep-faq-body">
+              <p>Drop your <code>.gguf</code> files into Depart's <code>models/</code> folder, or point <strong>Models folder</strong> in Step 1 (under <em>Advanced engine &amp; connection settings</em>) to your existing folder. Click <strong>Refresh</strong> in <strong>Story Tools -&gt; AI</strong> and switch models directly in the browser.</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="painting" data-keywords="see scene painting image windows forge automatic1111 koboldcpp sdmodel mflux">
+            <summary>How do I enable Scene Painting ("See" mode) on Windows or Mac?</summary>
+            <div class="dep-faq-body">
+              <p>On Windows, Linux, or Intel Mac, run KoboldCpp with <code>--sdmodel</code> (port <code>5011</code>), Forge / Automatic1111 / SD.Next (port <code>7860</code>), or a local OpenAI Images server (port <code>8080</code>). On Apple Silicon, install <code>mflux</code> and place models under <code>models/image_models/standard/</code>.</p>
+              <p><button type="button" class="dep-link-btn" data-jump-step="painting">Open Step 3 (Scene Painting) in Guided Setup -&gt;</button></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="voices" data-keywords="custom voice clone wav studio archetype character speaking">
+            <summary>How do I give characters their own voices or clone a custom voice?</summary>
+            <div class="dep-faq-body">
+              <p>Open any character's Story Card under <strong>Story Tools -&gt; Cards</strong>, expand <strong>Speaking voice</strong>, describe the voice, and click <strong>Make a voice</strong>. For an exact cloned reference voice on Apple Silicon, record a 5–15 second 24 kHz mono WAV and add it to <code>voice-presets/references.json</code> (see the <a class="dep-inline-link" href="#voice-clone">Custom cloned reference voices</a> guide below).</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="models" data-keywords="short passages long replies slow pacing length style context">
+            <summary>Why are replies short or slow, and how do I adjust length?</summary>
+            <div class="dep-faq-body">
+              <p>Open <strong>Story Tools -&gt; AI -&gt; Style &amp; Length</strong> and switch between <strong>Auto</strong>, <strong>Short</strong>, <strong>Medium</strong>, and <strong>Long</strong>. If generation feels slow or tight on memory, lower <code>kcpp.contextSize</code> (e.g. to <code>16384</code>) in <code>config.local.json</code> or pick a smaller model tier.</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="start" data-keywords="try fork branch private memory discard keep difference">
+            <summary>What is the difference between a Try and a Fork?</summary>
+            <div class="dep-faq-body">
+              <p>A <strong>Try</strong> lives strictly in RAM — nothing is written to disk while you experiment, and discarding it leaves zero trace. If you love where a Try goes, click <strong>Save as fork</strong> to keep it permanently. A <strong>Fork</strong> saves a permanent branch on disk right away.</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="data" data-keywords="phone tablet iphone ipad remote tailscale passkey face id password">
+            <summary>How do I play on my phone or tablet?</summary>
+            <div class="dep-faq-body">
+              <p>Install Tailscale on both your host computer and phone, enable Depart Gate, and run <code>node bin/depart.mjs gate pair</code> to create a one-time pairing link. You can sign in with Face ID / passkeys or a password, and Depart stays private to your tailnet.</p>
+              <p><button type="button" class="dep-link-btn" data-jump-step="remote">Open Step 4 (Phone &amp; Tablet) in Guided Setup -&gt;</button></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="data" data-keywords="update github patch notes offline privacy outbound connections">
+            <summary>Does Depart phone home or auto-update without asking?</summary>
+            <div class="dep-faq-body">
+              <p>No. Depart is offline by default and makes zero outbound network requests unless you click <strong>Update Depart</strong> in <strong>Story Tools -&gt; AI</strong>, turn on optional daily update checks, or explicitly click a download button in Guided Setup. Every update shows full patch notes before you accept it.</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="data" data-keywords="install folder windows documents backup uninstall remove reinstall keep models">
+            <summary>How do I back up stories, move my install, or cleanly uninstall?</summary>
+            <div class="dep-faq-body">
+              <p>Run <code>node bin/depart.mjs backup --dest ./backups</code> to create an encrypted backup archive. To uninstall or reinstall cleanly without redownloading large models, run the uninstaller placed in your Depart folder — <code>Uninstall_Depart.bat</code> (Windows), <code>Uninstall_Depart.command</code> (macOS), or <code>Uninstall_Depart.sh</code> (Linux). It stops Depart safely and keeps your stories and downloaded models by default. <a class="dep-inline-link" href="#uninstall">See full uninstall guide &amp; options -&gt;</a></p>
+            </div>
+          </details>
+        </div>
+
+        <div id="faqEmpty" class="dep-muted dep-text-xs dep-mt-sm" hidden>
+          No matching questions found. <button id="btnFaqReset" type="button" class="dep-link-btn">Show all questions</button>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="quickstart" aria-labelledby="h-quickstart">
+        <h2 id="h-quickstart">Quick start</h2>
+        <p>Depart runs entirely on your own computer, on <strong>macOS, Windows, or Linux</strong>. You don't need <code>git</code>, Node.js, or KoboldCpp installed beforehand — the single installer script pulls down everything you need.</p>
+
+        <h3>1. Run the installer for your OS</h3>
+        <ul>
+          <li><strong>macOS &amp; Linux:</strong> download <code>install.sh</code> and run <code>sh install.sh</code> (or <code>./scripts/install.sh</code> inside an existing Depart folder).</li>
+          <li><strong>Windows:</strong> download <code>install.ps1</code> and run <code>powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1</code>, or double-click <code>Install_Depart.bat</code>.</li>
+        </ul>
+        <p>The installer downloads Depart (if run standalone), ensures a local Node.js 22 runtime (SHA-256 verified), installs dependencies, places a Desktop launcher and a root-level uninstaller (<code>Uninstall_Depart.bat</code> / <code>Uninstall_Depart.command</code> / <code>Uninstall_Depart.sh</code>) in your Depart folder, and lets you choose <strong>Guided browser installation</strong> (opens <code>http://127.0.0.1:8000/help#setup</code>) or <strong>Quick terminal installation</strong>. To change your answers or pull a model later, run <code>node bin/depart.mjs setup</code>.</p>
+
+        <h3>2. Start a local AI engine</h3>
+        <p>Use <strong>KoboldCpp</strong> (recommended) with a <code>.gguf</code> story model. <strong>Ollama</strong>, <strong>LM Studio</strong>, and <strong>llama-server</strong> also work. <a class="dep-inline-link" href="#models">Pick a model for your hardware</a>.</p>
+
+        <h3>3. Connect in your browser</h3>
+        <ol>
+          <li>Use the <a class="dep-inline-link" href="#setup">Guided Setup Walkthrough</a> at the top of this page (or click <strong>Setup Local AI</strong> on the welcome screen / <strong>Story Tools -&gt; AI -&gt; Setup</strong>).</li>
+          <li>Depart detects any running engine on <code>127.0.0.1</code>. Choose it and click <strong>Test connection</strong>.</li>
+          <li>Click <strong>Save &amp; Continue</strong> — then configure or skip Read Aloud, Scene Painting, and Phone &amp; Tablet access. You don't need to restart or edit any JSON.</li>
+        </ol>
+        <p><strong>That's everything you need to play here.</strong> On this computer you don't need Tailscale, passkeys, Depart Gate, Read Aloud, or Scene Painting. Your local browser session is the host admin and needs no password.</p>
+
+        <h3>Everyday commands</h3>
+<pre><code>node bin/depart.mjs start --open      # start and open the browser
+node bin/depart.mjs start --detach    # run in the background
+node bin/depart.mjs status            # what's running
+node bin/depart.mjs stop              # safe stop (refuses during an active Try or turn)
+node bin/depart.mjs doctor            # check setup and optional add-ons</code></pre>
+        <p>Double-click shortcuts: <code>scripts\Start_Depart.bat</code> (Windows), <code>scripts/Start_Depart.command</code> (macOS), and <code>scripts/Start_Depart.sh</code> (Linux).</p>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="models" aria-labelledby="h-models">
+        <h2 id="h-models">Story models</h2>
+        <p>Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. <strong>Setup Local AI</strong> shows the same picks, matched to the hardware it detects.</p>
+
+        <h3>32 GB+: live-verified full story tier</h3>
+        <ul>
+          <li><strong>Glistening-Gem-31B-v2.2</strong>: a Gemma 4 31B fine-tune. <code>Q4_K_M</code> is about 18 GB. This is the primary pick.</li>
+          <li><strong>Qwen3.6-27B</strong>: balanced prose with sharp dialogue. <code>Q4_K_M</code> is about 16 GB and <code>Q6_K_XL</code> about 24 GB.</li>
+        </ul>
+
+        <h3>24–31 GB: fast MoE tier</h3>
+        <ul>
+          <li><strong>Qwen4-35B-A3B</strong>: a Mixture-of-Experts model that generates quickly and has a native Depart profile. <code>Q4_K_M</code> is about 21 GB. It also runs well on 32 GB+.</li>
+        </ul>
+
+        <h3>8–16 GB: lighter options</h3>
+        <p>These smaller models run on modest laptops. They are not part of the 32 GB tested tier.</p>
+        <ul>
+          <li><strong>Qwen3-14B</strong>: <code>Q4_K_M</code> is about 9 GB and suits 16 GB machines (Ollama: <code>qwen3:14b</code>).</li>
+          <li><strong>Qwen3-8B</strong>: <code>Q4_K_M</code> is about 5 GB and suits 8–16 GB machines (Ollama: <code>qwen3:8b</code>).</li>
+          <li><strong>Llama-3.1-8B</strong>: about 5 GB and widely available (Ollama: <code>llama3.1:8b</code>).</li>
+        </ul>
+
+        <h3>KoboldCpp (recommended)</h3>
+        <ol>
+          <li>Download KoboldCpp for your system from its official releases page. Use <code>koboldcpp-mac-arm64</code> on Apple Silicon, <code>koboldcpp.exe</code> or <code>koboldcpp_cu12.exe</code> (NVIDIA) on Windows, and <code>koboldcpp-linux-x64</code> on Linux. On macOS and Linux, run <code>chmod +x</code> on the file.</li>
+          <li>Put the KoboldCpp binary and your <code>.gguf</code> model in <code>./models/</code>. You can also choose another folder in <strong>Setup Local AI</strong>.</li>
+          <li>Run <code>node bin/depart.mjs start --open</code>. Depart starts KoboldCpp for you and can switch models from <strong>Story Tools -&gt; AI</strong>.</li>
+        </ol>
+
+        <h3>Ollama, LM Studio, or llama-server</h3>
+        <ul>
+          <li><strong>Ollama</strong> (port <code>11434</code>): run <code>ollama pull qwen3:8b</code>, then choose Ollama in <strong>Setup Local AI</strong>.</li>
+          <li><strong>LM Studio</strong> (port <code>1234</code>): load a model and turn on the Local Server.</li>
+          <li><strong>llama-server</strong> (port <code>8080</code>): start it with your <code>.gguf</code> file.</li>
+        </ul>
+        <p>If your model is slow or runs out of memory, lower <code>kcpp.contextSize</code> (for example to <code>16384</code> or <code>8192</code>) in <code>config.local.json</code>, or move down one tier.</p>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="voices" aria-labelledby="h-voices">
+        <h2 id="h-voices">Read Aloud &amp; custom voices <span class="dep-chip">Optional</span></h2>
+        <p>Read Aloud performs passages with a narrator and a separate voice for each character. All audio is generated on your own computer. Depart works fine without it.</p>
+
+        <h3>Turn on Read Aloud</h3>
+        <ul>
+          <li><strong>Apple Silicon: Qwen3-TTS (mlx-audio).</strong> This option gives you the full Voice Studio and supports cloned reference voices. Depart looks in <code>./tts/</code>, or in <code>./.depart-tts.noindex/</code> on macOS if that folder exists. That folder needs a Python <code>venv/</code> with <code>mlx-audio</code> installed, an MLX build of Qwen3-TTS <strong>VoiceDesign</strong> in <code>model/</code>, and Qwen3-TTS <strong>Base</strong> in <code>base/</code>. Each model folder must contain <code>model.safetensors</code>.</li>
+          <li><strong>Windows, Linux, macOS: Kokoro-FastAPI / Local OpenAI TTS.</strong> Run any OpenAI-compatible speech server on loopback, then add it to <code>config.local.json</code> (example below).</li>
+        </ul>
+<pre><code>python3 -m venv tts/venv
+tts/venv/bin/pip install mlx-audio
+# then place the Qwen3-TTS VoiceDesign weights in tts/model/ and Base weights in tts/base/</code></pre>
+<pre><code>"tts": {
+  "backend": "openai-tts",
+  "endpoint": "http://127.0.0.1:8880",
+  "model": "kokoro",
+  "defaultVoice": "af_heart",
+  "voiceMap": { "female": "af_heart", "male": "am_adam", "britishFemale": "bf_emma", "britishMale": "bm_george", "pip": "af_sky" }
+}</code></pre>
+        <p>With an OpenAI-compatible server, Depart picks a server voice for each character. It first checks <code>voiceMap</code> for a character name, preset ID, or archetype ID. Next it looks for any map key that appears in the voice description. Finally it falls back to the <code>female</code>, <code>male</code>, <code>britishFemale</code>, <code>britishMale</code>, and <code>deepMale</code> keys. Run <code>node bin/depart.mjs doctor</code> to confirm. It should report <em>Optional TTS: ready</em>.</p>
+        <p>Then go to <strong>Story Tools -&gt; AI -&gt; Read aloud</strong> and set <strong>New replies on this device</strong> to <em>Narration and characters</em>, <em>Dialogue only</em>, or <em>Narrator only</em>. Tap any speaker to hear a single reading.</p>
+
+        <h3 id="voice-studio">Voice Studio: design a voice in-app, no audio editing</h3>
+        <ol>
+          <li>Open <strong>Story Tools -&gt; Cards</strong> and choose a character's Story Card. The character needs a unique name.</li>
+          <li>Expand <strong>Speaking voice</strong>.</li>
+          <li>Fill in <strong>Describe the voice</strong> (up to 1,000 characters), for example: <em>"A bright, quick sprite voice, young and playful, with a light northern English lilt."</em> Mention accent, age, pitch, texture, pace, and mood.</li>
+          <li>Optionally, fill in <strong>Say their name like</strong> to fix the pronunciation, for example <em>BRAM-bull</em>.</li>
+          <li>Click <strong>Make a voice</strong>. A new audition plays and is marked <em>Audition ready · unsaved</em>. Use <strong>Listen again</strong> or <strong>Try another</strong> until it sounds right.</li>
+          <li>Click <strong>Save to this card</strong>, or <strong>Save in this Try</strong> while inside a Try. Unsaved auditions expire after five minutes.</li>
+        </ol>
+        <p>After saving, you can <strong>Listen to saved</strong> or <strong>Remove voice</strong>. Removing deletes the recording but keeps the settings, so <strong>Recreate voice</strong> can rebuild it later. Saved voices belong to this story only. Characters who speak without a saved voice get temporary voices. You can keep or forget those under <strong>Story Tools -&gt; Cards -&gt; Recent voices</strong>. Temporary audio is forgotten after a set number of silent turns (10 by default), which you can change in the Read aloud settings.</p>
+
+        <h3 id="voice-archetypes">World Rules: voice archetypes for whole groups</h3>
+        <p>Archetypes give every matching character, such as all sprites or all automatons, a family resemblance without designing each one by hand.</p>
+        <ol>
+          <li>Open <strong>Story Tools -&gt; Plot -&gt; Character &amp; Story Setup -&gt; Edit rules &amp; voices</strong> and turn on <strong>Enable procedural Voice Archetypes</strong>.</li>
+          <li>Click <strong>+ Add archetype</strong>. Set a <strong>Display label</strong> (e.g. <em>Sprite</em>), <strong>Match nouns (regex)</strong> (e.g. <code>\bsprites?\b</code>), and optionally <strong>Known character hints</strong> (one per line, e.g. <code>pip = young female</code>).</li>
+          <li>Add <strong>subtypes</strong> filtered by age, gender, or an extra cue regex. For each subtype, set the voice traits, a <strong>VoiceDesign instruct</strong>, and an <strong>Audition reference line</strong>.</li>
+          <li>Tune the <strong>VTL min/max</strong> range (0.80–1.25). Values below 1.0 give a deeper, larger voice and values above 1.0 a smaller, higher creature voice. Optionally, choose an <strong>accent anchor</strong> and <strong>Anchor blend</strong> (default 0.55).</li>
+          <li>Click <strong>Audition</strong> to hear each subtype, then save. Export the pack as a <code>.worldpack.json</code> to reuse it in other stories.</li>
+        </ol>
+        <p>If a character's <strong>Describe the voice</strong> box is empty and archetypes are on, <strong>Make a voice</strong> uses the matching archetype automatically.</p>
+
+        <h3 id="voice-clone">Custom cloned reference voices</h3>
+        <p>For a voice that stays exactly the same every time, give Depart a short, clean recording and its transcript. Depart clones the voice from that reference using the local Qwen3-TTS Base model, so this requires the Apple Silicon <code>mlx</code> Read Aloud setup. On an OpenAI-compatible server, add the preset ID to <code>voiceMap</code> instead. <strong>Only clone your own voice, or a voice whose owner has given you permission.</strong></p>
+
+        <p><strong>Step 1: Record a 5–15 second reference.</strong></p>
+        <ul>
+          <li>Use one speaker in a quiet, dry room, with no music, reverb, or background noise.</li>
+          <li>Speak naturally, the way the character should sound most of the time. Keep the mic at the same distance and avoid clipping.</li>
+          <li>Trim the silence at each end to about 0.1–0.2 seconds.</li>
+          <li>Write down <strong>exactly</strong> what was said, word for word, including any "oh" or "um". This becomes the <code>spokenTranscript</code>.</li>
+        </ul>
+
+        <p><strong>Step 2: Convert to the exact format Depart accepts.</strong> The file must be a 24 kHz, mono, 16-bit PCM WAV with a plain 44-byte header, sized between 4,844 bytes and 1 MiB (about 21 seconds). The two <code>ffmpeg</code> flags at the end remove the metadata chunk that would otherwise make Depart reject the file:</p>
+<pre><code>ffmpeg -i pip-raw.m4a -ss 0.2 -to 11.8 -ac 1 -ar 24000 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact pip.wav</code></pre>
+        <p>To check the result on any OS (it should print <code>OK</code>):</p>
+<pre><code>node -e "const b=require('fs').readFileSync('pip.wav');console.log(b.toString('ascii',36,40)==='data'&amp;&amp;b.readUInt32LE(24)===24000&amp;&amp;b.readUInt16LE(22)===1&amp;&amp;b.readUInt16LE(34)===16?'OK':'Not canonical')"</code></pre>
+
+        <p><strong>Step 3: Compute the SHA-256 checksum</strong> as 64 lowercase hex characters:</p>
+<pre><code># macOS / Linux
+shasum -a 256 pip.wav          # or: sha256sum pip.wav
+
+# Windows PowerShell (Depart needs lowercase)
+(Get-FileHash pip.wav -Algorithm SHA256).Hash.ToLower()</code></pre>
+
+        <p><strong>Step 4: Add the files to the presets folder.</strong> Copy the WAVs into <code>&lt;dataRoot&gt;/voice-presets/</code>. By default that's <code>./data/voice-presets/</code> on Windows and Linux, or <code>./data.noindex/voice-presets/</code> on macOS. To use a different folder, set <code>tts.presetsDir</code> or <code>DEPART_VOICE_PRESETS_DIR</code>. Then create or update <code>references.json</code> in the same folder:</p>
+<pre><code>{
+  "pip": {
+    "id": "pip",
+    "defaultFor": "Pip",
+    "pronunciation": "Pip",
+    "solo": {
+      "audio": "pip.wav",
+      "sha256": "&lt;64 lowercase hex characters&gt;",
+      "spokenTranscript": "Oh! You found me. I was hiding in the bramble patch, and I nearly sneezed."
+    },
+    "audition": {
+      "audio": "pip-hello.wav",
+      "sha256": "&lt;sha256 of pip-hello.wav&gt;",
+      "spokenTranscript": "Hello, traveler. Mind the thorns, they bite."
+    }
+  },
+  "traveler": {
+    "id": "traveler",
+    "forPlayer": true,
+    "solo": { "audio": "traveler.wav", "sha256": "&lt;sha256&gt;", "spokenTranscript": "We should keep moving before the light fades." }
+  }
+}</code></pre>
+        <ul>
+          <li><code>id</code>: 1–32 letters, digits, or hyphens. Audio file names must be letters, digits, or hyphens followed by <code>.wav</code>.</li>
+          <li><code>solo</code> (required): the reference clip. Its <code>spokenTranscript</code> must be the exact words, up to 300 characters.</li>
+          <li><code>audition</code> (optional): a separate clip that plays when you preview the preset.</li>
+          <li><code>defaultFor</code> (optional): a character name. Any Story Card with that name uses this preset automatically, and Speaking voice shows <em>Using pip by default</em>.</li>
+          <li><code>pronunciation</code> (optional): how the character's name should be spoken.</li>
+          <li><code>forPlayer: true</code>: makes this preset <strong>your</strong> voice. In Read aloud settings, use <strong>Hear your voice</strong> to preview it.</li>
+        </ul>
+        <p>Depart reloads <code>references.json</code> automatically whenever it changes, with no restart needed. Each preset gets a <strong>Hear pip</strong> button under Speaking voice on every Story Card. If a story uses a World Pack, the pack's <code>voicePresets</code> setting (<code>allowDefaultPresets</code> and optional <code>allowedIds</code>) controls which presets that story can use. Your player preset is always available.</p>
+
+        <p><strong>Step 5 (optional): Tune the performance.</strong> Add a <code>performance</code> take to pin sampling for consistent delivery. If you add <code>seed</code> to a take, you must also add <code>temperature</code> and <code>top_p</code>. Otherwise Depart skips the preset.</p>
+<pre><code>"performance": {
+  "audio": "pip.wav",
+  "sha256": "&lt;same sha256 as solo&gt;",
+  "spokenTranscript": "Oh! You found me. I was hiding in the bramble patch, and I nearly sneezed.",
+  "seed": 4242,
+  "temperature": 0.72,
+  "top_p": 0.96,
+  "short": { "endSample": 36000, "transcript": "Oh! You found me." },
+  "breath": { "audio": "pip-breath.wav", "sha256": "&lt;sha256&gt;" }
+}</code></pre>
+        <ul>
+          <li><code>seed</code>: a whole number from 0 to 4294967295. <code>temperature</code>: greater than 0, up to 2. <code>top_p</code>: greater than 0, up to 1.</li>
+          <li><code>short</code> (optional): an opening cut of the reference to use for short lines. <code>endSample</code> is the cut point in samples at 24,000 per second, and must be at least 6,000 (0.25 s). <code>transcript</code> must be the words that open the full <code>spokenTranscript</code>.</li>
+          <li><code>breath</code> (optional): a 1-second-or-shorter inhale (at most 48,044 bytes) played before lines.</li>
+          <li><code>pauseSeed</code> (optional): a separate seed for lines that contain ellipses.</li>
+        </ul>
+
+        <p><strong>Step 6 (optional): Add dramatic styles.</strong> Record extra takes in other deliveries and add them under <code>styles</code>. The valid keys are <code>yell</code>, <code>scream</code>, <code>beg</code>, <code>cry</code>, <code>sob</code>, <code>gasp</code>, <code>pain</code>, <code>whine</code>, <code>flirty</code>, and <code>playful</code>. (<em>Whisper</em> is a Say tone, but it has no style take.) Each style take needs <code>seed</code>, <code>temperature</code>, and <code>top_p</code>. It can also include a <code>reaction</code> clip, a short non-verbal sound played as-is for bare reaction beats.</p>
+<pre><code>"styles": {
+  "yell": {
+    "audio": "pip-yell.wav", "sha256": "&lt;sha256&gt;",
+    "spokenTranscript": "Over here! Quick, before it sees you!",
+    "seed": 4243, "temperature": 0.8, "top_p": 0.95
+  },
+  "sob": {
+    "audio": "pip-sob.wav", "sha256": "&lt;sha256&gt;",
+    "spokenTranscript": "I tried... I really tried to keep it safe.",
+    "seed": 4244, "temperature": 0.75, "top_p": 0.95,
+    "reaction": { "audio": "pip-sob-reaction.wav", "sha256": "&lt;sha256&gt;" }
+  }
+}</code></pre>
+        <p>Depart uses dramatic styles for the character named in <code>defaultFor</code> (when that card has no other saved voice) and for your <code>forPlayer</code> voice. World Packs can fine-tune routing under <strong>Dramatic Cue Routing</strong> and <strong>Dramatic Take Seeds</strong> in <strong>Edit rules &amp; voices</strong>.</p>
+
+        <h3>Narrator &amp; accent anchors (voice-storybook / voice-accents)</h3>
+        <p>Two more read-only folders let you supply reference clips that shape designed voices. Use <code>&lt;dataRoot&gt;/voice-storybook/</code> (or <code>tts.storybookDir</code>) and <code>&lt;dataRoot&gt;/voice-accents/</code> (or <code>tts.accentsDir</code>). Each folder holds a <code>manifest.json</code> plus one <code>&lt;id&gt;.wav</code> per entry:</p>
+<pre><code>{
+  "narrator": ["I thought you might come back. Listen, can you hear that? There it is again.", "&lt;sha256 of narrator.wav&gt;"],
+  "bramble-gruff": { "transcript": "Off my bridge, you. Nobody crosses without paying the toll.", "sha256": "&lt;sha256 of bramble-gruff.wav&gt;" }
+}</code></pre>
+        <ul>
+          <li>IDs are 1–64 lowercase letters, digits, or hyphens. Each entry is either <code>[transcript, sha256]</code> or <code>{ "transcript", "sha256" }</code>.</li>
+          <li>In <strong>voice-storybook</strong>, the <code>narrator</code> entry is the narrator's reference voice. Every other ID appears in the <strong>Optional accent anchor</strong> list of archetype subtypes.</li>
+          <li><strong>voice-accents</strong> uses the standard IDs <code>southern-english</code>, <code>northern-english</code>, <code>london</code>, <code>scottish</code>, <code>welsh</code>, <code>irish</code>, <code>australian</code>, and <code>indian</code>, each with a <code>-f</code> or <code>-m</code> suffix (e.g. <code>scottish-f</code>). Designed voices with a matching accent blend these in automatically.</li>
+          <li>Depart checks every WAV against its checksum. If a file is missing or altered, Depart ignores it and falls back to regular voice design.</li>
+        </ul>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="painting" aria-labelledby="h-painting">
+        <h2 id="h-painting">Scene Painting <span class="dep-chip">Optional</span></h2>
+        <p>Use <strong>See</strong> mode to paint key moments inline, or paint portraits for your Story Cards. Painting runs locally. Without it, everything else in Depart works the same.</p>
+
+        <h3>Apple Silicon: mflux</h3>
+        <ol>
+          <li>Install mflux with <code>uv tool install mflux</code>.</li>
+          <li>Put each image model folder in <code>models/image_models/standard/&lt;name&gt;/</code>. Depart detects them automatically, and you can pick one in Story Tools.</li>
+          <li>Optionally, add a <code>model.json</code> in each folder, e.g. <code>{ "name": "Z-Image Turbo", "kind": "z-image-turbo" }</code>.</li>
+        </ol>
+        <ul>
+          <li><strong>Z-Image-Turbo</strong>: the fast 9-step default for scenes.</li>
+          <li><strong>FLUX.2-klein-4B</strong>: fast, 4 steps, and supports reference images, which keeps portraits consistent.</li>
+          <li><strong>Qwen-Image-2.1-Turbo</strong>: 8 steps, good for general scenes.</li>
+        </ul>
+        <p>While a picture paints, Depart frees memory by unloading the story model briefly, then reloads it.</p>
+
+        <h3>Windows, Linux, Intel macOS: KoboldCpp Built-In SD / sd-webui / openai-images</h3>
+        <p>Run any local image server, then add one matching <code>painter</code> line to <code>config.local.json</code>:</p>
+<pre><code>"painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:5011" }       // KoboldCpp started with --sdmodel
+"painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:7860" }       // Forge / Automatic1111 / SD.Next
+"painter": { "provider": "openai-images", "endpoint": "http://127.0.0.1:8080" }  // local OpenAI Images API</code></pre>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="remote" aria-labelledby="h-remote">
+        <h2 id="h-remote">Phone &amp; tablet access <span class="dep-chip">Optional</span></h2>
+        <p>Only set this up if you want to play from another device. It uses <strong>Tailscale</strong>, a private network between your own devices, plus <strong>Depart Gate</strong>, which handles sign-in with passkeys, Face ID, or a password. On this computer, keep using <code>http://127.0.0.1:8000</code>, which needs neither.</p>
+        <ol>
+          <li>Install <a class="dep-inline-link" href="https://tailscale.com" target="_blank" rel="noopener noreferrer">Tailscale</a> on this computer and on your phone or tablet, and sign in to both.</li>
+          <li>Add <code>"gate": { "enabled": true, "port": 8001, "hosts": [], "tailscaleServe": true }</code> to <code>config.local.json</code>. Leaving <code>hosts</code> empty lets Depart discover your Tailscale name automatically.</li>
+          <li>Restart Depart: <code>node bin/depart.mjs start --restart --detach</code>.</li>
+          <li>Run <code>node bin/depart.mjs gate pair</code> and open the printed link on your phone. Then choose <strong>Turn on Face ID / Passkey</strong> or <strong>Set a password instead</strong>.</li>
+        </ol>
+        <p>To invite friends or family, run <code>node bin/depart.mjs gate user add &lt;name&gt;</code>. Each account gets its own stories and settings. Run <code>node bin/depart.mjs gate status</code> to see accounts and active links.</p>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="troubleshooting" aria-labelledby="h-troubleshooting">
+        <h2 id="h-troubleshooting">Troubleshooting</h2>
+        <ul>
+          <li><strong>Run a health check first.</strong> <code>node bin/depart.mjs doctor</code> (or <code>npm run doctor</code>) checks Node.js, memory, models, and the optional add-ons. Add-ons you haven't set up show as <em>optional</em>, not broken.</li>
+          <li><strong>"No local models detected":</strong> make sure your AI engine is running, then click <strong>Refresh</strong> in <strong>Story Tools -&gt; AI</strong>, or rerun <strong>Setup Local AI</strong>.</li>
+          <li><strong>Port 8000 already in use:</strong> run <code>node bin/depart.mjs start --port 8010</code>, or set <code>"port"</code> in <code>config.local.json</code>.</li>
+          <li><strong>Slow replies or out of memory:</strong> lower <code>kcpp.contextSize</code> and <code>kcpp.gpuLayers</code>, or choose a lighter model from <a class="dep-inline-link" href="#models">Story models</a>.</li>
+          <li><strong>Windows says "running scripts is disabled":</strong> use <code>scripts\Install_Depart.bat</code>, or add <code>-ExecutionPolicy Bypass</code> as shown in <a class="dep-inline-link" href="#quickstart">Quick start</a>. If <code>node</code> isn't recognized right after installing it, open a new terminal window.</li>
+          <li><strong>macOS blocks the KoboldCpp binary:</strong> run <code>xattr -d com.apple.quarantine models/koboldcpp-mac-arm64</code> on the file you downloaded.</li>
+          <li><strong>Linux with no desktop browser:</strong> start Depart without <code>--open</code>, then visit <code>http://127.0.0.1:8000</code> from a browser on the same machine.</li>
+          <li><strong>"Read Aloud isn't set up on this computer yet":</strong> Read Aloud is optional so the base install stays small. Click <strong>Set up Read Aloud</strong> in the prompt<span class="dep-admin-only"> or jump to <a class="dep-inline-link" href="#setup" data-jump-step="voices">Step 2 (Read Aloud) in Guided Setup</a></span> (see also <a class="dep-inline-link" href="#voices">Read Aloud &amp; custom voices</a>).</li>
+          <li><strong>A cloned voice preset doesn't appear.</strong> Check each of these:
+            <ul>
+              <li>The WAV passes the <code>node -e</code> check above.</li>
+              <li>The checksum is lowercase and matches the current file. Recompute it after any edit.</li>
+              <li>The <code>id</code> and file names use only letters, digits, and hyphens.</li>
+              <li><code>spokenTranscript</code> is at most 300 characters.</li>
+              <li>Every take with a <code>seed</code> also has <code>temperature</code> and <code>top_p</code>.</li>
+              <li>The story's World Pack allows presets.</li>
+            </ul>
+          </li>
+          <li><strong>Back up your stories</strong> with <code>node bin/depart.mjs backup --dest ./backups</code>. Backups are encrypted, and <code>verify</code> and <code>restore</code> work on every OS.</li>
+          <li><strong>Uninstall or cleanly reinstall:</strong> double-click <code>Uninstall_Depart.bat</code> (Windows), <code>Uninstall_Depart.command</code> (macOS), or run <code>./Uninstall_Depart.sh</code> (Linux) in your Depart folder. See <a class="dep-inline-link" href="#uninstall">Uninstall &amp; clean reinstall</a> below for full details and options.</li>
+        </ul>
+      </section>
+
+      <!-- ============================================================ -->
+      <section class="dep-card dep-about-card dep-help-card" id="uninstall" aria-labelledby="h-uninstall">
+        <h2 id="h-uninstall">Uninstall &amp; clean reinstall</h2>
+        <p>Every Depart install places an uninstaller directly inside your Depart folder so you don't have to hunt for it. By default, uninstalling <strong>keeps your stories and downloaded AI models</strong> so you can do a fresh reinstall without re-downloading large <code>.gguf</code> files.</p>
+
+        <h3>Run the uninstaller</h3>
+        <ul>
+          <li><strong>Windows:</strong> double-click <code>Uninstall_Depart.bat</code> in your Depart folder (default <code>%USERPROFILE%\Documents\Depart</code>), or run PowerShell:</li>
+        </ul>
+<pre><code>powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1</code></pre>
+        <ul>
+          <li><strong>macOS:</strong> double-click <code>Uninstall_Depart.command</code> in your Depart folder (default <code>~/Documents/Depart</code>), or run in Terminal:</li>
+        </ul>
+<pre><code>./Uninstall_Depart.command   # or: ./scripts/uninstall.sh</code></pre>
+        <ul>
+          <li><strong>Linux:</strong> run the uninstaller in your Depart folder:</li>
+        </ul>
+<pre><code>./Uninstall_Depart.sh        # or: ./scripts/uninstall.sh</code></pre>
+
+        <h3>What the uninstaller does (safety &amp; cleanup logic)</h3>
+        <ol>
+          <li><strong>Verifies the target folder first:</strong> checks for a genuine Depart install (<code>package.json</code> with <code>"name": "depart"</code> and <code>bin/depart.mjs</code>) and refuses to touch drive roots, your home folder, or unrelated directories. Copies itself to a temp file and leaves the folder before deleting so file handles release cleanly.</li>
+          <li><strong>Stops running processes safely:</strong> runs <code>depart stop --force</code> and stops any KoboldCpp process running from inside that Depart folder.</li>
+          <li><strong>Removes shortcuts for this install only:</strong> deletes the Desktop / app-menu launcher (<code>Depart.lnk</code>, <code>Depart.app</code>, or <code>Depart.desktop</code>) only if it points to that exact Depart folder.</li>
+          <li><strong>Removes app files &amp; bundled runtime:</strong> deletes Depart's app folders (<code>bin/</code>, <code>server/</code>, <code>shared/</code>, <code>web/</code>, <code>scripts/</code>, <code>docs/</code>, <code>examples/</code>, <code>tests/</code>), <code>node_modules/</code>, portable Node.js (<code>.runtime/</code>), temporary update folders, runtime metadata, and the root <code>Uninstall_Depart.*</code> launcher.</li>
+          <li><strong>Protects your stories &amp; models by default:</strong>
+            <ul>
+              <li><strong>Kept by default:</strong> your downloaded <code>.gguf</code> / image models (<code>models/</code>, <code>tts/</code>, <code>.depart-tts.noindex/</code>) and your stories, Story Cards, and backups (<code>data/</code>, <code>data.noindex/</code>, <code>backups/</code>).</li>
+              <li><strong>Always cleaned from <code>models/</code>:</strong> Depart-generated KoboldCpp binaries (<code>koboldcpp*</code>), <code>kcpp-admin/</code>, <code>kcpp-tmp/</code>, <code>.kcpp-*</code> password files, and <code>depart-*.kcpps</code> profiles so no runtime clutter is left behind.</li>
+              <li><strong>Optional removal:</strong> asks whether to keep <code>config.local.json</code> (default no for a clean reinstall), and removes models or stories only if you choose <strong>No</strong> when asked to keep them or pass <code>--all</code> / <code>-All</code>. If the folder is empty afterward (and not a <code>.git</code> checkout), the root folder is removed too.</li>
+            </ul>
+          </li>
+        </ol>
+
+        <h3>Clean reinstall &amp; command-line options</h3>
+        <p>After an app-only uninstall, re-running the installer into the same folder automatically preserves your kept <code>models/</code> and stories — or install somewhere new and point Step 1's <strong>Models folder</strong> to your kept <code>models/</code> directory.</p>
+<pre><code># macOS / Linux — clean app + config removal, keeping models &amp; stories without prompts
+./scripts/uninstall.sh --keep-models --keep-data --yes
+
+# macOS / Linux — remove EVERYTHING (stories, backups, config, and models)
+./scripts/uninstall.sh --all
+
+# Target a specific folder on macOS / Linux
+./scripts/uninstall.sh --dir ~/Documents/Depart</code></pre>
+<pre><code># Windows PowerShell — clean app + config removal, keeping models &amp; stories without prompts
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -KeepModels -KeepData -Yes
+
+# Windows PowerShell — remove EVERYTHING (stories, backups, config, and models)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -All
+
+# Target a specific folder on Windows PowerShell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -Dir "$env:USERPROFILE\Documents\Depart"</code></pre>
+      </section>
+
+      <div class="dep-about-cta">
+        <a class="dep-btn dep-btn-primary dep-about-cta-btn" href="/">Return to Depart</a>
+        <a class="dep-btn dep-about-cta-btn" href="/guide">Full User Guide</a>
+        <a class="dep-btn dep-about-cta-btn" href="/about">About Depart</a>
+      </div>
+    </main>
+
+    <footer class="dep-about-footer">
+      <span>Depart by <a class="dep-inline-link" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Cantos AI</a></span>
+      <span aria-hidden="true">|</span>
+      <span id="aboutFooterVer">v0.1.0</span>
+    </footer>
+  </div>
+  <script type="module" src="/js/help.js"></script>
+</body>
+</html>

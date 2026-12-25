@@ -1,0 +1,3819 @@
+/**
+ * Depart Web UI Core Tests.
+ * Covers api.js, store.js, stream.js/live-reveal.js, viewport.js, static asset & theme invariants,
+ * branding checks, persistence/undo/redo/Do/Say grammar, and Gate wake recovery.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+    startTestServer,
+    makeSseResponse,
+    makeMemoryStorage,
+    withMockGlobals,
+    makeMockEl,
+    makeComposerEls,
+    makeTurnRunnerOptions,
+    makeSessionFlowOptions,
+} from './lib/fixtures.mjs';
+import { createApi } from '../web/js/api.js';
+import { createStore } from '../web/js/store.js';
+import { splitReasoning, parseSseChunk, streamRelayTurn, resumePendingTurn } from '../web/js/stream.js';
+import { formatStaticProseHtml, createLiveReveal } from '../web/js/live-reveal.js';
+import { html, raw, setHtml } from '../web/js/html.js';
+import { createUiDialogs } from '../web/js/modals.js';
+import { bindViewport } from '../web/js/viewport.js';
+import { createTurnRunner } from '../web/js/turn-runner.js';
+import { createPersistenceController } from '../web/js/persistence.js';
+import { createContinuityController } from '../web/js/continuity-ui.js';
+import { createExtrasController } from '../web/js/extras.js';
+import { readExpansion, parseMoves, sceneGuidance, sceneForTurn } from '../shared/lib/gameplay.js';
+import { findStoryNames, mentionSentences, recapText, parseMemoryOutput, forkMetadata, jumpPrefix } from '../shared/lib/memory.js';
+import { setFact, currentFacts, summaryAt, invalidateRange, readContinuity, writeManualSummary, refreshRecap } from '../shared/lib/continuity.js';
+import { readCardDraft } from '../shared/lib/cards.js';
+import { substituteMacros, scanStoryCards } from '../shared/story-cards.mjs';
+import { createContinueBuffer } from '../shared/lib/prediction.js';
+import {
+    isSayLine,
+    formatInput,
+    toSecondPerson,
+    properNouns,
+    storyNameStats,
+    fixNameCase,
+    findSentenceBreaks,
+    trimToLastSentence,
+    wantsPlayerSpeech,
+    parseIdeas,
+    parseCardDraft,
+    storyToText,
+} from '../shared/lib/text.js';
+
+test('api.js: strictly isolates Try endpoints from disk endpoints and retries once after Gate unlock', async () => {
+    const calls = [];
+    let lockedOnce = true;
+    let unlockedCount = 0;
+
+    const fakeFetch = async (url, opts = {}) => {
+        calls.push({ url, method: opts.method, headers: opts.headers, body: opts.body });
+        if (url === '/api/ping' && lockedOnce) {
+            lockedOnce = false;
+            return new Response(JSON.stringify({ error: 'locked' }), {
+                status: 401,
+                headers: { 'Content-Type': 'application/json', 'X-Depart-Gate': 'locked' },
+            });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'X-Depart-Stamp': 'st-1', 'X-Depart-Book': '2' },
+        });
+    };
+
+    const api = createApi({ fetchImpl: fakeFetch, onLocked: async () => { unlockedCount++; } });
+
+    // Gate 401 retry
+    const ping = await api.ping();
+    assert.equal(ping.ok, true);
+    assert.equal(unlockedCount, 1);
+
+    // Try save MUST go to Relay memory, NEVER /api/chats/save
+    await api.saveStory({ avatar: 'A.png', file: 'Try1', tryId: 'try-abc', lines: [{ chat_metadata: {} }] });
+    assert.equal(calls.at(-1).url, '/api/relay/memory/chats/save');
+
+    // Try book save MUST go to Relay memory, NEVER /api/books/edit
+    await api.saveBook({ name: 'Book1', data: { entries: {} }, avatar: 'A.png', file: 'Try1', tryId: 'try-abc' });
+    assert.equal(calls.at(-1).url, '/api/relay/memory/books/edit');
+
+    // Saved story goes to /api/chats/save with X-Depart-If-Stamp
+    await api.saveStory({ avatar: 'A.png', file: 'Main', lines: [{ chat_metadata: {} }], expectedStamp: 'st-0' });
+    assert.equal(calls.at(-1).url, '/api/chats/save');
+    assert.equal(calls.at(-1).headers['X-Depart-If-Stamp'], 'st-0');
+
+    // model switch sends { model: id } matching server/relay/index.mjs
+    await api.switchModel('glistening-gem');
+    assert.equal(calls.at(-1).url, '/api/relay/models/switch');
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { model: 'glistening-gem' });
+
+    // deleteImage MUST isolate Try images strictly to Relay memory endpoint
+    await api.deleteImage({ path: 'api/relay/memory/deadbeef01234567/depart-1.jpg', tryId: 'deadbeef01234567' });
+    assert.equal(calls.at(-1).url, '/api/relay/memory/images/delete');
+    await api.deleteImage({ path: 'user/images/Narrator/depart-2.jpg', tryId: '' });
+    assert.equal(calls.at(-1).url, '/api/images/delete');
+});
+
+test('store.js: StorySession aborts on switch, isolates Try settings & drafts from storage, and undo/redo work', () => {
+    const map = new Map();
+    const fakeStorage = {
+        getItem: k => map.get(k) ?? null,
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: k => map.delete(k),
+    };
+    const store = createStore({ storage: fakeStorage });
+
+    // Saved story persists draft & settings (account-namespaced v2 key)
+    const s1 = store.beginSession({ avatar: 'A.png', file: 'Main', lines: [{ chat_metadata: {} }, { is_user: false, mes: 'One' }] });
+    store.saveDraft('Saved draft');
+    assert.equal(map.get('depart_draft_v2:default-user:A.png::Main'), 'Saved draft');
+    store.updateSetting('length', 'long');
+    assert.equal(store.state.settings.length, 'long');
+
+    // Switching to Try aborts old session controller, never writes Try draft or Try setting to persistent state
+    const s2 = store.beginSession({ avatar: 'A.png', file: 'Try1', tryId: 'try-1', lines: [{ chat_metadata: {} }, { is_user: false, mes: 'Try start' }] });
+    assert.equal(s1.controller.signal.aborted, true);
+    assert.equal(s2.controller.signal.aborted, false);
+    store.saveDraft('Secret Try draft');
+    assert.equal([...map.keys()].some(k => k.includes('Try1')), false, 'Try draft must never hit localStorage');
+    store.updateSetting('length', 'short');
+    assert.equal(store.activeSettings().length, 'short');
+    assert.equal(store.state.settings.length, 'long', 'Try setting change must not mutate saved settings');
+
+    // Undo / Redo
+    store.pushUndoSnapshot();
+    store.state.session.lines.push({ is_user: true, mes: '> You look around.' });
+    assert.equal(store.getMessages().length, 2);
+    assert.equal(store.undo(), true);
+    assert.equal(store.getMessages().length, 1);
+    assert.equal(store.redo(), true);
+    assert.equal(store.getMessages().length, 2);
+});
+
+test('stream.js: strips Qwen <think> & Gemma <|channel>thought, parses split SSE chunks, and splits sentences', () => {
+    const q = splitReasoning('<think>hidden reasoning</think>\n\nThe lantern swings.');
+    assert.equal(q.text, 'The lantern swings.');
+    assert.equal(q.reasoning, 'hidden reasoning');
+    assert.equal(q.inThought, false);
+
+    const open = splitReasoning('<|channel>thought\nstill planning...');
+    assert.equal(open.text, '');
+    assert.equal(open.inThought, true);
+
+    const g = splitReasoning('<|channel>thought\nplan<channel|>Eva nods once.');
+    assert.equal(g.text, 'Eva nods once.');
+
+    // Split SSE across two chunks
+    const p1 = parseSseChunk('', 'data: {"choices":[{"text":"Hel');
+    assert.equal(p1.delta, '');
+    const p2 = parseSseChunk(p1.carry, 'lo!"}]}\n\ndata: [DONE]\n\n');
+    assert.equal(p2.delta, 'Hello!');
+    assert.equal(p2.done, true);
+
+    const lineBreaks = findSentenceBreaks('First line. "Second line!" Third.');
+    assert.equal(lineBreaks.length, 3);
+});
+
+test('viewport.js: tracks 402x812 -> 402x416 keyboard transitions cleanly and snaps scrollY to 0', () => {
+    const listeners = new Map();
+    const styles = new Map();
+    const classes = new Set();
+    let scrolledTo = null;
+    const vvListeners = new Map();
+    const vv = {
+        height: 812,
+        offsetTop: 0,
+        addEventListener: (k, fn) => vvListeners.set(k, fn),
+        removeEventListener: (k) => vvListeners.delete(k),
+    };
+    const fakeWin = {
+        innerHeight: 812,
+        scrollY: 0,
+        scrollX: 0,
+        visualViewport: vv,
+        scrollTo: (x, y) => { scrolledTo = [x, y]; fakeWin.scrollX = x; fakeWin.scrollY = y; },
+        addEventListener: (k, fn) => listeners.set(k, fn),
+        removeEventListener: (k) => listeners.delete(k),
+    };
+    const appEl = {
+        style: { setProperty: (k, v) => styles.set(k, v) },
+        classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
+    };
+    const scrollEl = { scrollHeight: 1200, scrollTop: 700, clientHeight: 500 };
+
+    const vp = bindViewport({ appEl, scrollEl, win: fakeWin });
+    assert.equal(styles.get('--app-h'), '812px');
+    assert.equal(vp.isKeyboardOpen(), false);
+
+    // Simulate iPhone keyboard opening + iOS layout viewport scroll kick
+    vv.height = 416;
+    vv.offsetTop = 0;
+    fakeWin.scrollY = 240;
+    vvListeners.get('resize')();
+    assert.equal(styles.get('--app-h'), '416px');
+    assert.equal(vp.isKeyboardOpen(), true);
+    assert.equal(classes.has('kb-open'), true);
+    assert.deepEqual(scrolledTo, [0, 0]);
+    assert.equal(scrollEl.scrollTop, 1200, 'near-bottom scroll stays pinned to latest text');
+
+    // Simulate keyboard closing
+    vv.height = 812;
+    vvListeners.get('resize')();
+    assert.equal(styles.get('--app-h'), '812px');
+    assert.equal(vp.isKeyboardOpen(), false);
+    assert.equal(classes.has('kb-open'), false);
+    vp.destroy();
+});
+
+test('viewport.js: fixes iOS standalone black-translucent chin gap while staying exact on Safari, iPad Split View, Android, and desktop', () => {
+    function makeEnv({ standalone = false, coarse = false, sw = 402, sh = 874, iw = 402, ih = 812, vvH = 812, safeTop = 0, activeTag = '' } = {}) {
+        const listeners = new Map();
+        const vvListeners = new Map();
+        const appStyles = new Map();
+        const rootStyles = new Map();
+        const classes = new Set();
+        const vv = {
+            width: iw,
+            height: vvH,
+            offsetTop: 0,
+            addEventListener: (k, fn) => vvListeners.set(k, fn),
+            removeEventListener: (k) => vvListeners.delete(k),
+        };
+        const doc = {
+            hidden: false,
+            activeElement: activeTag ? { tagName: activeTag } : null,
+            documentElement: { style: { setProperty: (k, v) => rootStyles.set(k, v) } },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const win = {
+            navigator: { standalone },
+            screen: { width: sw, height: sh },
+            innerWidth: iw,
+            innerHeight: ih,
+            scrollX: 0,
+            scrollY: 0,
+            visualViewport: vv,
+            document: doc,
+            matchMedia: (q) => ({ matches: q.includes('coarse') ? coarse : (q.includes('standalone') ? standalone : false) }),
+            getComputedStyle: () => ({ paddingTop: `${safeTop}px` }),
+            scrollTo() {},
+            addEventListener: (k, fn) => listeners.set(k, fn),
+            removeEventListener: (k) => listeners.delete(k),
+        };
+        const appEl = {
+            style: { setProperty: (k, v) => appStyles.set(k, v) },
+            classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
+        };
+        const vp = bindViewport({ appEl, win });
+        return { vp, win, vv, doc, appStyles, rootStyles, classes, fireResize: () => vvListeners.get('resize')?.() };
+    }
+
+    // 1. iPhone 16 Pro standalone PWA (black-translucent): 62px chin shortfall compensated to 874px, keyboard still works, rotation snaps to 402px
+    const ios = makeEnv({ standalone: true, coarse: true, sw: 402, sh: 874, iw: 402, ih: 812, vvH: 812, safeTop: 62 });
+    assert.equal(ios.appStyles.get('--app-h'), '874px');
+    assert.equal(ios.rootStyles.get('--app-h'), '874px', 'syncs --app-h onto :root for sibling overlays');
+    assert.equal(ios.rootStyles.get('--app-full-h'), '874px');
+    assert.equal(ios.vp.isKeyboardOpen(), false);
+    // Open keyboard (538px visible above 336px keyboard)
+    ios.doc.activeElement = { tagName: 'TEXTAREA' };
+    ios.vv.height = 538;
+    ios.fireResize();
+    assert.equal(ios.appStyles.get('--app-h'), '538px');
+    assert.equal(ios.rootStyles.get('--app-full-h'), '874px');
+    assert.equal(ios.vp.isKeyboardOpen(), true);
+    // Close keyboard -> restores full 874px without chin gap
+    ios.doc.activeElement = null;
+    ios.vv.height = 812;
+    ios.fireResize();
+    assert.equal(ios.appStyles.get('--app-h'), '874px');
+    assert.equal(ios.vp.isKeyboardOpen(), false);
+    // Rotate to landscape (874x402, safeTop=0)
+    ios.win.innerWidth = 874;
+    ios.win.innerHeight = 402;
+    ios.vv.width = 874;
+    ios.vv.height = 402;
+    ios.win.getComputedStyle = () => ({ paddingTop: '0px' });
+    ios.fireResize();
+    assert.equal(ios.appStyles.get('--app-h'), '402px');
+    assert.equal(ios.rootStyles.get('--app-full-h'), '402px');
+    ios.vp.destroy();
+
+    // 2. Old non-black-translucent iOS WebClip (safeTop=0): must NOT inflate 812px to 874px
+    const oldClip = makeEnv({ standalone: true, coarse: true, sw: 402, sh: 874, iw: 402, ih: 812, vvH: 812, safeTop: 0 });
+    assert.equal(oldClip.appStyles.get('--app-h'), '812px');
+    oldClip.vp.destroy();
+
+    // 3. Regular iOS Safari browser tab (standalone=false): respects Safari toolbar height (726px)
+    const safariTab = makeEnv({ standalone: false, coarse: true, sw: 402, sh: 874, iw: 402, ih: 726, vvH: 726, safeTop: 0 });
+    assert.equal(safariTab.appStyles.get('--app-h'), '726px');
+    safariTab.vp.destroy();
+
+    // 4. iPad Split View standalone (innerWidth 507 != screen.width 1024): uses scene height, not screen height
+    const ipadSplit = makeEnv({ standalone: true, coarse: true, sw: 1024, sh: 1366, iw: 507, ih: 1300, vvH: 1300, safeTop: 24 });
+    assert.equal(ipadSplit.appStyles.get('--app-h'), '1300px');
+    ipadSplit.vp.destroy();
+
+    // 5. Desktop browser vertical window shrink (1280x900 -> 1280x650): updates cleanly and NEVER triggers .kb-open
+    const desk = makeEnv({ standalone: false, coarse: false, sw: 1728, sh: 1117, iw: 1280, ih: 900, vvH: 900, safeTop: 0 });
+    assert.equal(desk.appStyles.get('--app-h'), '900px');
+    desk.win.innerHeight = 650;
+    desk.vv.height = 650;
+    desk.fireResize();
+    assert.equal(desk.appStyles.get('--app-h'), '650px');
+    assert.equal(desk.rootStyles.get('--app-full-h'), '650px');
+    assert.equal(desk.vp.isKeyboardOpen(), false);
+    assert.equal(desk.classes.has('kb-open'), false);
+    desk.vp.destroy();
+
+    // 6. Android Chrome (interactive-widget=resizes-content): innerHeight & vv.height shrink together while typing
+    const android = makeEnv({ standalone: false, coarse: true, sw: 412, sh: 915, iw: 412, ih: 840, vvH: 840, safeTop: 0 });
+    android.doc.activeElement = { tagName: 'TEXTAREA' };
+    android.win.innerHeight = 520;
+    android.vv.height = 520;
+    android.fireResize();
+    assert.equal(android.appStyles.get('--app-h'), '520px');
+    assert.equal(android.vp.isKeyboardOpen(), true);
+    android.doc.activeElement = null;
+    android.win.innerHeight = 840;
+    android.vv.height = 840;
+    android.fireResize();
+    assert.equal(android.appStyles.get('--app-h'), '840px');
+    assert.equal(android.vp.isKeyboardOpen(), false);
+    android.vp.destroy();
+});
+
+test('viewport.js: iOS standalone focusin settle recovery, innerHeight/vv desync, offsetTop post-snap, and non-blurring nudge', () => {
+    const docListeners = new Map();
+    const timers = [];
+    let nextTimerId = 1;
+    const scrollCalls = [];
+    const appStyles = new Map();
+    const rootStyles = new Map();
+    const classes = new Set();
+    const vv = { width: 393, height: 793, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
+    const doc = {
+        hidden: false,
+        activeElement: null,
+        documentElement: { style: { setProperty: (k, v) => rootStyles.set(k, v) } },
+        addEventListener: (k, fn) => docListeners.set(k, fn),
+        removeEventListener: (k) => docListeners.delete(k),
+    };
+    const win = {
+        navigator: { standalone: true },
+        screen: { width: 393, height: 852 },
+        innerWidth: 393,
+        innerHeight: 793,
+        scrollX: 0,
+        scrollY: 0,
+        visualViewport: vv,
+        document: doc,
+        matchMedia: (q) => ({ matches: q.includes('coarse') || q.includes('standalone') }),
+        getComputedStyle: () => ({ paddingTop: '59px' }),
+        scrollTo: (x, y) => {
+            scrollCalls.push([x, y]);
+            win.scrollX = x;
+            win.scrollY = y;
+            if (y === 0) vv.offsetTop = 0;
+        },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.push({ id, ms, fn, cleared: false });
+            return id;
+        },
+        clearTimeout: (id) => {
+            const t = timers.find(x => x.id === id);
+            if (t) t.cleared = true;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const appEl = {
+        style: { setProperty: (k, v) => appStyles.set(k, v) },
+        classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
+    };
+
+    const vp = bindViewport({ appEl, win });
+    assert.equal(appStyles.get('--app-h'), '852px');
+
+    // 1. Dropped visualViewport.resize on iOS standalone: focusin settle timer picks up delayed shrink
+    const ta = { tagName: 'TEXTAREA' };
+    doc.activeElement = ta;
+    timers.length = 0;
+    docListeners.get('focusin')({ target: ta });
+    // Before keyboard finishes animating, vv is still 793 -> trigger standalone nudge at 240ms
+    const nudge = timers.find(t => t.ms === 240 && !t.cleared);
+    assert.ok(nudge, 'standalone focusin must arm 240ms non-blurring nudge timer');
+    nudge.fn();
+    assert.deepEqual(scrollCalls.slice(-2), [[0, 1], [0, 0]], 'nudge must scrollTo(0,1)->(0,0) without hiding appEl');
+    // Now iOS finishes keyboard animation WITHOUT firing visualViewport.resize; innerHeight shrinks while vv stays stale
+    win.innerHeight = 516;
+    win.scrollY = 180;
+    vv.offsetTop = 180;
+    const settle350 = timers.find(t => t.ms === 350 && !t.cleared);
+    assert.ok(settle350, 'focusin must schedule settle timer');
+    settle350.fn();
+    assert.equal(appStyles.get('--app-h'), '516px', 'must honor shrunk innerHeight while typing even when vv.height is stale');
+    assert.equal(appStyles.get('--app-y'), '0px', 'must re-read vv.offsetTop AFTER scrollTo(0,0)');
+    assert.equal(vp.isKeyboardOpen(), true);
+    assert.equal(classes.has('kb-open'), true);
+
+    // 2. Dismissing keyboard restores full 852px cleanly when vv recovers even if innerHeight lags
+    doc.activeElement = null;
+    vv.height = 793;
+    docListeners.get('focusout')();
+    const blurSettle = timers.filter(t => t.ms === 320 && !t.cleared).pop();
+    blurSettle.fn();
+    assert.equal(appStyles.get('--app-h'), '852px');
+    assert.equal(vp.isKeyboardOpen(), false);
+    vp.destroy();
+});
+
+test('web/ static assets serve cleanly with zero 404s and preserve architecture boundaries', async t => {
+    const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web');
+    const { base } = await startTestServer(t, { prefix: 'dep-s2-', disableRelay: true });
+
+    const webJsFiles = fs.readdirSync(path.join(webDir, 'js')).filter(f => f.endsWith('.js')).sort();
+    const sharedDir = path.resolve(webDir, '../shared');
+    const sharedLibFiles = fs.readdirSync(path.join(sharedDir, 'lib')).filter(f => f.endsWith('.js')).sort();
+    const guideAssetsDir = path.join(webDir, 'assets', 'guide');
+    const guideShots = fs.existsSync(guideAssetsDir)
+        ? fs.readdirSync(guideAssetsDir).filter(f => /\.(?:jpg|jpeg|png|webp)$/i.test(f)).sort()
+        : [];
+    const paths = [
+        '/', '/about', '/help', '/guide', '/manifest.json', '/style.css', '/guide.css', '/apple-touch-icon.png', '/icons/icon.svg',
+        ...guideShots.map(f => `/assets/guide/${f}`),
+        ...webJsFiles.map(f => `/js/${f}`),
+        '/shared/prompt-presets.mjs', '/shared/prompt-format.mjs',
+        ...sharedLibFiles.map(f => `/shared/lib/${f}`),
+    ];
+    for (const p of paths) {
+        const res = await fetch(`${base}${p}`);
+        assert.equal(res.status, 200, `asset ${p} returned ${res.status}`);
+    }
+
+    // Architecture invariant: browser code must NOT load server-only prompt/capability/card compilers
+    const forbiddenBrowserImports = /from\s+['"][^'"]*(?:prompt-builder\.mjs|story-cards\.mjs|model-capabilities\.js)['"]/;
+    for (const ent of fs.readdirSync(path.join(webDir, 'js'))) {
+        if (!ent.endsWith('.js')) continue;
+        const src = fs.readFileSync(path.join(webDir, 'js', ent), 'utf8');
+        assert.doesNotMatch(src, forbiddenBrowserImports, `web/js/${ent} must not import server-only prompt/capability modules`);
+    }
+
+    // Architecture invariant: single-source theme-tokens.js matches server/gate/themes.mjs and static web/style.css
+    const { THEME_IDS, THEME_META_COLORS } = await import('../shared/lib/theme-tokens.js');
+    const { GATE_THEMES, GATE_THEME_META } = await import('../server/gate/themes.mjs');
+    const styleCss = fs.readFileSync(path.join(webDir, 'style.css'), 'utf8');
+    assert.deepEqual(GATE_THEME_META, THEME_META_COLORS);
+    for (const id of THEME_IDS) {
+        assert.equal(GATE_THEMES[id]?.bgColor, THEME_META_COLORS[id], `GATE_THEMES.${id}.bgColor must match THEME_META_COLORS`);
+        assert.ok(styleCss.toLowerCase().includes(THEME_META_COLORS[id].toLowerCase()), `web/style.css must contain theme color ${THEME_META_COLORS[id]} for ${id}`);
+    }
+
+    // /guide search helper unit checks (keeps exported search helpers exercised & verified)
+    const { tokenizeQuery, matchesTerms } = await import('../web/js/guide.js');
+    assert.deepEqual(tokenizeQuery('  Whisper   Banter  '), ['whisper', 'banter']);
+    assert.deepEqual(tokenizeQuery(''), []);
+    assert.equal(matchesTerms('Say mode with Whisper tone and Banter vibe', ['whisper', 'banter']), true);
+    assert.equal(matchesTerms('Say mode with Whisper tone only', ['whisper', 'banter']), false);
+    assert.equal(matchesTerms('Anything matches empty terms', []), true);
+});
+
+test('session regressions: Try draft/image isolation, Undo metadata vs bookmarks, private-view facts, and prediction allowlist', async () => {
+    // 1. store.js: starting a Try clears saved story draft; Undo preserves Plot metadata while delete-Undo restores bookmarks
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'MainStory',
+        lines: [
+            { chat_metadata: { depart: { title: 'Main', essentials: 'Initial', bookmarks: [{ index: 0 }, { index: 2 }], memories: [{ from: 0, to: 1, text: 'm0' }] } } },
+            { is_user: false, mes: 'Passage 0' },
+            { is_user: true, mes: '> You step forward.' },
+            { is_user: false, mes: 'Passage 2' },
+        ],
+    });
+    store.state.draftText = 'Secret saved draft';
+    // Normal turn undo preserves subsequent Plot Essentials edits
+    store.pushUndoSnapshot();
+    store.state.session.lines.push({ is_user: false, mes: 'Passage 3' });
+    store.getMeta().essentials = 'Updated Plot Essentials';
+    assert.equal(store.undo(), true);
+    assert.equal(store.getMessages().length, 3);
+    assert.equal(store.getMeta().essentials, 'Updated Plot Essentials', 'Undo must not wipe Plot Essentials saved after turn');
+
+    // Delete-passage undo restores bookmarks & memories without touching Plot Essentials
+    store.pushUndoSnapshot({ trackBookmarks: true, trackMemories: true });
+    store.state.session.lines.splice(1, 1); // delete Passage 0
+    store.getMeta().bookmarks = [{ index: 1 }];
+    store.getMeta().memories = [];
+    assert.equal(store.undo(), true);
+    assert.equal(store.getMessages().length, 3);
+    assert.deepEqual(store.getMeta().bookmarks, [{ index: 0 }, { index: 2 }]);
+    assert.equal(store.getMeta().memories.length, 1);
+    assert.equal(store.getMeta().essentials, 'Updated Plot Essentials');
+    assert.equal(store.redo(), true);
+    assert.deepEqual(store.getMeta().bookmarks, [{ index: 1 }]);
+
+    // Starting a Try clears saved draftText so saved drafts never leak into a fresh Try
+    store.state.draftText = 'Saved draft leak test';
+    store.beginSession({ avatar: 'Narrator.png', file: 'Depart Try abc', tryId: 'abc123', parent: 'MainStory', lines: [{}] });
+    assert.equal(store.state.draftText, '');
+
+    // 2. api.js: deleting an inherited parent picture inside a Try does NOT call disk or memory delete endpoints
+    const calls = [];
+    const api = createApi({
+        fetchImpl: async (url) => {
+            calls.push(url);
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+    });
+    const inherited = await api.deleteImage({ path: '/user/images/Narrator/parent-pic.jpg', tryId: 'abc123' });
+    assert.equal(inherited.ok, true);
+    assert.equal(inherited.inherited, true);
+    assert.equal(calls.length, 0, 'Inherited Try picture delete must never hit server delete endpoints');
+
+    // 3. continuity.js: setFact rejects blank topic for private-view fields, accepts valid topic, allows reset
+    const cMeta = {};
+    assert.equal(setFact(cMeta, 'Maren', 'knowledge', 'Knows the cipher', 2, false, ''), false);
+    assert.equal(setFact(cMeta, 'Maren', 'knowledge', 'Knows the cipher', 2, false, 'harbour key'), true);
+    assert.equal(setFact(cMeta, 'Maren', 'knowledge', '', 2, true, ''), true);
+
+    // 4. prediction.js: createContinueBuffer accepts depart_prompt_token and openai-compat
+    let clock = 1000;
+    const sent = [];
+    const owner = { avatar: 'Narrator.png', file: 'MainStory', tryId: '' };
+    const buf = createContinueBuffer({
+        send: async (sub, body) => { sent.push({ sub, body }); return { status: 202 }; },
+        device: 'dev-1',
+        sameStory: (o) => o === owner,
+        now: () => clock,
+        makeKey: () => 'pred-key-1',
+    });
+    const sig1 = new AbortController().signal;
+    buf.bind(sig1, owner);
+    clock += 1000;
+    buf.completed(1, owner, sig1, false, 'normal');
+    clock += 2000;
+    const sig2 = new AbortController().signal;
+    buf.bind(sig2, owner);
+    clock += 1000;
+    buf.completed(2, owner, sig2, false, 'normal');
+    clock += 8000;
+    await buf.prepare(async () => ({
+        depart_prompt_token: 'tok-123',
+        depart_chat: owner.file,
+        depart_avatar: owner.avatar,
+        depart_try_id: '',
+        api_type: 'openai-compat',
+    }), () => true, 3);
+    assert.equal(sent.length, 1, 'createContinueBuffer must submit /predict when depart_prompt_token + openai-compat are used');
+    assert.equal(sent[0].sub, '/predict');
+    assert.equal(sent[0].body.data.depart_prompt_token, 'tok-123');
+    buf.cancel();
+});
+
+test('text & formatting regressions: properNouns/storyNameStats, sentence-initial toSecondPerson, and Do-mode formatInput', () => {
+    // British single-quoted dialogue and stopwords never corrupt player text casing
+    const nouns = properNouns("She looked toward the tower.' Behind her, Mara watched quietly.");
+    assert.equal(nouns.includes('Behind'), false, 'Single-quoted sentence boundary must exclude Behind');
+    assert.equal(nouns.includes('Mara'), true, 'Mid-sentence proper noun Mara must still be detected');
+
+    const msgs = [
+        { is_user: false, mes: "His Lordship arrived. 'Stay,' he said.' Behind the door, Mara waited." },
+        { is_user: false, mes: "His Lordship smiled. 'Soon,' he said.' Behind the curtain, Mara listened." },
+        { is_user: false, mes: "Behind the gate, Mara spoke to His Lordship." },
+    ];
+    const stats = storyNameStats(msgs);
+    assert.equal(stats.has('his'), false, 'Stopword "his" must never be promoted into storyNameStats');
+    assert.equal(stats.has('behind'), false, 'Stopword "behind" must never be promoted into storyNameStats');
+    assert.equal(stats.get('mara')?.spelling, 'Mara');
+    assert.equal(fixNameCase('I wait behind his chair and nod to mara', null, msgs), 'I wait behind his chair and nod to Mara');
+
+    // sentence-initial I/My keep capitalization after sentence boundaries
+    assert.equal(toSecondPerson('I wait. I listen.'), 'You wait. You listen.');
+    assert.equal(toSecondPerson('I listen and I wait.'), 'You listen and you wait.');
+    assert.equal(toSecondPerson("I'm ready. I've packed."), "You're ready. You've packed.");
+    assert.equal(toSecondPerson('"Stop!" I shout.'), '"Stop!" you shout.');
+    assert.equal(formatInput('I wait. I listen.', 'do', []).text, '> You wait. You listen.');
+    assert.equal(formatInput('My hand shakes. My heart races.', 'do', []).text, '> Your hand shakes. Your heart races.');
+    assert.equal(formatInput('I pause, then I step inside.', 'do', []).text, '> You pause, then you step inside.');
+
+    // Do-mode formatInput never prepends "You " before We/If subordinate clauses
+    assert.equal(formatInput('We ease the Patient Wren into Berth Four.', 'do', []).text, '> We ease the Patient Wren into Berth Four.');
+    assert.equal(formatInput("We're stepping back quietly.", 'do', []).text, "> We're stepping back quietly.");
+    assert.equal(formatInput('If Company-LEDGER is listening, I stay silent.', 'do', []).text, '> If Company-LEDGER is listening, you stay silent.');
+    assert.equal(formatInput('When the guards pass, we slip through the gate.', 'do', []).text, '> When the guards pass, we slip through the gate.');
+    assert.equal(formatInput('If the door is unlocked, open it', 'do', []).text, '> If the door is unlocked, open it.');
+    assert.equal(formatInput('Inspect the lantern', 'do', []).text, '> You inspect the lantern.');
+    assert.equal(formatInput('Slowly open the door', 'do', []).text, '> You slowly open the door.');
+});
+
+test('turn lifecycle regression: runGeneration enters active/progress immediately and aborts background helpers', async () => {
+    const store = createStore();
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'TestStory',
+        lines: [
+            { chat_metadata: { depart: { title: 'Test' } } },
+            { name: 'Narrator', is_user: false, mes: 'An iron lantern sways above the wet pier.' },
+            { name: 'Alex', is_user: true, mes: '> You look toward the fog.' },
+        ],
+    });
+
+    let bgAborted = false;
+    let releaseNonBg = null;
+    const api = {
+        acquireWakeLock() {},
+        releaseWakeLock() {},
+        abortTurn() {},
+        async helper(_params, signal) {
+            return new Promise((resolve, reject) => {
+                if (releaseNonBg === 'arm') {
+                    releaseNonBg = () => resolve({ text: 'done', restored: true });
+                }
+                signal?.addEventListener('abort', () => {
+                    bgAborted = true;
+                    reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+                }, { once: true });
+            });
+        },
+        async buildPrompt() { return { prompt: 'p', stop: [] }; },
+    };
+
+    const trOpts = makeTurnRunnerOptions({
+        store,
+        api,
+        continuity: { runAutoMemory: async () => 0, memorizedThrough: () => 0 },
+    });
+    const { readProgressEl } = trOpts;
+    const runner = createTurnRunner(trOpts);
+
+    // 1. Background auto-memory helper is aborted immediately while generating.active & spinner are already on
+    const bgJob = runner.runFaithfulHelper({ systemPrompt: 'sys', prompt: 'mem', background: true }).catch(() => 'aborted');
+    const genPromise = runner.runGeneration({ type: 'normal' });
+    assert.equal(store.state.generating.active, true, 'generating.active must turn true immediately before waiting');
+    assert.equal(readProgressEl.hidden, false, 'progress spinner must show immediately before waiting');
+    assert.equal(bgAborted, true, 'background helper signal must abort immediately when a turn starts');
+    await bgJob;
+    await runner.stopGeneration();
+    await genPromise;
+    assert.equal(store.state.generating.active, false, 'generating.active resets cleanly on abort');
+    assert.equal(readProgressEl.hidden, true, 'progress spinner hides cleanly on abort');
+    assert.equal(store.state.session.lines[0].chat_metadata.depart.title, 'Test', 'header line[0] untouched');
+
+    // 2. Non-background helper is NOT aborted, but spinner is active and Stop cleans up safely without touching lines[0]
+    releaseNonBg = 'arm';
+    const manualJob = runner.runFaithfulHelper({ systemPrompt: 'sys', prompt: 'manual', background: false });
+    const genPromise2 = runner.runGeneration({ type: 'normal' });
+    assert.equal(store.state.generating.active, true, 'generating.active must turn true while awaiting manual helper');
+    assert.equal(readProgressEl.hidden, false, 'progress spinner must show while awaiting manual helper');
+    await runner.stopGeneration();
+    await genPromise2;
+    assert.equal(store.state.generating.active, false, 'stopGeneration while awaiting manual helper resets active=false');
+    assert.equal(readProgressEl.hidden, true, 'stopGeneration while awaiting manual helper hides spinner');
+    assert.equal(store.state.session.lines.length, 3, 'no phantom line pushed or header removed');
+    releaseNonBg();
+    await manualJob;
+});
+
+test('core regressions: continuity safety, undo/redo, fact shifting, parsers, prose edge cases, and SSE clean-EOF recovery', async () => {
+    // 1. Undefined meta.memories never crashes currentFacts, summaryAt, invalidateRange, or forkMetadata
+    const emptyMeta = {};
+    assert.deepEqual(currentFacts(emptyMeta), []);
+    assert.equal(summaryAt(emptyMeta), '');
+    assert.equal(setFact(emptyMeta, 'Maren', 'location', 'harbor', 0), true);
+    assert.equal(currentFacts(emptyMeta).length, 1);
+    assert.equal(summaryAt(emptyMeta), '');
+    const forked = forkMetadata({ depart: { continuityVersion: 1, bookmarks: [{ index: 1 }, { index: 8 }] } }, {
+        index: 3, total: 10, parentId: 'p', parentTitle: 'P', title: 'F', rootTitle: 'P', integrity: 'id-1',
+    });
+    assert.deepEqual(forked.metadata.depart.bookmarks, [{ index: 1 }]);
+
+    // 2. Deleting an earlier passage shifts tail pinned facts instead of deleting them
+    const factMeta = { continuityVersion: 1, memories: [], factEdits: [{ subject: 'Maren', field: 'location', value: 'pier', at: 9 }] };
+    invalidateRange(factMeta, 2, 9, true);
+    assert.equal(factMeta.factEdits.length, 1);
+    assert.equal(factMeta.factEdits[0].at, 8);
+
+    // 3. writeManualSummary & refreshRecap keep user summary edits active in summaryAt
+    const sumMeta = {
+        continuityVersion: 1,
+        memories: [{ id: 'm0', from: 0, to: 9, text: 'Raw arc one.', arc: 'Raw arc one.' }],
+    };
+    writeManualSummary(sumMeta, 'Condensed handcrafted recap.');
+    assert.equal(summaryAt(sumMeta, 20), 'Condensed handcrafted recap.');
+    refreshRecap(sumMeta);
+    assert.equal(sumMeta.storySummary, 'Condensed handcrafted recap.');
+
+    // 4. store.undo() restores full continuity state (storySummary, arcDigest, summaryBase, factEdits)
+    const st = createStore();
+    st.beginSession({
+        avatar: 'Narrator.png',
+        file: 'ContUndo',
+        lines: [
+            {
+                chat_metadata: {
+                    depart: {
+                        continuityVersion: 1,
+                        memories: [{ id: 'm0', from: 0, to: 2, text: 'Mira stole the key.', arc: 'Mira stole the key.' }],
+                        storySummary: 'Mira stole the key.',
+                        promptSummary: 'Mira stole the key.',
+                        arcDigest: { to: 2, text: 'Digest.' },
+                        summaryBase: { to: 2, at: 2, text: 'Base.' },
+                        factEdits: [{ subject: 'Mira', field: 'holder', value: 'brass key', at: 2 }],
+                    },
+                },
+            },
+            { is_user: false, mes: 'Passage 0' },
+            { is_user: true, mes: 'Passage 1' },
+            { is_user: false, mes: 'Passage 2' },
+        ],
+    });
+    st.pushUndoSnapshot({ trackBookmarks: true, trackMemories: true });
+    st.state.session.lines.splice(2, 1);
+    invalidateRange(st.getMeta(), 1, 2, true);
+    assert.equal(st.undo(), true);
+    assert.equal(st.getMeta().storySummary, 'Mira stole the key.');
+    assert.equal(st.getMeta().arcDigest?.text, 'Digest.');
+    assert.equal(st.getMeta().summaryBase?.text, 'Base.');
+    assert.equal(st.getMeta().factEdits?.length, 1);
+
+    // 5. findStoryNames Unicode/apostrophe/hyphen/camelCase & abbreviation-safe splitters
+    const nameMsgs = Array.from({ length: 4 }, (_, i) => ({
+        is_user: false,
+        mes: `In room ${i}, O'Connor met Jean-Luc, K'Varr, McAllister, and Renée by the console.`,
+    }));
+    const foundNames = findStoryNames(nameMsgs, [], 3).map(x => x.name);
+    for (const expected of ["O'Connor", 'Jean-Luc', "K'Varr", 'McAllister', 'Renée']) {
+        assert.equal(foundNames.includes(expected), true, `findStoryNames must detect ${expected}`);
+    }
+    assert.equal(trimToLastSentence('You step into the ward. Dr. Hale lifts his lantern and walks toward'), 'You step into the ward.');
+    assert.equal(recapText([{ text: 'Dr. Hale met Mr. Vance at the pier. They inspected the 3.5-meter hull.' }], 2), 'Dr. Hale met Mr. Vance at the pier. They inspected the 3.5-meter hull.');
+    assert.equal(mentionSentences('Dr. Hale checked the compass. He frowned.', ['dr. hale']), 'Dr. Hale checked the compass. He frowned.');
+    const splitParts = (s) => {
+        const out = [];
+        let start = 0;
+        for (const end of findSentenceBreaks(s)) { out.push(s.slice(start, end).trim()); start = end; }
+        if (s.slice(start).trim()) out.push(s.slice(start).trim());
+        return out;
+    };
+    assert.deepEqual(splitParts('The ledge is 3.5 meters wide. Dr. Hale stepped forward.'), ['The ledge is 3.5 meters wide.', 'Dr. Hale stepped forward.']);
+    assert.deepEqual(splitParts('...he whispered.'), ['...he whispered.']);
+
+    // 6. Prose formatting, quotes, contractions, Time Skip, ideas/card/continuity parsers, story-cards Unicode
+    assert.equal(formatInput("Let's search the cellar", 'do', []).text, "> Let's search the cellar.");
+    assert.equal(formatInput('"Wait!" I shout and run', 'do', []).text, '> "Wait!" you shout and run.');
+    assert.equal(formatInput('Dr. Hale and I walk outside', 'do', []).text, '> Dr. Hale and you walk outside.');
+    assert.equal(formatInput('Am I bleeding?', 'do', []).text, '> Are you bleeding?');
+    assert.equal(formatInput('Was I followed?', 'do', []).text, '> Were you followed?');
+    assert.equal(formatInput('You grab my sword', 'do', []).text, '> You grab your sword.');
+    assert.equal(toSecondPerson('I say "Stop!" I grab the lantern.'), 'You say "Stop!" You grab the lantern.');
+    assert.equal(formatInput('don’t you see it', 'say', []).text, '> You say "Don’t you see it?"');
+    assert.equal(formatInput("I'm ready. Are we leaving", 'say', []).text, '> You say "I\'m ready. Are we leaving?"');
+    assert.equal(formatInput('What happened? I saw nothing', 'say', []).text, '> You say "What happened? I saw nothing."');
+    assert.equal(formatInput('May 5th is tomorrow', 'say', []).text, '> You say "May 5th is tomorrow."');
+    assert.equal(formatInput('Wait—', 'say', []).text, '> You say "Wait—"');
+    const embeddedSay = formatInput('He called it "the vault"', 'say', []).text;
+    assert.equal(embeddedSay, '> You say "He called it "the vault"."');
+    assert.equal(isSayLine({ is_user: true, is_system: false, mes: embeddedSay }), true);
+    assert.equal(wantsPlayerSpeech("> You're explaining the map to Mira."), true);
+    assert.equal(wantsPlayerSpeech('> You tell her nothing.'), false);
+
+    // Shouted caps don't corrupt lowercase player verbs; curly-apostrophe names match straight typing
+    const shoutChat = [{ is_user: false, mes: '"RUN!" she screams. "DUCK! HIDE! FREEZE!" Across the deck, O’Connor handed the chart to K’Varr.' }];
+    assert.equal(fixNameCase("I run and hide behind o'connor and k'varr", null, shoutChat), "I run and hide behind O’Connor and K’Varr");
+
+    // Time skip recognition for both Skip ahead and Skip forward
+    const skipMsg = { is_user: true, mes: '[Direction: Skip ahead to The next morning.]' };
+    assert.match(sceneGuidance(sceneForTurn([{ is_user: false, mes: 'Night.' }, skipMsg], 'normal')), /Arrive at the requested time/);
+    assert.match(storyToText([{ is_user: false, mes: 'Night.' }, skipMsg, { is_user: false, mes: 'Dawn.' }], 'Lighthouse'), /--- The next morning\.\.\. ---/);
+
+    // Continuity, Card, Ideas, Expansion, Story Cards Unicode & macro escaping
+    const cont = readContinuity('```\nTitle: The Vault\nMemory: Traveler and Mira went inside.\nKeys: Mira, vault\nArc: Mira entered the vault.\n1. Mira | condition | sprained left wrist\nState: Player | location | vault\n```', 'You and Mira went into the vault where Mira sprained her left wrist.', parseMemoryOutput, 'The Traveler');
+    assert.equal(cont.title, 'The Vault');
+    assert.equal(cont.text, 'Traveler and Mira went inside.');
+    assert.equal(cont.changes.length, 2);
+    assert.deepEqual(parseMemoryOutput('Keys: Mira, vault\n**Memory:** Mira opened the vault.'), { text: 'Mira opened the vault.', keys: ['Mira', 'vault'] });
+    assert.equal(readCardDraft('**[[CARD]]**:\nMira is a harbor scout.\n**[[END]]**', { content: '' }, 'draft')?.content, 'Mira is a harbor scout.');
+    assert.equal(parseCardDraft('Card: She has one rule about small talk: never ask about the harbor.\nLooks: Tall woman.').talk, '');
+    assert.equal(parseMoves('Do | Ask about "the vault"')[0]?.text, 'Ask about "the vault"');
+    assert.equal(parseIdeas('<THINK>plan</THINK>\nInspect the "lock"')[0], 'Inspect the "lock"');
+    assert.equal(readExpansion('Direct: Focus on Mira.', 'direct'), 'Focus on Mira.');
+    assert.equal(substituteMacros('Hello {{user}}!', { user: 'A$&B' }), 'Hello A$&B!');
+    assert.equal(jumpPrefix('SYS oldsum END\nTurn 1 prose\nTurn 2 prose\n', {
+        messages: [{ index: 0, text: 'Turn 1 prose' }, { index: 1, text: 'Turn 2 prose' }],
+        nextIndex: 1, lastIndex: 1, oldSummary: 'oldsum', newSummary: '$$50 $&', sequences: ['Turn '],
+    })?.includes('$$50 $&'), true);
+    const bookData = { entries: { 0: { uid: 0, comment: 'Ren', order: 100, position: 0, key: ['Ren'], matchWholeWords: true, content: 'Ren card' } } };
+    const accentedChat = [{ is_user: false, mes: 'René inspected the pier.' }];
+    const scannedAccented = await scanStoryCards({
+        chat: accentedChat,
+        coreChat: accentedChat,
+        books: { chatBook: 'B', loadBook: () => bookData },
+        countTokens: async (s) => Math.ceil(String(s || '').length / 4),
+    });
+    assert.equal(scannedAccented.activatedEntries.length, 0, 'Whole-word match for Ren must not trigger inside René');
+    const exactChat = [{ is_user: false, mes: 'Ren inspected the pier.' }];
+    const scannedExact = await scanStoryCards({
+        chat: exactChat,
+        coreChat: exactChat,
+        books: { chatBook: 'B', loadBook: () => bookData },
+        countTokens: async (s) => Math.ceil(String(s || '').length / 4),
+    });
+    assert.equal(scannedExact.activatedEntries.length, 1, 'Whole-word match for Ren must trigger on exact word Ren');
+
+    // 7. splitReasoning edge cases (Gemma +17, nested <think>, <think> inside Gemma thought, stray </think>)
+    assert.equal(splitReasoning('<|channel>thought\nChecking the scene...').reasoning, 'Checking the scene...');
+    assert.equal(splitReasoning('<think>outer <think>inner</think> still reasoning</think>Actual story.').text, 'Actual story.');
+    assert.equal(splitReasoning('<|channel>thought\nDo not emit <think> tags.\n<channel|>The door opens.').text, 'The door opens.');
+    assert.equal(splitReasoning('Planning the beat.\n</think>\nThe lantern glows.').text, 'The lantern glows.');
+
+    // 8. streamRelayTurn clean premature EOF triggers Relay catch-up & preserves partial SSE carry; tail error throws
+    const fullSse = 'data: {"choices":[{"text":"Hello"}]}\n\ndata: {"choices":[{"text":" world!"}]}\n\ndata: [DONE]\n\n';
+    const fullBytes = new TextEncoder().encode(fullSse);
+    const splitAt = 60;
+    const mkStream = (bytes) => new Response(new ReadableStream({
+        start(ctrl) { ctrl.enqueue(bytes); ctrl.close(); },
+    }), { status: 200 });
+    let statusCalls = 0, streamCalls = 0, ackedBytes = 0;
+    const fakeApi = {
+        async startTurn() { return mkStream(fullBytes.slice(0, splitAt)); },
+        async statusTurn() { statusCalls++; return { state: 'done', bytes: fullBytes.length }; },
+        async streamTurn(_id, from) { streamCalls++; return mkStream(fullBytes.slice(from)); },
+        async ackTurn(_id, received) { ackedBytes = received; },
+    };
+    const streamed = await streamRelayTurn({ api: fakeApi, id: 'job1', avatar: 'a', chat: 'c', params: {}, delayMs: () => 0 });
+    assert.equal(streamed.text, 'Hello world!');
+    assert.ok(statusCalls >= 1 && streamCalls >= 1);
+    assert.equal(ackedBytes, fullBytes.length);
+
+    let resumeAttempt = 0;
+    const resumed = await resumePendingTurn({
+        api: {
+            async statusTurn() { return { state: resumeAttempt === 0 ? 'running' : 'done', bytes: fullBytes.length }; },
+            async streamTurn(_id, from) {
+                resumeAttempt++;
+                return resumeAttempt === 1 ? mkStream(fullBytes.slice(from, splitAt)) : mkStream(fullBytes.slice(from));
+            },
+            async ackTurn() {},
+        },
+        id: 'job2',
+        delayMs: () => 0,
+    });
+    assert.equal(resumed.text, 'Hello world!');
+});
+
+test('SSE & input regressions: fatal HTTP-200 SSE error propagation, UTF-8 split reconnect, and multi-quote Say/Do distinction', async () => {
+    // 1. Mid-stream HTTP 200 SSE error rejects immediately even when Relay statusTurn reports state:"done"
+    const errBytes = new TextEncoder().encode('data: {"choices":[{"text":"Half"}]}\n\ndata: {"error":"Model OOM"}\n\n');
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() { return makeSseResponse(errBytes); },
+                async statusTurn() { return { state: 'done', bytes: errBytes.length }; },
+                async streamTurn(_id, from) { return makeSseResponse(errBytes.slice(from)); },
+                async ackTurn() {},
+            },
+            id: 'sse-err-1', avatar: 'a', chat: 'c', params: {},
+        }),
+        /Model OOM/,
+    );
+    await assert.rejects(
+        () => resumePendingTurn({
+            api: {
+                async statusTurn() { return { state: 'done', bytes: errBytes.length }; },
+                async streamTurn(_id, from) { return makeSseResponse(errBytes.slice(from)); },
+                async ackTurn() {},
+            },
+            id: 'sse-err-2',
+        }),
+        /Model OOM/,
+    );
+
+    // 2. Premature clean EOF splitting a 3-byte UTF-8 em-dash (E2 80 | 94) preserves exact em-dash on resume
+    const utf8Bytes = new TextEncoder().encode('data: {"choices":[{"text":"Wait—what?"}]}\n\ndata: [DONE]\n\n');
+    const emIdx = utf8Bytes.indexOf(0xe2);
+    assert.ok(emIdx > 0);
+    const splitPt = emIdx + 2;
+    const utf8Out = await streamRelayTurn({
+        api: {
+            async startTurn() { return makeSseResponse(utf8Bytes.slice(0, splitPt)); },
+            async statusTurn() { return { state: 'done', bytes: utf8Bytes.length }; },
+            async streamTurn(_id, from) { return makeSseResponse(utf8Bytes.slice(from)); },
+            async ackTurn() {},
+        },
+        id: 'utf8-split-1', avatar: 'a', chat: 'c', params: {}, delayMs: () => 0,
+    });
+    assert.equal(utf8Out.text, 'Wait—what?', 'UTF-8 em-dash split across HTTP reconnect must not corrupt into replacement chars');
+
+    // 3. Do-mode multi-quote action is rejected by isSayLine; Say-mode dual-quoted utterance preserves quotes
+    const doMulti = formatInput('say "Hold on" and ask "Who\'s there?"', 'do', []);
+    assert.equal(isSayLine({ is_user: true, is_system: false, mes: doMulti.text }), false);
+    const sayDual = formatInput('"Yes" is better than "no"', 'say', []);
+    assert.equal(sayDual.text, '> You say ""Yes" is better than "no"."');
+    assert.equal(isSayLine({ is_user: true, is_system: false, mes: sayDual.text }), true);
+});
+
+test('SSE & Say punctuation regressions: fatal SSE error retires Relay job, Say punctuation/curly-quotes/em-dash Do rejection, and trailing whitespace Say agreement', async () => {
+    // 1. Fatal HTTP-200 SSE error calls abortTurn + ackTurn before rejecting
+    const errBytes = new TextEncoder().encode('data: {"choices":[{"text":"Partial"}]}\n\ndata: {"error":"Transient OOM"}\n\n');
+    let abortedId = null, ackedId = null;
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() { return makeSseResponse(errBytes); },
+                async abortTurn(id) { abortedId = id; },
+                async ackTurn(id) { ackedId = id; },
+            },
+            id: 'retire-err-1', avatar: 'a', chat: 'c', params: {},
+        }),
+        /Transient OOM/,
+    );
+    assert.equal(abortedId, 'retire-err-1', 'Fatal SSE error must retire Relay job via abortTurn');
+    assert.equal(ackedId, 'retire-err-1', 'Fatal SSE error must also ack received bytes');
+
+    // 2. Say formatting avoids double punctuation, unwraps nested curly quotes, rejects em-dash Do actions, and trims trailing whitespace consistently
+    assert.equal(formatInput('He shouted "Stop!"', 'say', []).text, '> You say "He shouted "Stop!""');
+    assert.equal(formatInput('He asked "Where are you?"', 'say', []).text, '> You say "He asked "Where are you?""');
+    assert.equal(formatInput('“He called it “the pit””', 'say', []).text, '> You say "He called it “the pit”."');
+    const emDashDo = formatInput('You say "Wait,"—then you whisper—"don\'t move."', 'do', []).text;
+    assert.equal(isSayLine({ is_user: true, is_system: false, mes: emDashDo }), false);
+    assert.equal(isSayLine({ is_user: true, is_system: false, mes: '> You say "Hello there."   ' }), true);
+});
+
+test('SSE tail flush regression: streamRelayTurn unterminated SSE error retires Relay job via flushTail', async () => {
+    const noNlErr = new TextEncoder().encode('data: {"error":"No-newline OOM"}');
+    let abortedId = null, ackedId = null;
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() { return makeSseResponse(noNlErr); },
+                async statusTurn() { return { state: 'done', bytes: noNlErr.length }; },
+                async streamTurn(_id, from) { return makeSseResponse(noNlErr.slice(from)); },
+                async abortTurn(id) { abortedId = id; },
+                async ackTurn(id) { ackedId = id; },
+            },
+            id: 'tail-err-1', avatar: 'a', chat: 'c', params: {}, delayMs: () => 0,
+        }),
+        /No-newline OOM/,
+    );
+    assert.equal(abortedId, 'tail-err-1', 'Unterminated tail SSE error must still retire Relay job via abortTurn');
+    assert.equal(ackedId, 'tail-err-1', 'Unterminated tail SSE error must still ack received bytes');
+});
+
+test('SSE reconnect regression: single catchUpFromRelay pass on clean premature EOF & instant bailout on already-delivered Relay job', async () => {
+    const partial = new TextEncoder().encode('data: {"choices":[{"text":"Half"}]}\n\n');
+
+    // 1. Clean premature EOF followed by Relay terminal error runs catchUpFromRelay ONCE (not twice!)
+    let statusCalls = 0;
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() { return makeSseResponse(partial); },
+                async statusTurn() { statusCalls++; return { state: 'error', error: 'Upstream crashed' }; },
+                async ackTurn() {},
+            },
+            id: 'r7-single-catchup', avatar: 'a', chat: 'c', params: {}, delayMs: () => 0,
+        }),
+        /Upstream crashed/,
+    );
+    assert.equal(statusCalls, 1, 'Clean premature EOF error must run catchUpFromRelay only once');
+
+    // 2. Multi-device already-delivered Relay job with cleared chunks bails out immediately (1 status poll, 0 streamTurn retries)
+    let deliveredStatusCalls = 0, deliveredStreamCalls = 0;
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() { return makeSseResponse(partial); },
+                async statusTurn() { deliveredStatusCalls++; return { state: 'done', delivered: true, bytes: partial.length + 100 }; },
+                async streamTurn() { deliveredStreamCalls++; return makeSseResponse(new Uint8Array(0)); },
+                async ackTurn() {},
+            },
+            id: 'r7-delivered-stream', avatar: 'a', chat: 'c', params: {}, delayMs: () => 0,
+        }),
+        /already delivered/i,
+    );
+    assert.equal(deliveredStatusCalls, 1, 'streamRelayTurn must bail immediately when job was already delivered elsewhere');
+    assert.equal(deliveredStreamCalls, 0);
+
+    let resumeStatusCalls = 0, resumeStreamCalls = 0;
+    await assert.rejects(
+        () => resumePendingTurn({
+            api: {
+                async statusTurn() { resumeStatusCalls++; return { state: 'done', delivered: true, bytes: 256 }; },
+                async streamTurn() { resumeStreamCalls++; return makeSseResponse(new Uint8Array(0)); },
+                async ackTurn() {},
+            },
+            id: 'r7-delivered-resume',
+        }),
+        /already delivered/i,
+    );
+    assert.equal(resumeStatusCalls, 1, 'resumePendingTurn must bail immediately when job was already delivered elsewhere');
+    assert.equal(resumeStreamCalls, 0);
+});
+
+test('resume & openStory regressions: resumePendingTurn abort-aware sleep & no post-abort ack, plus openStory boolean return', async () => {
+    // 1. Aborting signal during resumePendingTurn reconnect sleep rejects immediately with AbortError and never calls ackTurn
+    const partial = new TextEncoder().encode('data: {"choices":[{"text":"Part"}]}\n\n');
+    const ac = new AbortController();
+    let acked = false;
+    let streamCalls = 0;
+    const t0 = Date.now();
+    await assert.rejects(
+        () => resumePendingTurn({
+            api: {
+                async statusTurn() { return { state: 'running', bytes: partial.length + 50 }; },
+                async streamTurn() {
+                    streamCalls++;
+                    if (streamCalls === 1) return makeSseResponse(partial);
+                    throw new Error('transient network drop');
+                },
+                async ackTurn() { acked = true; },
+            },
+            id: 'r8-abort-sleep',
+            signal: ac.signal,
+            onReconnecting: () => setTimeout(() => ac.abort(), 15),
+        }),
+        (err) => err?.name === 'AbortError',
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 350, `Expected immediate abort wake (<350ms), took ${elapsed}ms`);
+    assert.equal(acked, false, 'Must never ackTurn after abort');
+
+    // 2. createSessionFlow.openStory returns false when loadStory fails (allowing discardTry/delete-fork fallback to run)
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const store = createStore();
+    const toasts = [];
+    const flow = createSessionFlow(makeSessionFlowOptions({
+        store,
+        api: { async loadStory() { throw new Error('Failed to fetch'); } },
+        toast: (m, k) => toasts.push({ m, k }),
+    }));
+    const opened = await flow.openStory('Narrator.png', 'Missing');
+    assert.equal(opened, false, 'openStory must return false on network failure');
+    assert.ok(toasts.some(t => /Failed to fetch/.test(t.m)));
+});
+
+test('core grammar & persistence: do-mode main-clause subject rule, transactional persistence + symmetric Book 409 recovery, and unified Relay reader', async () => {
+    const { transactMeta, transactPassage, transactBookEntry } = await import('../web/js/persistence.js');
+
+    // 1. Structural do-mode clause subject rule handles fronted modifiers, -ly openers, and auxiliary questions
+    assert.equal(formatInput('Quickly, I duck behind the stone pillar', 'do', []).text, '> Quickly, you duck behind the stone pillar.');
+    assert.equal(formatInput('Hands shaking, I turn the brass key', 'do', []).text, '> Hands shaking, you turn the brass key.');
+    assert.equal(formatInput('Without a sound, my fingers slip the latch', 'do', []).text, '> Without a sound, your fingers slip the latch.');
+    assert.equal(formatInput('My hand drops to the iron latch', 'do', []).text, '> Your hand drops to the iron latch.');
+    assert.equal(formatInput('Grab the rope, my dagger, and the lantern', 'do', []).text, '> You grab the rope, your dagger, and the lantern.');
+    assert.equal(formatInput('Slowly I reach for the lantern', 'do', []).text, '> Slowly you reach for the lantern.');
+    assert.equal(formatInput('Can I pry the chest open?', 'do', []).text, '> Can you pry the chest open?');
+    assert.equal(formatInput("Wasn't I invited to the council?", 'do', []).text, "> Weren't you invited to the council?");
+    assert.equal(formatInput('tell him I am ready', 'do', []).text, '> You tell him you are ready.');
+    assert.equal(formatInput('say "I refuse."', 'do', []).text, '> You say "I refuse."');
+    assert.equal(formatInput('Do the dishes before dawn', 'do', []).text, '> You do the dishes before dawn.');
+
+    // 2. Synchronous optimistic transactMeta & transactPassage + automatic container rollback on network error
+    const store = createStore();
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'TransactStory',
+        book: 'Chat Book TransactStory',
+        stamp: 's1',
+        bookStamp: 'b1',
+        bookData: { entries: { 0: { uid: 0, comment: 'Clara', content: 'Original bio' } } },
+        lines: [
+            { chat_metadata: { depart: { title: 'Before', essentials: 'Keep lantern' }, note_prompt: 'Calm' } },
+            { is_user: false, mes: 'Version A', swipe_id: 0, swipes: ['Version A', 'Version B'] },
+        ],
+    });
+
+    let rolledBack = false;
+    const metaFail = await transactMeta(store, async () => {
+        // Optimistic mutation must already be visible in RAM while network request is in flight!
+        assert.equal(store.getMeta().title, 'Mutated');
+        throw new Error('Tailscale timeout');
+    }, (meta, header) => {
+        meta.title = 'Mutated';
+        header.chat_metadata.note_prompt = 'Changed';
+    }, { onRollback: () => { rolledBack = true; } });
+    assert.equal(metaFail.status, 'error');
+    assert.equal(rolledBack, true);
+    assert.equal(store.getMeta().title, 'Before');
+    assert.equal(store.getHeader().chat_metadata.note_prompt, 'Calm');
+
+    const passFail = await transactPassage(store, async () => {
+        assert.equal(store.state.session.lines[1].swipe_id, 1);
+        throw new Error('Offline');
+    }, 0, (msg) => {
+        msg.swipe_id = 1;
+        msg.mes = msg.swipes[1];
+    });
+    assert.equal(passFail.status, 'error');
+    assert.equal(store.state.session.lines[1].swipe_id, 0);
+    assert.equal(store.state.session.lines[1].mes, 'Version A');
+
+    // 3. Symmetric persistCurrentBook HTTP 409 conflict reload unbricks subsequent Story Card saves
+    const toasts = [];
+    let renderCount = 0;
+    let bookSaves = 0;
+    let deletedChats = 0;
+    let savedStories = 0;
+    const persistence = createPersistenceController({
+        store,
+        api: {
+            async saveStory() { savedStories++; return { stamp: 's2' }; },
+            async loadStory() { return { lines: store.state.session.lines, stamp: 's2' }; },
+            async saveBook({ expectedStamp }) {
+                bookSaves++;
+                if (expectedStamp === 'b1') {
+                    const err = new Error('Conflict');
+                    err.status = 409;
+                    throw err;
+                }
+                assert.equal(expectedStamp, 'b2-remote');
+                return { stamp: 'b3-saved' };
+            },
+            async loadBook() {
+                return {
+                    stamp: 'b2-remote',
+                    data: { entries: { 0: { uid: 0, comment: 'Clara', content: 'Updated on tablet' } } },
+                };
+            },
+            async deleteChat() { deletedChats++; },
+            async deleteFork() {},
+        },
+        toast: (m, k) => toasts.push({ m, k }),
+        onRenderAll: () => { renderCount++; },
+        onStopGeneration: async () => { store.state.generating.active = false; },
+    });
+
+    const firstBookSave = await transactBookEntry(store, persistence.persistCurrentBook, 0, (entries) => {
+        entries[0] = { uid: 0, comment: 'Clara', content: 'Stale phone edit' };
+    }, { toast: (m, k) => toasts.push({ m, k }) });
+    assert.equal(firstBookSave.status, 'conflicted', '409 on persistCurrentBook must resolve conflicted instead of permanent error');
+    assert.equal(store.state.session.bookStamp, 'b2-remote', '409 recovery must refresh session.bookStamp from server');
+    assert.equal(store.state.session.bookData.entries[0].content, 'Updated on tablet', '409 recovery must keep freshly loaded server bookData');
+    assert.equal(renderCount, 1);
+
+    const secondBookSave = await transactBookEntry(store, persistence.persistCurrentBook, 0, (entries) => {
+        entries[0] = { ...entries[0], content: 'Fresh merged edit' };
+    });
+    assert.equal(secondBookSave.status, 'saved', 'Next Story Card save after 409 reload must succeed');
+    assert.equal(store.state.session.bookStamp, 'b3-saved');
+    assert.equal(bookSaves, 2);
+
+    // 4. Unified deleteStoryOrFork detaches session generation before deleteChat so late saves become no-ops
+    store.state.generating.active = true;
+    const stalePersistGen = store.state.session.generation;
+    const deleted = await persistence.deleteStoryOrFork({
+        avatar: 'Narrator.png',
+        file: 'TransactStory',
+        isFork: false,
+        successMessage: 'Story deleted',
+    });
+    assert.equal(deleted, true);
+    assert.equal(deletedChats, 1);
+    assert.equal(store.isCurrent(stalePersistGen), false);
+    await persistence.persistCurrentStory();
+    assert.equal(savedStories, 0, 'Detached session after deleteStoryOrFork must never write story back to disk');
+
+    // 5. Unified createRelayReader retires errored jobs identically in resumePendingTurn
+    let ackedId = '';
+    const errChunk = new TextEncoder().encode('data: {"error":{"message":"Upstream slot busy"}}\n\n');
+    await assert.rejects(
+        () => resumePendingTurn({
+            api: {
+                async statusTurn() { return { state: 'error', bytes: errChunk.length, error: 'Upstream slot busy' }; },
+                async streamTurn() { return makeSseResponse(errChunk); },
+                async ackTurn(jid) { ackedId = jid; },
+            },
+            id: 'resume-err-1',
+        }),
+        /Upstream slot busy/,
+    );
+    assert.equal(ackedId, 'resume-err-1', 'resumePendingTurn must retire errored Relay turn via shared reader');
+});
+
+test('grammar & rollback regressions: Do-mode imperative grammar, overlapping transactMeta rollback safety, and 409 undo-stack reset', async () => {
+    const { transactMeta } = await import('../web/js/persistence.js');
+
+    // 1. Imperative actions with "and I/you" or comma + pronoun must keep leading "You "
+    assert.equal(formatInput('grab the torch and I run', 'do', []).text, '> You grab the torch and you run.');
+    assert.equal(formatInput('walk over to her and I hug her', 'do', []).text, '> You walk over to her and you hug her.');
+    assert.equal(formatInput('look at him and you smile', 'do', []).text, '> You look at him and you smile.');
+    assert.equal(formatInput("Tell Marcus, I'm coming", 'do', []).text, "> You tell Marcus, you're coming.");
+    assert.equal(formatInput('Grab the dagger, you fool', 'do', []).text, '> You grab the dagger, you fool.');
+    assert.equal(formatInput("Tell the sleeping guard, I'm leaving", 'do', []).text, "> You tell the sleeping guard, you're leaving.");
+    assert.equal(formatInput('The captain and I board the ship', 'do', []).text, '> The captain and you board the ship.');
+    assert.equal(formatInput('Elena and I step inside', 'do', []).text, '> Elena and you step inside.');
+    assert.equal(formatInput('Without a sound, I slip past the sentry', 'do', []).text, '> Without a sound, you slip past the sentry.');
+
+    // 2. Overlapping transactMeta: failing save A must NOT clobber queued mutation B in RAM
+    const store = createStore();
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'OverlapStory',
+        stamp: 's1',
+        lines: [
+            { chat_metadata: { depart: { title: 'Initial', voiceMode: 'off' } } },
+            { is_user: false, mes: 'Opening line.' },
+        ],
+    });
+    let callNum = 0;
+    let releaseFirst;
+    let notifyFirstStarted;
+    const firstStarted = new Promise(r => { notifyFirstStarted = r; });
+    const savedSnapshots = [];
+    const persistence = createPersistenceController({
+        store,
+        api: {
+            async saveStory({ lines }) {
+                callNum++;
+                if (callNum === 1) {
+                    notifyFirstStarted();
+                    await new Promise(r => { releaseFirst = r; });
+                    throw new Error('Transient drop');
+                }
+                savedSnapshots.push(structuredClone(lines[0]));
+                return { stamp: `s${callNum + 1}` };
+            },
+            async loadStory() {
+                return {
+                    stamp: 's-remote',
+                    lines: [
+                        { chat_metadata: { depart: { title: 'Remote Title', voiceMode: 'off' } } },
+                        { is_user: false, mes: 'Remote line.' },
+                    ],
+                };
+            },
+        },
+    });
+    const pA = transactMeta(store, persistence.persistCurrentStory, (m) => { m.title = 'Edited Title'; });
+    const pB = transactMeta(store, persistence.persistCurrentStory, (m) => { m.voiceMode = 'full'; });
+    await firstStarted;
+    releaseFirst();
+    const [resA, resB] = await Promise.all([pA, pB]);
+    assert.equal(resA.status, 'error');
+    assert.equal(resB.status, 'saved');
+    assert.equal(store.getMeta().voiceMode, 'full', 'Failing mutation A must never overwrite newer queued mutation B');
+    assert.equal(savedSnapshots[0].chat_metadata.depart.voiceMode, 'full');
+
+    // 3. HTTP 409 conflict reload clears stale undo/redo stacks and persistCurrentBook rolls back book binding on failure
+    store.pushUndoSnapshot();
+    assert.equal(store.state.session.undoStack.length, 1);
+    const conflictPersist = createPersistenceController({
+        store,
+        api: {
+            async saveStory() {
+                const err = new Error('Conflict');
+                err.status = 409;
+                throw err;
+            },
+            async loadStory() {
+                return {
+                    stamp: 's-conflict',
+                    lines: [
+                        { chat_metadata: { depart: { title: 'Reloaded', voiceMode: 'off' } } },
+                        { is_user: false, mes: 'Latest from other device.' },
+                    ],
+                };
+            },
+        },
+    });
+    const cRes = await conflictPersist.persistCurrentStory();
+    assert.equal(cRes.conflicted, true);
+    assert.equal(store.state.session.undoStack.length, 0, '409 reload must clear undoStack');
+    assert.equal(store.state.session.redoStack.length, 0, '409 reload must clear redoStack');
+
+    const failBookPersist = createPersistenceController({
+        store,
+        api: {
+            async saveStory() { throw new Error('Disk full'); },
+            async saveBook() { throw new Error('Should not run'); },
+        },
+    });
+    store.state.session.book = '';
+    delete store.getHeader().chat_metadata.book;
+    await assert.rejects(() => failBookPersist.persistCurrentBook(), /Disk full/);
+    assert.equal(store.state.session.book, '', 'Failed initial book bind must roll back session.book');
+    assert.equal(store.getHeader().chat_metadata.book, undefined, 'Failed initial book bind must roll back chat_metadata.book');
+});
+
+test('Gate client offline wake recovery: SW ?fresh= rescue succeeds automatically when direct fetch fails', async () => {
+    const seenUrls = [];
+    let swChecks = 0;
+    const fakeListeners = new Map();
+    await withMockGlobals({
+        window: {
+            isSecureContext: true,
+            addEventListener(k, fn) { fakeListeners.set(k, fn); },
+            removeEventListener(k) { fakeListeners.delete(k); },
+        },
+        document: {
+            hidden: false,
+            visibilityState: 'visible',
+            documentElement: makeMockEl(),
+            head: makeMockEl(),
+            body: makeMockEl(),
+            getElementById: () => null,
+            createElement: () => makeMockEl(),
+            querySelector: () => null,
+            addEventListener() {},
+            removeEventListener() {},
+        },
+        navigator: {
+            userAgent: 'iPhone',
+            serviceWorker: {
+                register: async () => ({}),
+                controller: {
+                    postMessage(msg, [port]) {
+                        assert.equal(msg, 'depart-check-gate');
+                        swChecks++;
+                        port.postMessage('reachable');
+                    },
+                },
+            },
+        },
+        location: { origin: 'https://host.test', pathname: '/', search: '', href: 'https://host.test/', replace() {} },
+        fetch: async (url) => {
+            seenUrls.push(String(url));
+            if (String(url).includes('?fresh=')) {
+                return { ok: true, json: async () => ({ gate: true, locked: false }) };
+            }
+            throw new TypeError('Load failed');
+        },
+    }, async () => {
+        const mod = await import(`../server/gate/client.js?test=${Date.now()}`);
+        await mod.lockScreen();
+        assert.equal(swChecks, 1, 'waitForGate must invoke SW depart-check-gate rescue after direct fetch fails');
+        assert.ok(seenUrls.some(u => u.includes('/__gate/status?fresh=')), 'waitForGate must opt page into SW forwarding via ?fresh=');
+    });
+});
+
+test('frontend concurrency & state regressions: settings/Picture Cards isolation, flushPersist barrier, Keep lock & Try Picture Cards, 409 turn-runner stop, and manual memory shift', async () => {
+    const { createPictureCardsController } = await import('../web/js/picture-cards.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+
+    // 1. Ordinary persistSettings() omits Picture Card fields and preserves live rawSettings.pictureCardsRevision
+    const store = createStore();
+    store.state.rawSettings = {
+        theme: 'default',
+        pictureCards: [{ id: 'pc-1', name: 'Mira', looks: 'Silver compass' }],
+        pictureCardsRevision: 7,
+    };
+    const postedSettings = [];
+    const persistence = createPersistenceController({
+        store,
+        api: {
+            async saveSettings(body) {
+                postedSettings.push(structuredClone(body));
+                return { result: 'ok', revision: body.pictureCardsRevision };
+            },
+        },
+    });
+    store.updateSetting('theme', 'grimoire');
+    await persistence.persistSettings();
+    assert.equal(postedSettings.length, 1);
+    assert.equal('pictureCards' in postedSettings[0], false, 'ordinary settings save must omit pictureCards');
+    assert.equal('pictureCardsRevision' in postedSettings[0], false, 'ordinary settings save must omit pictureCardsRevision');
+    assert.equal(store.state.rawSettings.pictureCardsRevision, 7, 'live rawSettings.pictureCardsRevision must stay intact');
+
+    // 2. Picture Cards 409 updates live store.state.rawSettings without false "saved" toast; Try Picture Cards persist into Try header
+    const toasts = [];
+    let persistStoryCalls = 0;
+    const picCtrl = createPictureCardsController({
+        store,
+        toast: (m, k) => toasts.push({ m, k }),
+        persistStory: async () => { persistStoryCalls++; },
+        persistSettings: async () => {
+            // Simulate rawSettings object swap + 409 conflict
+            store.state.rawSettings = { ...store.state.rawSettings };
+            const err = new Error('Conflict');
+            err.status = 409;
+            err.data = { pictureCards: [{ id: 'pc-remote', name: 'Bram', looks: 'Wool coat' }], revision: 9 };
+            throw err;
+        },
+        onRender: () => {},
+    });
+    // Render minimal DOM-like host to verify save click handler skips "Picture Card saved" toast on 409
+    const listeners = new Map();
+    const values = { '#pcName': { value: 'New' }, '#pcKeys': { value: 'New' }, '#pcLooks': { value: 'Lantern' }, '#pcNote': { value: '' }, '#pcNamed': { checked: true } };
+    const mkBtn = (id) => ({
+        id, disabled: false, isConnected: true, hidden: false,
+        addEventListener(ev, fn) { listeners.set(`${id}:${ev}`, fn); },
+    });
+    const host = {
+        innerHTML: '',
+        querySelector(sel) {
+            if (values[sel]) return values[sel];
+            if (sel === '#picCardList') return { innerHTML: '', querySelectorAll: () => [] };
+            if (sel === '#picCardForm') return { hidden: false };
+            if (sel === '#btnAddPicCard') return mkBtn('add');
+            if (sel === '#pcCancel') return mkBtn('cancel');
+            if (sel === '#pcSave') return mkBtn('save');
+            if (sel === 'summary') return { textContent: '' };
+            return null;
+        },
+    };
+    picCtrl.renderSection(host);
+    await listeners.get('save:click')();
+    assert.equal(store.state.rawSettings.pictureCardsRevision, 9, '409 conflict must update live store.state.rawSettings');
+    assert.equal(store.state.rawSettings.pictureCards[0].id, 'pc-remote');
+    assert.equal(toasts.some(t => t.m === 'Picture Card saved'), false, '409 conflict must NEVER toast "Picture Card saved"');
+
+    // Inside a Try: editing Picture Cards writes meta.tryPictureCards via persistStory() so Keep (share: true) sees it!
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Depart Try pc-test',
+        tryId: 'try-pc-1',
+        lines: [{ chat_metadata: { depart: { title: 'Try PC' } } }, { is_user: false, mes: 'Hi.' }],
+    });
+    picCtrl.renderSection(host);
+    await listeners.get('save:click')();
+    assert.equal(persistStoryCalls, 1, 'Try Picture Card edit must persist into Try RAM header');
+    assert.equal(store.getMeta().tryPictureCards.base[0].id, 'pc-remote');
+    assert.ok(store.getMeta().tryPictureCards.cards.some(c => c.name === 'New'));
+
+    // 3. openStory & startTry await flushPersist() before beginSession(), Keep locks across modal+API and applies pictureState
+    const events = [];
+    let modalOpts = null;
+    let keepFinished = false;
+    let discardCalled = false;
+    const flowStore = createStore();
+    flowStore.beginSession({
+        avatar: 'Narrator.png',
+        file: 'StoryA',
+        stamp: 's1',
+        lines: [{ chat_metadata: { depart: { title: 'Story A' } } }, { is_user: false, mes: 'Line 1' }],
+    });
+    const origSignal = flowStore.state.session.controller.signal;
+    const flow = createSessionFlow(makeSessionFlowOptions({
+        store: flowStore,
+        api: {
+            async loadStory({ file }) {
+                return { stamp: 's2', lines: [{ chat_metadata: { depart: { title: file } } }, { is_user: false, mes: 'Opened' }] };
+            },
+            async listTries() { return []; },
+            async createTry() { return { id: 'try-new-1' }; },
+            async saveStory() { return { stamp: 'memory:1' }; },
+            async saveBook() { return { rev: 1 }; },
+            async reviewTry() { return { revision: 'rev-1', books: [], pictures: true }; },
+            async keepTry() {
+                await new Promise(r => setTimeout(r, 20));
+                keepFinished = true;
+                return {
+                    file: 'KeptFork',
+                    pictureState: { pictureCards: [{ id: 'pc-kept', name: 'Kept', looks: 'Gold' }], pictureCardsRemoved: [], pictureCardsRevision: 'rev-kept' },
+                };
+            },
+            async deleteFork() { discardCalled = true; },
+        },
+        openModal: (opts) => { modalOpts = opts; },
+        flushPersist: async () => { events.push(`flush:aborted=${origSignal.aborted}`); },
+    }));
+    await flow.openStory('Narrator.png', 'StoryB');
+    assert.equal(events[0], 'flush:aborted=false', 'openStory must flushPersist() BEFORE beginSession() aborts prior signal');
+
+    // Keep modal holds keepingTry lock (blocks concurrent discardTry) and applies kept.pictureState
+    flowStore.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Depart Try keep-1',
+        tryId: 'try-keep-1',
+        stamp: 'memory:2',
+        lines: [{ chat_metadata: { depart: { title: 'Keep Try' } } }, { is_user: false, mes: 'Hi' }],
+    });
+    await flow.keepCurrentTry();
+    assert.ok(modalOpts, 'Keep modal should open');
+    await flow.discardTry();
+    assert.equal(discardCalled, false, 'discardTry must be blocked while Keep modal is open');
+    const saveForkBtn = modalOpts.buttons.find(b => b.primary);
+    await withMockGlobals({
+        document: { getElementById: (id) => (id === 'keepShareToggle' ? { checked: true } : { value: 'Kept Title' }) },
+    }, () => saveForkBtn.onClick(() => modalOpts.onClose?.()));
+    assert.equal(keepFinished, true);
+    assert.equal(flowStore.state.rawSettings.pictureCardsRevision, 'rev-kept', 'keepCurrentTry must sync kept.pictureState into rawSettings');
+    assert.equal(flowStore.state.rawSettings.pictureCards[0].id, 'pc-kept');
+
+    // 4. runGeneration stops live reveal and skips continueBuf/voices.onStorySaved/turnWork when persistCurrentStory() returns { conflicted: true }
+    const turnStore = createStore();
+    turnStore.beginSession({
+        avatar: 'Narrator.png',
+        file: 'ConflictTurn',
+        stamp: 's1',
+        lines: [{ chat_metadata: { depart: { title: 'ConflictTurn' } } }, { is_user: true, mes: '> Look.' }],
+    });
+    let stopLiveCalled = false;
+    let voiceSavedCalled = false;
+    let continueCompletedCalled = false;
+    let turnWorkScheduled = false;
+    const sseOk = new TextEncoder().encode('data: {"choices":[{"text":"A fresh narrator sentence."}]}\n\ndata: [DONE]\n\n');
+    const runner = createTurnRunner(makeTurnRunnerOptions({
+        store: turnStore,
+        api: {
+            acquireWakeLock: () => {},
+            releaseWakeLock: () => {},
+            buildPrompt: async () => ({ params: { prompt: 'P' }, promptToken: 'pt_1' }),
+            startTurn: async () => makeSseResponse(sseOk),
+            ackTurn: async () => {},
+            abortTurn: async () => {},
+        },
+        persistCurrentStory: async () => ({ stamp: 's-remote', conflicted: true }),
+        renderer: {
+            render: () => {},
+            updateLiveText: () => {},
+            finishLiveReveal: async () => {},
+            stopLiveReveal: () => { stopLiveCalled = true; },
+            scrollToBottom: () => {},
+        },
+        voices: {
+            mode: 'off', autoMode: () => 'off', bindTurn: () => {}, stop: () => {},
+            onTurnReceived: () => {}, currentOwner: () => ({ key: 'o1' }),
+            onStorySaved: () => { voiceSavedCalled = true; },
+        },
+        continueBuf: { cancel: () => {}, consume: () => null, completed: () => { continueCompletedCalled = true; } },
+        turnWork: { cancel: () => {}, schedule: () => { turnWorkScheduled = true; } },
+    }));
+    await runner.runGeneration({ type: 'normal' });
+    assert.equal(stopLiveCalled, true, '409 conflict during turn save must call renderer.stopLiveReveal()');
+    assert.equal(voiceSavedCalled, false, '409 conflict must skip voices.onStorySaved');
+    assert.equal(continueCompletedCalled, false, '409 conflict must skip continueBuf.completed');
+    assert.equal(turnWorkScheduled, false, '409 conflict must skip turnWork.schedule');
+
+    // 5. P2: invalidateRange shifts manual memory indices down on structural deletion
+    const mState = {
+        memories: [
+            { id: 'm1', from: 0, to: 1, manual: true, text: 'Opening' },
+            { id: 'm2', from: 3, to: 4, manual: true, text: 'Later chapter' },
+        ],
+    };
+    invalidateRange(mState, 2, 5, true);
+    assert.deepEqual(mState.memories.map(m => [m.id, m.from, m.to]), [['m1', 0, 1], ['m2', 2, 3]], 'P2: manual memory after deleted passage must shift down by 1');
+});
+
+test('frontend architecture: html tagged templates, batched store slices, markdown live reveal, focus-trap modals, and WebKit/a11y invariants', async () => {
+    // 1. html.js auto-escaping, composition, arrays, 0/falsy handling, raw(), and setHtml()
+    const xss = '<img src=x onerror="alert(1)"> & \'quote\'';
+    const items = ['A < B', 'C & D'];
+    const frag = html`<div data-n="${0}" data-x="${xss}">${false}${null}${undefined}${items.map(i => html`<span>${i}</span>`)}${raw('<b>trusted</b>')}</div>`;
+    const rendered = String(frag);
+    assert.match(rendered, /data-n="0"/);
+    assert.ok(!rendered.includes('<img'), 'html template must escape interpolated markup');
+    assert.match(rendered, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; &amp; &#39;quote&#39;/);
+    assert.match(rendered, /<span>A &lt; B<\/span><span>C &amp; D<\/span>/);
+    assert.match(rendered, /<b>trusted<\/b>/);
+    const fakeEl = { innerHTML: '' };
+    setHtml(fakeEl, frag);
+    assert.equal(typeof fakeEl.innerHTML, 'string');
+    assert.equal(fakeEl.innerHTML, rendered);
+
+    // 2. store.js: microtask-batched slice notifications + 100% legacy sync backwards compatibility
+    const store = createStore({ storage: null });
+    const legacyCalls = [];
+    const batchedCalls = [];
+    const syncSliceCalls = [];
+    const wildCalls = [];
+    const unsubLegacy = store.subscribe((_s, topic) => legacyCalls.push(topic));
+    const unsubBatched = store.subscribe(['settings', 'messages'], (_s, topics) => batchedCalls.push([...topics].sort()));
+    const unsubSync = store.subscribe('models', (_s, topics) => syncSliceCalls.push([...topics]), { sync: true });
+    const unsubWild = store.subscribe('*', (_s, topics) => wildCalls.push([...topics].sort()));
+    let droppedFired = false;
+    const unsubDrop = store.subscribe('settings', () => { droppedFired = true; });
+    store.subscribe('settings', () => { throw new Error('isolated subscriber failure'); });
+
+    store.notify('settings');
+    store.notify('models');
+    store.notify('settings');
+    store.notify('messages');
+    unsubDrop(); // unsubscribing before microtask flush cancels delivery
+
+    assert.deepEqual(legacyCalls, ['settings', 'models', 'settings', 'messages'], 'legacy 1-arg subscribe remains synchronous');
+    assert.deepEqual(syncSliceCalls, [['models']], 'sync slice subscriber fires immediately');
+    assert.equal(batchedCalls.length, 0, 'batched slice subscriber waits for microtask');
+
+    await Promise.resolve();
+    assert.deepEqual(batchedCalls, [['messages', 'settings']], 'batched slice coalesces matched topics and excludes unrelated topics');
+    assert.deepEqual(wildCalls, [['messages', 'models', 'settings']], 'wildcard slice receives all coalesced topics');
+    assert.equal(droppedFired, false, 'unsubscribed slice must not fire on microtask flush');
+    assert.equal(syncSliceCalls.length, 1, 'sync slice must not double-fire during microtask flush');
+
+    // Unrelated topic never triggers filtered subscriber
+    store.notify('painting');
+    await Promise.resolve();
+    assert.equal(batchedCalls.length, 1);
+    unsubLegacy();
+    unsubBatched();
+    unsubSync();
+    unsubWild();
+
+    // 3. live-reveal.js: markdown-aware incremental DOM reveal + XSS safety + span identity
+    assert.equal(formatStaticProseHtml('**bold** and *italic* and ***both***'), '<p><strong>bold</strong> and <em>italic</em> and <strong><em>both</em></strong></p>');
+    assert.equal(formatStaticProseHtml('2 * 3 * 4 and foo*bar*baz and * * *'), '<p>2 * 3 * 4 and foo*bar*baz and * * *</p>');
+    assert.equal(formatStaticProseHtml('Line one\nLine two\n\n*unclosed and **also'), '<p>Line one<br>Line two</p><p>*unclosed and **also</p>');
+    assert.equal(formatStaticProseHtml('**<img src=x onerror=alert(1)>**'), '<p><strong>&lt;img src=x onerror=alert(1)&gt;</strong></p>');
+
+    // Minimal fake DOM node tree to exercise real createLiveReveal DOM mutations in Node
+    const makeFakeDoc = () => {
+        const mkNode = (nodeType, tagName = '', data = '') => {
+            const node = {
+                nodeType,
+                tagName: tagName.toUpperCase(),
+                className: '',
+                data,
+                parentNode: null,
+                childNodes: [],
+                get firstChild() { return this.childNodes[0] || null; },
+                get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; },
+                get lastElementChild() {
+                    for (let i = this.childNodes.length - 1; i >= 0; i--) {
+                        if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+                    }
+                    return null;
+                },
+                classList: {
+                    contains(c) { return node.className.split(/\s+/).includes(c); },
+                },
+                appendChild(child) {
+                    if (child.parentNode) child.parentNode.removeChild(child);
+                    child.parentNode = this;
+                    this.childNodes.push(child);
+                    return child;
+                },
+                insertBefore(child, ref) {
+                    if (child.parentNode) child.parentNode.removeChild(child);
+                    child.parentNode = this;
+                    const idx = ref ? this.childNodes.indexOf(ref) : -1;
+                    if (idx >= 0) this.childNodes.splice(idx, 0, child);
+                    else this.childNodes.push(child);
+                    return child;
+                },
+                removeChild(child) {
+                    const idx = this.childNodes.indexOf(child);
+                    if (idx >= 0) this.childNodes.splice(idx, 1);
+                    child.parentNode = null;
+                    return child;
+                },
+                remove() { this.parentNode?.removeChild(this); },
+                querySelector() { return null; },
+                get textContent() {
+                    if (this.nodeType === 3) return this.data;
+                    return this.childNodes.map(c => c.textContent).join('');
+                },
+                set textContent(v) {
+                    this.childNodes = v ? [mkNode(3, '', String(v))] : [];
+                },
+                toHtml() {
+                    if (this.nodeType === 3) return this.data.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+                    const tag = this.tagName.toLowerCase();
+                    if (tag === 'br') return '<br>';
+                    const inner = this.childNodes.map(c => c.toHtml()).join('');
+                    return `<${tag}>${inner}</${tag}>`;
+                },
+            };
+            return node;
+        };
+        return {
+            createElement: (tag) => mkNode(1, tag),
+            createTextNode: (txt) => mkNode(3, '', String(txt)),
+        };
+    };
+
+    const prevDoc = globalThis.document;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.document = makeFakeDoc();
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+    try {
+        // 3a. Sentences mode: cross-sentence italic, nested bold, span identity, and XSS-safe DOM nodes
+        const sentContainer = globalThis.document.createElement('div');
+        const sentReveal = createLiveReveal({ container: sentContainer, mode: 'sentences' });
+        sentReveal.update('She whispered, *Do not open the **iron** door. ', false);
+        const p0 = sentContainer.childNodes[0];
+        const firstSpan = p0.childNodes[0];
+        assert.equal(firstSpan.className, 'dep-sentence-in');
+        assert.match(firstSpan.toHtml(), /<em>Do not open the <\/em><strong><em>iron<\/em><\/strong><em> door\. <\/em>/);
+        sentReveal.update('She whispered, *Do not open the **iron** door. Something moved.* **<img src=x>**', true);
+        sentReveal.flushNow();
+        assert.equal(p0.childNodes[0], firstSpan, 'earlier .dep-sentence-in span must keep exact DOM identity');
+        const fullSentHtml = p0.toHtml();
+        assert.ok(!fullSentHtml.includes('<img'), 'live reveal must never create raw HTML elements from prose');
+        assert.match(fullSentHtml, /<strong>&lt;img src=x&gt;<\/strong>/);
+        assert.equal(p0.textContent, 'She whispered, Do not open the iron door. Something moved. <img src=x>');
+        sentReveal.destroy();
+
+        // 3b. Words mode: bold split across words renders <strong> incrementally with zero raw **
+        const wordContainer = globalThis.document.createElement('div');
+        const wordReveal = createLiveReveal({ container: wordContainer, mode: 'words' });
+        wordReveal.update('The **iron ', false);
+        wordReveal.update('The **iron door** creaked.', true);
+        wordReveal.flushNow();
+        const wordP = wordContainer.childNodes[0];
+        assert.match(wordP.toHtml(), /<strong>iron <\/strong>.*<strong>door<\/strong>/);
+        assert.equal(wordP.textContent, 'The iron door creaked.');
+        wordReveal.destroy();
+
+        // 3c. Instant mode: renders bold/em live and restores literal unmatched '*' at finish
+        const instContainer = globalThis.document.createElement('div');
+        const instReveal = createLiveReveal({ container: instContainer, mode: 'instant' });
+        instReveal.update('The **lantern', false);
+        assert.match(instContainer.childNodes[0].toHtml(), /<strong>lantern<\/strong>/, 'instant mode eagerly styles active bold without raw ** flash');
+        instReveal.update('The **lantern** and *unclosed', true);
+        assert.equal(instContainer.childNodes[0].toHtml(), '<p>The <strong>lantern</strong> and *unclosed</p>');
+        instReveal.destroy();
+
+        // 3d. Unmatched opener & trailing bare */** in sentences/words modes preserve literal stars and handle split openers
+        const unclosedContainer = globalThis.document.createElement('div');
+        const unclosedReveal = createLiveReveal({ container: unclosedContainer, mode: 'sentences' });
+        unclosedReveal.update('He muttered *oops.', true);
+        unclosedReveal.flushNow();
+        assert.equal(unclosedContainer.childNodes[0].textContent, 'He muttered *oops.');
+        assert.ok(!unclosedContainer.childNodes[0].toHtml().includes('<em>'));
+        unclosedReveal.destroy();
+
+        const trailStarContainer = globalThis.document.createElement('div');
+        const trailStarReveal = createLiveReveal({ container: trailStarContainer, mode: 'words' });
+        trailStarReveal.update('Note 1 *', true);
+        trailStarReveal.flushNow();
+        assert.equal(trailStarContainer.childNodes[0].textContent, 'Note 1 *', 'trailing bare * at EOF must flush literally');
+        trailStarReveal.destroy();
+
+        const trailDblContainer = globalThis.document.createElement('div');
+        const trailDblReveal = createLiveReveal({ container: trailDblContainer, mode: 'sentences' });
+        trailDblReveal.update('Note 2 **', true);
+        trailDblReveal.flushNow();
+        assert.equal(trailDblContainer.childNodes[0].textContent, 'Note 2 **', 'trailing bare ** at EOF must flush literally');
+        trailDblReveal.destroy();
+
+        const splitOpenerContainer = globalThis.document.createElement('div');
+        const splitOpenerReveal = createLiveReveal({ container: splitOpenerContainer, mode: 'words' });
+        splitOpenerReveal.update('She spoke **', false);
+        splitOpenerReveal.update('She spoke **softly** now.', true);
+        splitOpenerReveal.flushNow();
+        assert.match(splitOpenerContainer.childNodes[0].toHtml(), /<strong>softly<\/strong>/);
+        assert.equal(splitOpenerContainer.childNodes[0].textContent, 'She spoke softly now.');
+        splitOpenerReveal.destroy();
+
+        const splitSentenceContainer = globalThis.document.createElement('div');
+        const splitSentenceReveal = createLiveReveal({ container: splitSentenceContainer, mode: 'sentences' });
+        splitSentenceReveal.update('First line. **', false);
+        splitSentenceReveal.update('First line. **Second line.**', true);
+        splitSentenceReveal.flushNow();
+        assert.match(splitSentenceContainer.childNodes[0].toHtml(), /<strong>Second line\.<\/strong>/);
+        assert.equal(splitSentenceContainer.childNodes[0].textContent, 'First line. Second line.');
+        splitSentenceReveal.destroy();
+
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+        if (prevRaf !== undefined) globalThis.requestAnimationFrame = prevRaf;
+        if (prevCancelRaf !== undefined) globalThis.cancelAnimationFrame = prevCancelRaf;
+    }
+});
+
+test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity schema forwarding, and dynamic --dep-dock-h toast clearance', async () => {
+    // 1. persistSettings synchronously marks isSaving() + increments settingsSaveSeq() + records settingsStamp
+    const store = createStore();
+    let resolveSave;
+    let markSaveEntered;
+    const saveEntered = new Promise((r) => { markSaveEntered = r; });
+    const savedPayloads = [];
+    const persistence = createPersistenceController({
+        store,
+        api: {
+            saveSettings(raw) {
+                savedPayloads.push(structuredClone(raw));
+                markSaveEntered();
+                return new Promise((r) => { resolveSave = () => r({ stamp: '123:42:1700000000000', revision: 3 }); });
+            },
+        },
+        toast: () => {},
+        onStatus: () => {},
+        onAfterStorySave: () => {},
+        onConflict: () => {},
+    });
+    assert.equal(persistence.isSaving(), false);
+    const seq0 = persistence.settingsSaveSeq();
+    store.updateSetting('theme', 'grimoire');
+    const pSave = persistence.persistSettings();
+    assert.equal(persistence.isSaving(), true, 'persistSettings must mark isSaving() synchronously on queue');
+    assert.ok(persistence.settingsSaveSeq() > seq0, 'persistSettings must advance settingsSaveSeq() synchronously');
+    await saveEntered;
+    resolveSave();
+    const res = await pSave;
+    assert.equal(res?.status, 'saved');
+    assert.equal(persistence.isSaving(), false);
+    assert.equal(store.state.settingsStamp, '123:42:1700000000000');
+
+    // 2. runFaithfulHelper forwards `schema` and continuity-ui requests `schema: "continuity"` + JSON instructions
+    const helperPayloads = [];
+    const runner = createTurnRunner(makeTurnRunnerOptions({
+        store,
+        api: {
+            helper(payload) {
+                helperPayloads.push(payload);
+                return Promise.resolve({
+                    text: JSON.stringify({ title: 'Observatory Clue', memory: 'Rowan found a silver key.', keys: ['Rowan', 'silver key'], arc: 'Investigation begins.', changes: [] }),
+                    restored: true,
+                    usedGrammar: true,
+                });
+            },
+        },
+        persistCurrentStory: async () => true,
+        flushPersist: async () => true,
+    }));
+    store.state.session.avatar = 'Depart Narrator.png';
+    store.state.session.file = 'TestStory';
+    store.state.session.lines = [
+        { chat_metadata: { integrity: 'i1', depart: { title: 'Test' } } },
+        ...Array.from({ length: 14 }, (_, i) => ({ name: i % 2 ? 'Rowan' : 'Narrator', is_user: i % 2 === 1, mes: `Passage ${i + 1} at the clockwork observatory.` })),
+    ];
+    const cont = createContinuityController({
+        store,
+        toast: () => {},
+        runFaithfulHelper: runner.runFaithfulHelper,
+        persistStory: async () => true,
+        persistBook: async () => true,
+        onRenderTools: () => {},
+    });
+    const completed = await cont.catchUpMemories({ maxBlocks: 1 });
+    assert.equal(completed, 1);
+    assert.equal(helperPayloads.length, 1);
+    assert.equal(helperPayloads[0].schema, 'continuity', 'catchUpMemories must forward schema: "continuity" for GBNF decoding');
+    assert.match(helperPayloads[0].prompt, /Return one JSON object only/, 'catchUpMemories must request JSON continuity format');
+
+    // 3. bindViewport tracks #depDock height into --dep-dock-h so .dep-toasts clears #voicePlayer and open composer
+    let dockHeight = 62;
+    let roCallback = null;
+    const vars = {};
+    const dockEl = { getBoundingClientRect: () => ({ height: dockHeight }) };
+    const appEl = {
+        style: { setProperty: (k, v) => { vars[k] = v; } },
+        classList: { toggle() {} },
+        querySelector: (sel) => (sel === '#depDock' ? dockEl : null),
+    };
+    const fakeWin = {
+        innerWidth: 402,
+        innerHeight: 812,
+        scrollX: 0,
+        scrollY: 0,
+        addEventListener() {},
+        removeEventListener() {},
+        ResizeObserver: class {
+            constructor(cb) { roCallback = cb; }
+            observe() {}
+            disconnect() { roCallback = null; }
+        },
+        document: {
+            hidden: false,
+            documentElement: { style: { setProperty: (k, v) => { vars[k] = v; } } },
+            addEventListener() {},
+            removeEventListener() {},
+        },
+    };
+    const vp = bindViewport({ appEl, win: fakeWin });
+    assert.equal(vars['--dep-dock-h'], '62px');
+    dockHeight = 118;
+    roCallback?.();
+    assert.equal(vars['--dep-dock-h'], '118px', 'ResizeObserver must update --dep-dock-h when #voicePlayer or composer expands #depDock');
+    vp.destroy();
+
+    // 4. Unified SAY_TONES + EXCHANGE_VIBES engine, toned "> You say…" grammar, merged Exchange & voice playback
+    const { SAY_TONES, EXCHANGE_VIBES } = await import('../shared/prompt-presets.mjs');
+    const { parseSayLine, matchSayLine, replyShape } = await import('../shared/lib/text.js');
+    const { buildDepartPromptBlocks } = await import('../shared/prompt-format.mjs');
+    const { deliveries, styles } = await import('../server/relay/voice/script.mjs');
+    const { passage } = await import('../server/relay/voice/playback.mjs');
+
+    const toneByKey = new Map(SAY_TONES.map(t => [t.key, t]));
+    assert.equal(toneByKey.get('flirty')?.label, 'Flirty');
+    assert.equal(toneByKey.get('playful')?.label, 'Playful');
+    assert.equal(toneByKey.get('whisper')?.label, 'Whisper');
+    assert.equal(toneByKey.get('scowl')?.label, 'Scowling');
+    assert.equal(toneByKey.get('yell')?.label, 'Yelling');
+    assert.equal(toneByKey.get('beg')?.label, 'Pleading');
+    assert.equal(toneByKey.get('pain')?.label, 'Pained');
+    assert.deepEqual(EXCHANGE_VIBES.map(v => v.key), ['natural', 'banter', 'spark', 'open', 'push', 'peace']);
+    assert.deepEqual([...deliveries].sort(), ['beg', 'cry', 'gasp', 'pain', 'scream', 'sob', 'whine', 'yell']);
+    assert.deepEqual([...styles].sort(), ['beg', 'cry', 'flirty', 'gasp', 'pain', 'playful', 'scream', 'sob', 'whine', 'yell']);
+
+    // Literary toned formatting + O(1) parseSayLine round-trip
+    assert.equal(formatInput('Wait for me', 'say', []).text, '> You say "Wait for me."');
+    assert.equal(formatInput('Is that an invitation', 'say', [], { tone: 'flirty' }).text, '> You say flirtatiously, "Is that an invitation?"');
+    assert.equal(formatInput('Put it back', 'say', [], { tone: 'scowl' }).text, '> You say with a scowl, "Put it back."');
+    assert.equal(formatInput('Watch out', 'say', [], { tone: 'yell' }).text, '> You yell, "Watch out!"');
+    assert.equal(formatInput('Are you okay', 'say', [], { tone: 'yell' }).text, '> You yell, "Are you okay?"');
+    assert.equal(formatInput('Keep your voice down', 'say', [], { tone: 'whisper' }).text, '> You whisper, "Keep your voice down."');
+    assert.equal(formatInput('Please stay', 'say', [], { tone: 'beg' }).text, '> You plead, "Please stay."');
+    for (const t of SAY_TONES) {
+        const line = formatInput('Hello there', 'say', [], { tone: t.key }).text;
+        const parsed = parseSayLine(line);
+        assert.equal(parsed?.tone, t.key, `parseSayLine must round-trip tone "${t.key}" (${line})`);
+        assert.equal(matchSayLine(line), parsed?.text);
+        assert.equal(replyShape(line), 'brief');
+    }
+
+    // Merged Say + Exchange prompt guidance (both standard and Qwen4) + legacy compat
+    const flirtyOnly = buildDepartPromptBlocks({
+        chat: [{ is_user: false, mes: 'Mara glances up.' }, { is_user: true, mes: '> You say flirtatiously, "Is that an invitation?"' }],
+        generationType: 'normal',
+        qwen4: true,
+    });
+    assert.equal(flirtyOnly.turn.isSay, true);
+    assert.equal(flirtyOnly.turn.talk, false);
+    assert.equal(flirtyOnly.turn.tone, 'flirty');
+    assert.match(flirtyOnly.finalInstruction, /Only the listener’s reply.*flirtatiously/i);
+
+    const scowlExchange = buildDepartPromptBlocks({
+        chat: [
+            { is_user: false, mes: 'Mara slides the compass over.' },
+            { is_user: true, mes: '> You say with a scowl, "Put it back."', extra: { depart_exchange: 'push' } },
+        ],
+        generationType: 'normal',
+    });
+    assert.equal(scowlExchange.turn.isSay, true);
+    assert.equal(scowlExchange.turn.talk, true);
+    assert.equal(scowlExchange.turn.tone, 'scowl');
+    assert.equal(scowlExchange.turn.exchange, 'push');
+    assert.match(scowlExchange.finalInstruction, /already spoke that opening line/i);
+    assert.match(scowlExchange.finalInstruction, /with a scowl/i);
+    assert.match(scowlExchange.finalInstruction, /challenge one assumption/i);
+
+    // Voice playback: strips lead-in, reads style from prose, falls back gracefully for scowl/whisper & legacy extra.depart_steer
+    const flirtySpans = passage({ is_user: true, mes: '> You say flirtatiously, "Is that an invitation?"' }, 'full', { id: 'p' });
+    assert.equal(flirtySpans[0]?.text, 'Is that an invitation?');
+    assert.equal(flirtySpans[0]?.style, 'flirty');
+    const scowlSpans = passage({ is_user: true, mes: '> You say with a scowl, "Put it back."' }, 'full', { id: 'p' });
+    assert.equal(scowlSpans[0]?.text, 'Put it back.');
+    assert.equal(scowlSpans[0]?.style, undefined);
+    const legacyFlirty = passage({ is_user: true, mes: '> You say "Come a little closer."', extra: { depart_steer: 'flirty' } }, 'full', { id: 'p' });
+    assert.equal(legacyFlirty[0]?.style, 'flirty', 'Legacy depart_steer must remain backward compatible');
+
+    // 5. Sentence Tokens composer: 4 modes (Do/Say/Cue/See), Cue Guide<->Exact golden quotes, Say Tone+Exchange, legacy migration
+    const { createComposer } = await import('../web/js/composer.js');
+    const cStore = createStore({ storage: makeMemoryStorage() });
+    cStore.hydrateSettings({ mode: 'talk' });
+    assert.equal(cStore.activeSettings().mode, 'say', 'Legacy saved mode:"talk" must normalize to "say"');
+    cStore.hydrateSettings({ mode: 'story' });
+    assert.equal(cStore.activeSettings().mode, 'cue', 'Legacy saved mode:"story" must normalize to "cue"');
+    assert.equal(cStore.state.cueExact, true, 'Legacy saved mode:"story" must enable cueExact');
+    cStore.hydrateSettings({ mode: 'direct' });
+    assert.equal(cStore.activeSettings().mode, 'cue', 'Legacy saved mode:"direct" must normalize to "cue"');
+    cStore.beginSession({ avatar: 'Hero.png', file: 's.jsonl', lines: [{ chat_metadata: { depart: {} } }, { is_user: false, mes: 'Night.' }] });
+    assert.equal(cStore.state.cueExact, false, 'beginSession resets cueExact');
+
+    const submittedTurns = [];
+    let continued = 0;
+    const cEls = makeComposerEls();
+    const comp = createComposer({
+        els: cEls,
+        store: cStore,
+        onSubmit: (p) => submittedTurns.push(p),
+        onContinue: () => { continued++; },
+    });
+    const clickStripBtn = (dataset) => {
+        const btn = { dataset, closest: () => btn };
+        cEls.stripBody.dispatch('click', { target: btn });
+    };
+    comp.open(true);
+    assert.equal(cStore.activeSettings().mode, '');
+    cEls.modeTrigger.click();
+    assert.equal(cEls.composerStrip.hidden, false);
+    assert.equal(cEls.composerFooter.hidden, true);
+    assert.match(cEls.stripBody.innerHTML, /data-mode="say"/);
+    clickStripBtn({ mode: 'say' });
+    assert.equal(cStore.activeSettings().mode, 'say');
+    assert.equal(cEls.composerStrip.hidden, true);
+    assert.equal(cEls.toneToken.hidden, false);
+    assert.equal(cEls.vibeToken.hidden, false);
+    assert.equal(cEls.composerLead.textContent, '> You say "');
+
+    cEls.toneToken.click();
+    assert.match(cEls.stripBody.innerHTML, /data-tone="flirty"/);
+    assert.doesNotMatch(cEls.stripBody.innerHTML, /data-tone="sob"/, 'More 5 dramatic tones stay behind More ▸ initially');
+    clickStripBtn({ stripAct: 'more-tones' });
+    assert.match(cEls.stripBody.innerHTML, /data-tone="sob"/, 'More ▸ expands dramatic tones inline');
+    clickStripBtn({ tone: 'flirty' });
+    assert.equal(cEls.toneTokenLabel.textContent, 'Flirty');
+    assert.equal(cEls.composerLead.textContent, '> You say flirtatiously, "');
+
+    cEls.vibeToken.click();
+    clickStripBtn({ vibe: 'banter' });
+    assert.equal(cEls.vibeTokenLabel.textContent, '↔ Banter');
+
+    cEls.input.value = 'Is that an invitation?';
+    cEls.input.dispatch('input');
+    cEls.btnSend.click();
+    assert.deepEqual(submittedTurns, [{ mode: 'say', text: 'Is that an invitation?', tone: 'flirty', exchange: 'banter' }]);
+    assert.equal(cStore.state.sayTone, '', 'Tone must be one-shot and reset to Natural after submit');
+    assert.equal(cStore.state.sayExchange, 'banter', 'Exchange vibe must stay sticky after submit');
+
+    // Cue mode: Guide (default -> direct) vs Exact (golden quotes -> story)
+    comp.open(true);
+    cEls.modeTrigger.click();
+    assert.match(cEls.stripBody.innerHTML, /data-mode="cue"/);
+    assert.doesNotMatch(cEls.stripBody.innerHTML, /data-mode="(direct|story)"/);
+    clickStripBtn({ mode: 'cue' });
+    assert.equal(cEls.btnCueExact.hidden, false);
+    assert.equal(cEls.btnCueExact.textContent, 'Guide');
+    assert.equal(cEls.composerMirror.hidden, true);
+    cEls.input.value = 'Mara sighs and slides the compass back';
+    cEls.input.dispatch('input');
+    cEls.btnSend.click();
+    assert.deepEqual(submittedTurns.at(-1), { mode: 'direct', text: 'Mara sighs and slides the compass back', tone: '', exchange: '' });
+
+    comp.open(true);
+    cEls.modeTrigger.click();
+    clickStripBtn({ mode: 'cue' });
+    cEls.btnCueExact.click();
+    assert.equal(cEls.btnCueExact.textContent, '“Exact”');
+    assert.equal(cEls.composerMirror.hidden, false);
+    assert.equal(cEls.composerLead.textContent, '“');
+    assert.equal(cEls.composerTrail.textContent, '”');
+    cEls.input.value = 'Rain hammers the high stone windows.';
+    cEls.input.dispatch('input');
+    assert.equal(cEls.composerMirrorText.textContent, 'Rain hammers the high stone windows.');
+    cEls.btnSend.click();
+    assert.deepEqual(submittedTurns.at(-1), { mode: 'story', text: 'Rain hammers the high stone windows.', tone: '', exchange: '' });
+
+    // Toggle active See OFF -> Go triggers 1-click Continue; See shows NSFW token in footer
+    comp.open(true);
+    cEls.modeTrigger.click();
+    clickStripBtn({ mode: 'see' });
+    assert.equal(cEls.btnSeeNsfw.hidden, false);
+    cEls.btnSeeNsfw.click();
+    assert.equal(cStore.activeSettings().seeNsfw, true);
+    cEls.modeTrigger.click();
+    clickStripBtn({ mode: 'see' });
+    assert.equal(cStore.activeSettings().mode, '');
+    cEls.btnSend.click();
+    assert.equal(continued, 1);
+
+    // 6. Live reveal never pulls reader back to bottom after upward scroll / iOS momentum scroll
+    const makeDomNode = (tag) => {
+        const node = {
+            tagName: tag.toUpperCase(),
+            nodeType: 1,
+            className: '',
+            textContent: '',
+            children: [],
+            childNodes: [],
+            classList: { contains: () => false },
+            querySelector: () => null,
+            appendChild(child) {
+                child.parentNode = node;
+                node.childNodes.push(child);
+                if (child.nodeType === 1) node.children.push(child);
+                return child;
+            },
+            remove() {},
+        };
+        return node;
+    };
+    await withMockGlobals({
+        document: {
+            createElement: makeDomNode,
+            createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+        },
+    }, () => {
+        const scrollEl = Object.assign(makeMockEl('main'), { scrollHeight: 2000, clientHeight: 500, scrollTop: 1500 });
+        const rev = createLiveReveal({ container: makeDomNode('div'), scrollEl, mode: 'instant' });
+        assert.equal(rev.isFollowing(), true, 'Starts following when at bottom');
+
+        // Simulate a short upward iOS flick + momentum scroll (fires scroll events without wheel/touchmove)
+        scrollEl.scrollTop = 1480; // only 20px up!
+        scrollEl.dispatch('scroll');
+        assert.equal(rev.isFollowing(), false, 'Even a small upward scroll must immediately detach auto-follow');
+        scrollEl.scrollTop = 700; // iOS momentum carries user far up
+        scrollEl.dispatch('scroll');
+
+        // New streamed content grows scrollHeight and finishes -> MUST NOT pull user back down!
+        scrollEl.scrollHeight = 2600;
+        rev.update('First paragraph.\n\nSecond paragraph.', false);
+        rev.flushNow();
+        assert.equal(scrollEl.scrollTop, 700, 'Streaming and flushNow must never yank a scrolled-up reader back to bottom');
+
+        // User scrolls all the way back to bottom -> re-attaches follow
+        scrollEl.scrollTop = 2090; // gap = 10 <= 24
+        scrollEl.dispatch('scroll');
+        assert.equal(rev.isFollowing(), true, 'Scrolling back to bottom re-attaches auto-follow');
+        rev.destroy();
+
+        // Starting reveal while ALREADY scrolled up must begin detached
+        scrollEl.scrollHeight = 2600;
+        scrollEl.scrollTop = 400;
+        const revUp = createLiveReveal({ container: makeDomNode('div'), scrollEl, mode: 'instant' });
+        assert.equal(revUp.isFollowing(), false, 'Reveal started while scrolled up must not auto-follow');
+        revUp.flushNow();
+        assert.equal(scrollEl.scrollTop, 400);
+        revUp.destroy();
+    });
+});
+
+test('multi-account & accessible auth frontend: X-Depart-Account 409, gate-ui handle guard, namespaced drafts, member AI UI, BroadcastChannel isolation, and depart-status queued SSE byte accounting', async () => {
+    const { createGateUiController } = await import('../web/js/gate-ui.js');
+    const { renderAiTab } = await import('../web/js/tools-ai.js');
+
+    // 1. api.js sends X-Depart-Account on /api/* (except /api/ping) and triggers onAccountChanged on 409 account-changed with ZERO retry
+    const seenHeaders = [];
+    let accountChangedCalls = 0;
+    const api = createApi({
+        fetchImpl: async (url, opts = {}) => {
+            seenHeaders.push({ url, headers: opts.headers || {} });
+            if (url === '/api/stories') {
+                return new Response(JSON.stringify({ error: 'Account changed', code: 'account-changed' }), {
+                    status: 409,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+        onAccountChanged: () => { accountChangedCalls++; },
+    });
+    api.setAccountHandle('alice');
+    await api.ping();
+    assert.equal(seenHeaders[0].headers['X-Depart-Account'], undefined, '/api/ping must not require X-Depart-Account');
+    await api.getSettings();
+    assert.equal(seenHeaders[1].headers['X-Depart-Account'], 'alice', 'Authenticated /api/* must send X-Depart-Account');
+    await assert.rejects(() => api.listStories(), /Account changed/);
+    assert.equal(accountChangedCalls, 1, '409 account-changed must trigger onAccountChanged immediately');
+    assert.equal(seenHeaders.filter(x => x.url === '/api/stories').length, 1, '409 account-changed must NOT retry');
+
+    // 2. store.js: namespaced depart_draft_v2:<handle>:... with one-time v1 fallback ONLY for default-user
+    const storage = makeMemoryStorage([['depart_draft_v1:Guide.png::Legacy', 'Old v1 draft']]);
+    const { map } = storage;
+    const store = createStore({ storage });
+    store.beginSession({ avatar: 'Guide.png', file: 'Legacy', lines: [{}] });
+    assert.equal(store.state.draftText, 'Old v1 draft', 'default-user falls back once to depart_draft_v1');
+    store.setAccount({ handle: 'alice', username: 'alice', role: 'member', isAdmin: false, multiAccount: true });
+    store.beginSession({ avatar: 'Guide.png', file: 'Legacy', lines: [{}] });
+    assert.equal(store.state.draftText, '', 'Non-default account must NEVER read default-user v1 draft');
+    store.saveDraft('Alice private draft');
+    assert.equal(map.get('depart_draft_v2:alice:Guide.png::Legacy'), 'Alice private draft');
+    assert.equal(map.get('depart_draft_v1:Guide.png::Legacy'), 'Old v1 draft');
+
+    // 3. extras.js: BroadcastChannel tags handle, ignores cross-account sync messages, and reloads on account-changed
+    const bcHandlers = [];
+    const postedMsgs = [];
+    let extrasReloaded = 0;
+    let bookReloads = 0;
+    const extras = createExtrasController({
+        store,
+        api: {},
+        toast: () => {},
+        openModal: () => {},
+        closeModal: () => {},
+        onBookChanged: () => { bookReloads++; },
+        onAccountChanged: () => { extrasReloaded++; },
+        broadcastChannelFactory: () => ({
+            postMessage: (m) => postedMsgs.push(m),
+            addEventListener: (ev, fn) => { if (ev === 'message') bcHandlers.push(fn); },
+            removeEventListener: () => {},
+            close: () => {},
+        }),
+    });
+    extras.broadcastSync({ type: 'book-saved', stamp: 'b1' });
+    assert.equal(postedMsgs[0].handle, 'alice', 'BroadcastChannel messages must carry account handle');
+    for (const fn of bcHandlers) fn({ data: { type: 'book-saved', tabId: 'other', handle: 'default-user', stamp: 'b2' } });
+    assert.equal(bookReloads, 0, 'Cross-account BroadcastChannel sync event must be ignored');
+    for (const fn of bcHandlers) fn({ data: { type: 'book-saved', tabId: 'other', handle: 'alice', stamp: 'b3' } });
+    assert.equal(bookReloads, 1, 'Same-account BroadcastChannel sync event must be processed');
+    for (const fn of bcHandlers) fn({ data: { type: 'account-changed', tabId: 'other' } });
+    assert.equal(extrasReloaded, 1, 'account-changed BroadcastChannel message must trigger reload');
+    extras.destroy();
+
+    // 4. tools-ai.js: member view hides #btnOpenSetup and renders readable host-managed text with ZERO disabled model buttons
+    store.state.models = {
+        list: [{ id: 'gem-31b', name: 'Gem 31B', active: true, available: true }],
+        current: 'gem-31b',
+        loadedName: 'Gem 31B',
+        capabilities: null,
+        backend: 'koboldcpp',
+        canSwitch: false,
+        checked: true,
+        switching: false,
+        phase: 'idle',
+    };
+    const mkStubEl = () => ({
+        innerHTML: '',
+        addEventListener() {},
+        querySelector: () => mkStubEl(),
+        querySelectorAll: () => [],
+    });
+    const fakeBody = mkStubEl();
+    renderAiTab({
+        bodyEl: fakeBody,
+        store,
+        toast: () => {},
+        voices: { mountSettings() {} },
+        painter: { imageModels: { standard: [], nsfw: [] }, refreshImageModels: async () => {} },
+        onSaveSettings: async () => {},
+        onRefreshModels: async () => {},
+        onSwitchModel: async () => {},
+        onOpenSetup: () => {},
+        state: { aiRulesDraft: null },
+    });
+    assert.equal(fakeBody.innerHTML.includes('id="btnOpenSetup"'), false, 'Member AI tab must hide Setup button');
+    assert.equal(fakeBody.innerHTML.includes('data-model='), false, 'Member AI tab must never render disabled model buttons');
+    assert.match(fakeBody.innerHTML, /Story model:.*Gem 31B.*managed by host/);
+
+    // Member view when host has no model configured yet
+    store.state.models = { list: [], current: '', loadedName: '', capabilities: null, backend: 'koboldcpp', canSwitch: false, checked: true, switching: false, phase: 'idle' };
+    renderAiTab({
+        bodyEl: fakeBody,
+        store,
+        toast: () => {},
+        voices: { mountSettings() {} },
+        painter: { imageModels: { standard: [], nsfw: [] }, refreshImageModels: async () => {} },
+        onSaveSettings: async () => {},
+        onRefreshModels: async () => {},
+        onSwitchModel: async () => {},
+        onOpenSetup: () => {},
+        state: { aiRulesDraft: null },
+    });
+    assert.match(fakeBody.innerHTML, /The host hasn't finished setting up Depart yet\./);
+
+    // 5. gate-ui.js: visibilitychange & pageshow (bfcache persisted) detect account handle mismatch and reload while keeping gateCover visible
+    const docListeners = new Map();
+    const winListeners = new Map();
+    await withMockGlobals({
+        document: {
+            hidden: false,
+            addEventListener: (k, fn) => (docListeners.get(k) || docListeners.set(k, []).get(k)).push(fn),
+            removeEventListener: () => {},
+        },
+        window: {
+            addEventListener: (k, fn) => (winListeners.get(k) || winListeners.set(k, []).get(k)).push(fn),
+            removeEventListener: () => {},
+        },
+    }, async () => {
+        const appEl = { inert: false };
+        const gateCoverEl = { hidden: true };
+        let gateReloads = 0;
+        let checkResult = { gate: true, locked: false, account: { handle: 'bob' } };
+        createGateUiController({
+            appEl,
+            gateCoverEl,
+            store,
+            getApi: () => ({ gateEnabled: true, checkGate: async () => checkResult, touchGate() {} }),
+            getControllers: () => ({}),
+            getBootHandle: () => 'alice',
+            onAccountChanged: () => { gateReloads++; },
+            onResume: () => {},
+        });
+        for (const fn of docListeners.get('visibilitychange') || []) await fn();
+        assert.equal(gateReloads, 1, 'visibilitychange must hard-reload when active Gate handle changed from alice to bob');
+        assert.equal(gateCoverEl.hidden, false, 'gateCover must remain up on handle mismatch');
+
+        // bfcache pageshow (e.persisted === true) must also check and reload on mismatch
+        gateCoverEl.hidden = true;
+        checkResult = { gate: true, locked: false, account: { handle: 'charlie' } };
+        for (const fn of winListeners.get('pageshow') || []) await fn({ persisted: true });
+        assert.equal(gateReloads, 2, 'bfcache persisted pageshow must hard-reload on handle mismatch');
+        assert.equal(gateCoverEl.hidden, false);
+    });
+
+    // 6. stream.js: HTTP 202 Accepted queued /start fires onQueued, polls statusTurn while queued, streams 1:1 chunks via /stream, and propagates terminal error
+    const chunkPayload = 'data: {"choices":[{"text":"Queued reply"}]}\n\ndata: [DONE]\n\n';
+    const chunkBytes = new TextEncoder().encode(chunkPayload);
+    let queuedCount = 0;
+    let statusCalls = 0;
+    const resumeFroms = [];
+    let ackedBytes = -1;
+    const queuedOut = await streamRelayTurn({
+        api: {
+            async startTurn() {
+                return new Response(JSON.stringify({ id: 'queued-turn-1', state: 'queued', bytes: 0 }), {
+                    status: 202,
+                    headers: { 'Content-Type': 'application/json', 'X-Relay-Job': 'queued-turn-1' },
+                });
+            },
+            async statusTurn() {
+                statusCalls++;
+                if (statusCalls === 1) return { id: 'queued-turn-1', state: 'queued', bytes: 0 };
+                return { id: 'queued-turn-1', state: 'done', bytes: chunkBytes.length };
+            },
+            async streamTurn(_id, from) {
+                resumeFroms.push(from);
+                // First /stream returns 18 bytes then drops; second resumes from exact byte 18!
+                return from === 0 ? makeSseResponse(chunkBytes.slice(0, 18)) : makeSseResponse(chunkBytes.slice(from));
+            },
+            async ackTurn(_id, received) { ackedBytes = received; },
+        },
+        id: 'queued-turn-1',
+        avatar: 'Guide.png',
+        chat: 'Story',
+        params: {},
+        onQueued: () => { queuedCount++; },
+        delayMs: () => 0,
+        queuedDelayMs: () => 0,
+    });
+    assert.equal(queuedCount, 1, 'HTTP 202 queued /start must invoke onQueued exactly once');
+    assert.deepEqual(resumeFroms, [0, 18], 'Stream resume offsets must map 1:1 to raw Relay chunk bytes');
+    assert.equal(ackedBytes, chunkBytes.length, 'ackTurn must match exact Relay chunk byte count');
+    assert.equal(queuedOut.text, 'Queued reply');
+
+    // Terminal error on queued job via statusTurn propagates as fatal error
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() {
+                    return new Response(JSON.stringify({ id: 'queued-err-1', state: 'queued', bytes: 0 }), {
+                        status: 202,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                },
+                async statusTurn() { return { id: 'queued-err-1', state: 'error', status: 502, error: 'Upstream failed', bytes: 0 }; },
+                async abortTurn() {},
+                async ackTurn() {},
+            },
+            id: 'queued-err-1',
+            avatar: 'Guide.png',
+            chat: 'Story',
+            params: {},
+            delayMs: () => 0,
+            queuedDelayMs: () => 0,
+        }),
+        /Upstream failed/,
+    );
+});
+
+test('Security audit regressions (Shared-Device Client, Stream, Persistence & Display)', async () => {
+    const { createGateUiController } = await import('../web/js/gate-ui.js');
+    const { renderDisplaySection } = await import('../web/js/tools-display.js');
+
+    // H1 & M11: fail-closed hasAccountMismatch when account.handle is missing + extras.disconnectEvents() called on lock
+    const docListeners = new Map();
+    await withMockGlobals({
+        document: {
+            hidden: false,
+            addEventListener: (k, fn) => (docListeners.get(k) || docListeners.set(k, []).get(k)).push(fn),
+            removeEventListener: () => {},
+        },
+        window: { addEventListener: () => {}, removeEventListener: () => {} },
+    }, async () => {
+        const appEl = { inert: false };
+        const gateCoverEl = { hidden: true };
+        const store = createStore();
+        let reloads = 0;
+        let disconnected = 0;
+        const ctrl = createGateUiController({
+            appEl,
+            gateCoverEl,
+            store,
+            getApi: () => ({ gateEnabled: true, checkGate: async () => ({ gate: true, locked: false, account: null }), touchGate() {} }),
+            getControllers: () => ({ extras: { disconnectEvents: () => { disconnected++; } } }),
+            getBootHandle: () => 'alice',
+            onAccountChanged: () => { reloads++; },
+            onResume: () => {},
+        });
+        for (const fn of docListeners.get('visibilitychange') || []) await fn();
+        assert.equal(reloads, 1, 'H1: missing account.handle while bootHandle is set must fail closed and reload');
+        assert.equal(gateCoverEl.hidden, false, 'H1: gateCover must stay visible on fail-closed mismatch');
+
+        // M11: handleGateLocked disconnects SSE immediately
+        let lockPending = ctrl.handleGateLocked().catch(() => {});
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(disconnected >= 1, 'M11: handleGateLocked must call extras.disconnectEvents()');
+        assert.equal(gateCoverEl.hidden, false);
+        void lockPending;
+    });
+
+    // H1 & LM4: api.js attaches X-Depart-Account to /user/images/*, /characters/*, and /__gate/touch, and triggers onAccountChanged on touchGate 409
+    const seen = [];
+    let apiAccountChanges = 0;
+    await withMockGlobals({
+        fetch: async (url, init = {}) => {
+            const u = String(url);
+            if (u.includes('/__gate/status')) {
+                return new Response(JSON.stringify({ gate: true, locked: false, account: { handle: 'alice' } }), { status: 200 });
+            }
+            seen.push({ url: u, headers: init.headers || {} });
+            if (u.includes('/__gate/touch')) {
+                return new Response(JSON.stringify({ code: 'account-changed' }), { status: 409 });
+            }
+            return new Response('{}', { status: 200 });
+        },
+    }, async () => {
+        const api = createApi({ onAccountChanged: () => { apiAccountChanges++; } });
+        api.setAccountHandle('alice');
+        await api.checkGate();
+        assert.equal(api.gateEnabled, true);
+        await api.ping();
+        await api.rawFetch('/user/images/Guide/pic.png', { method: 'GET' });
+        await api.rawFetch('/characters/Guide.png', { method: 'GET' });
+        api.touchGate();
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(seen[0].headers['X-Depart-Account'], undefined, '/api/ping must omit X-Depart-Account');
+        assert.equal(seen[1].headers['X-Depart-Account'], 'alice', 'H1: /user/images/* must include X-Depart-Account');
+        assert.equal(seen[2].headers['X-Depart-Account'], 'alice', 'H1: /characters/* must include X-Depart-Account');
+        assert.equal(seen[3].headers['X-Depart-Account'], 'alice', 'LM4: /__gate/touch must include X-Depart-Account');
+        assert.equal(apiAccountChanges, 1, 'LM4: 409 account-changed on touchGate must invoke onAccountChanged');
+    });
+
+    // M11: persistence.js ignores 409 account-changed (never triggers conflict modal or Sync copy)
+    const pStore = createStore();
+    pStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'S1',
+        lines: [{ chat_metadata: { integrity: 'i1', depart: {} } }, { is_user: false, mes: 'Hi' }],
+        stamp: '1:1:1',
+    });
+    let conflictPrompted = 0;
+    let savedCopy = 0;
+    const persist = createPersistenceController({
+        store: pStore,
+        api: {
+            async saveStory(payload) {
+                if (payload.file !== 'S1') savedCopy++;
+                const err = new Error('Account changed');
+                err.status = 409;
+                err.code = 'account-changed';
+                throw err;
+            },
+        },
+        toast: () => {},
+        onOpenStory: async () => { conflictPrompted++; return true; },
+        onAfterSaved: () => {},
+    });
+    await assert.rejects(() => persist.persistCurrentStory(), (err) => err?.code === 'account-changed');
+    assert.equal(conflictPrompted, 0, 'M11: 409 account-changed must NOT trigger multi-device conflict reload');
+    assert.equal(savedCopy, 0, 'M11: 409 account-changed must NOT create a (Sync copy)');
+
+    // M12 & M11: stream.js empty-byte drop resumes at byte 0, empty state:error rejects fatally, & account-changed stops retries immediately
+    const fullChunk = new TextEncoder().encode('data: {"choices":[{"text":"Recovered cleanly"}]}\n\ndata: [DONE]\n\n');
+    let midDropFrom = -1;
+    const midDropOut = await streamRelayTurn({
+        api: {
+            async startTurn() { return makeSseResponse(new Uint8Array(0)); },
+            async statusTurn() { return { state: 'done', bytes: fullChunk.length }; },
+            async streamTurn(_id, from) { midDropFrom = from; return makeSseResponse(fullChunk.slice(from)); },
+            async ackTurn() {},
+        },
+        id: 'mid-status-drop',
+        avatar: 'Guide.png',
+        chat: 'Story',
+        params: {},
+        delayMs: () => 0,
+    });
+    assert.equal(midDropFrom, 0, 'M12: empty-body drop must resume at byte 0 without skew');
+    assert.equal(midDropOut.text, 'Recovered cleanly');
+
+    // M12: state:error with empty error field still rejects fatally
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() {
+                    return new Response(JSON.stringify({ id: 'empty-err-status', state: 'queued', bytes: 0 }), {
+                        status: 202,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                },
+                async statusTurn() { return { state: 'error', error: '', bytes: 0 }; },
+                async abortTurn() {},
+                async ackTurn() {},
+            },
+            id: 'empty-err-status',
+            avatar: 'Guide.png',
+            chat: 'Story',
+            params: {},
+            delayMs: () => 0,
+            queuedDelayMs: () => 0,
+        }),
+        /Generation error|stopped unexpectedly/i,
+        'M12: empty state:error must reject as fatal error',
+    );
+
+    // M11: account-changed error stops retry loop immediately (1 status call max, never 8 retries)
+    let startCalls = 0;
+    await assert.rejects(
+        () => streamRelayTurn({
+            api: {
+                async startTurn() {
+                    startCalls++;
+                    const err = new Error('Account changed');
+                    err.status = 409;
+                    err.code = 'account-changed';
+                    throw err;
+                },
+            },
+            id: 'acct-chg-stream',
+            avatar: 'Guide.png',
+            chat: 'Story',
+            params: {},
+            delayMs: () => 0,
+        }),
+        (err) => err?.code === 'account-changed',
+    );
+    assert.equal(startCalls, 1, 'M11: streamRelayTurn must not retry on account-changed');
+
+    // L10: tools-display.js coerces & clamps tampered fontScale before HTML interpolation
+    const dispStore = createStore();
+    dispStore.updateSetting('fontScale', '1"><img src=x onerror=alert(1)>');
+    const fakeSlot = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+    renderDisplaySection({ slotEl: fakeSlot, store: dispStore, onSaveSettings: () => {} });
+    assert.equal(fakeSlot.innerHTML.includes('onerror'), false, 'L10: tampered fontScale must not inject HTML attributes');
+    assert.match(fakeSlot.innerHTML, /value="1"/);
+});
+
+test('B1 & shared/lib/account-session.js: same-tab BroadcastChannel self-delivery does not reload on unlock/confirmFresh, while cross-tab sign-out & account switch reload', async () => {
+    const {
+        TAB_ID,
+        SESSION_KEYS,
+        broadcastAccountChanged,
+        shouldTriggerAccountChange,
+        watchAccountSwitch,
+        signOutGateSession,
+        writeSavedAccount,
+        readSavedAccount,
+        draftKey,
+        lastStoryKey,
+    } = await import('../shared/lib/account-session.js');
+    const { createSyncController } = await import('../web/js/sync.js');
+
+    // Simulate HTML spec BroadcastChannel semantics: multiple instances in the SAME tab receive each other's postMessage!
+    const openChannels = new Set();
+    const makeBcFactory = () => (_name) => {
+        const listeners = new Set();
+        const ch = {
+            onmessage: null,
+            addEventListener(type, fn) { if (type === 'message') listeners.add(fn); },
+            removeEventListener(type, fn) { if (type === 'message') listeners.delete(fn); },
+            postMessage(data) {
+                for (const peer of [...openChannels]) {
+                    if (peer === ch) continue;
+                    const ev = { data };
+                    peer.onmessage?.(ev);
+                    for (const fn of [...peer._listeners]) fn(ev);
+                }
+            },
+            close() { openChannels.delete(ch); listeners.clear(); ch.onmessage = null; },
+            _listeners: listeners,
+        };
+        openChannels.add(ch);
+        return ch;
+    };
+    const bcFactory = makeBcFactory();
+
+    // 1. Direct contract checks on shouldTriggerAccountChange
+    assert.equal(shouldTriggerAccountChange({ type: 'account-changed', tabId: TAB_ID, handle: 'alice' }, 'alice'), false, 'B1: same-tab self-delivery must not reload');
+    assert.equal(shouldTriggerAccountChange({ type: 'account-changed', tabId: TAB_ID, handle: '' }, 'alice'), false, 'B1: same-tab sign-out self-delivery must not race');
+    assert.equal(shouldTriggerAccountChange({ type: 'account-changed', tabId: 'other-tab', handle: 'alice' }, 'alice'), false, 'B1: cross-tab same-account re-auth must not reload');
+    assert.equal(shouldTriggerAccountChange({ type: 'account-changed', tabId: 'other-tab', handle: 'bob' }, 'alice'), true, 'B1: cross-tab different-account sign-in must reload');
+    assert.equal(shouldTriggerAccountChange({ type: 'account-changed', tabId: 'other-tab', handle: '' }, 'alice'), true, 'B1: cross-tab sign-out must reload');
+
+    // 2. watchAccountSwitch ignores same-tab unlock & confirmFresh(), reloads on cross-tab switch/sign-out
+    let watchReloads = 0;
+    const stopWatch = watchAccountSwitch({
+        getExpectedHandle: () => 'alice',
+        onChanged: () => { watchReloads++; },
+        win: null,
+        broadcastChannelFactory: bcFactory,
+        once: false,
+    });
+    try {
+        // Same-tab ephemeral broadcast (default tabId: TAB_ID) during in-place unlock or confirmFresh()
+        broadcastAccountChanged({ handle: 'alice', reason: 'unlock', broadcastChannelFactory: bcFactory });
+        broadcastAccountChanged({ handle: 'alice', reason: 'confirm-fresh', broadcastChannelFactory: bcFactory });
+        assert.equal(watchReloads, 0, 'B1: same-tab unlock/confirmFresh must NEVER trigger reload');
+
+        // Cross-tab same-account re-auth
+        broadcastAccountChanged({ handle: 'alice', reason: 'unlock', tabId: 'sibling-tab-1', broadcastChannelFactory: bcFactory });
+        assert.equal(watchReloads, 0, 'B1: cross-tab same-account unlock must not reload');
+
+        // Cross-tab different-account login -> MUST reload
+        broadcastAccountChanged({ handle: 'bob', reason: 'password', tabId: 'sibling-tab-1', broadcastChannelFactory: bcFactory });
+        assert.equal(watchReloads, 1, 'B1: cross-tab different-account login must trigger reload');
+
+        // Cross-tab sign-out -> MUST reload
+        broadcastAccountChanged({ handle: '', reason: 'signout', tabId: 'sibling-tab-1', broadcastChannelFactory: bcFactory });
+        assert.equal(watchReloads, 2, 'B1: cross-tab sign-out must trigger reload');
+    } finally {
+        stopWatch();
+    }
+
+    // 3. web/js/sync.js createSyncController honors the exact same TAB_ID + handle B1 guard
+    let syncReloads = 0;
+    const store = createStore({ storage: null });
+    store.setAccount({ handle: 'alice', username: 'alice', role: 'member', isAdmin: false, multiAccount: true });
+    const sync = createSyncController({
+        store,
+        api: {},
+        broadcastChannelFactory: bcFactory,
+        onAccountChanged: () => { syncReloads++; },
+    });
+    try {
+        broadcastAccountChanged({ handle: 'alice', reason: 'unlock', broadcastChannelFactory: bcFactory });
+        assert.equal(syncReloads, 0, 'B1: sync.js must ignore same-tab unlock broadcast');
+
+        broadcastAccountChanged({ handle: 'alice', reason: 'confirm-fresh', tabId: 'sibling-tab-2', broadcastChannelFactory: bcFactory });
+        assert.equal(syncReloads, 0, 'B1: sync.js must ignore cross-tab same-account broadcast');
+
+        broadcastAccountChanged({ handle: 'bob', reason: 'login', tabId: 'sibling-tab-2', broadcastChannelFactory: bcFactory });
+        assert.equal(syncReloads, 1, 'B1: sync.js must reload on cross-tab account switch');
+
+        broadcastAccountChanged({ handle: '', reason: 'signout', tabId: 'sibling-tab-2', broadcastChannelFactory: bcFactory });
+        assert.equal(syncReloads, 2, 'B1: sync.js must reload on cross-tab sign-out');
+    } finally {
+        sync.destroy();
+    }
+
+    // 4. Unified signOutGateSession sends X-Depart-Account, purges only signing-out user's storage, clears account, and broadcasts signout
+    const fakeStorage = makeMemoryStorage([
+        [draftKey('alice', 'Guide.png', 'S1'), 'Alice unsent draft'],
+        [lastStoryKey('alice'), '{"file":"S1"}'],
+        [draftKey('bob', 'Guide.png', 'S2'), 'Bob untouched draft'],
+        [SESSION_KEYS.DEVICE_ID_KEY, 'dev-shared'],
+        ['depart_draft_v1:Guide.png::Old', 'Legacy admin draft'],
+    ]);
+    const storageMap = fakeStorage.map;
+    writeSavedAccount({ handle: 'alice' }, fakeStorage);
+    assert.deepEqual(readSavedAccount(fakeStorage), { handle: 'alice' });
+
+    const seenBroadcasts = [];
+    const probeCh = bcFactory(SESSION_KEYS.SYNC_CHANNEL_NAME);
+    probeCh.addEventListener('message', (e) => seenBroadcasts.push(e.data));
+    const lockReqs = [];
+    try {
+        const out = await signOutGateSession({
+            accountHandle: 'alice',
+            storage: fakeStorage,
+            broadcastChannelFactory: bcFactory,
+            fetchImpl: async (url, init) => {
+                lockReqs.push({ url, method: init.method, headers: init.headers });
+                return new Response('{}', { status: 200 });
+            },
+        });
+        assert.equal(out.ok, true);
+        assert.equal(lockReqs[0].url, '/__gate/lock');
+        assert.equal(lockReqs[0].headers[SESSION_KEYS.ACCOUNT_HEADER], 'alice');
+        assert.equal(readSavedAccount(fakeStorage), null);
+        assert.equal(storageMap.has(draftKey('alice', 'Guide.png', 'S1')), false);
+        assert.equal(storageMap.has(lastStoryKey('alice')), false);
+        assert.equal(storageMap.has(SESSION_KEYS.DEVICE_ID_KEY), false);
+        assert.equal(storageMap.get(draftKey('bob', 'Guide.png', 'S2')), 'Bob untouched draft');
+        assert.equal(storageMap.has('depart_draft_v1:Guide.png::Old'), true, 'v1 draft kept until default-user signs out');
+        assert.equal(seenBroadcasts.length, 1);
+        assert.equal(seenBroadcasts[0].tabId, TAB_ID);
+        assert.equal(seenBroadcasts[0].handle, '');
+        assert.equal(seenBroadcasts[0].reason, 'signout');
+        await signOutGateSession({
+            accountHandle: 'default-user',
+            storage: fakeStorage,
+            broadcastChannelFactory: bcFactory,
+            fetchImpl: async () => new Response('{}', { status: 200 }),
+        });
+        assert.equal(storageMap.has('depart_draft_v1:Guide.png::Old'), false, 'default-user sign-out purges legacy v1 draft');
+    } finally {
+        probeCh.close();
+    }
+});
+
+test('Playtest P2-2..P2-5 & P3-2..P3-11 frontend regressions: paint 409 rebase, empty turn toast, stale Try 409, composer disabled attr, toast cap/dedupe, Library loading/placeholder, Try discard Undo/Redo, prose/recap hygiene & fast SSE lock check', async () => {
+    const { createComposer } = await import('../web/js/composer.js');
+    const { createLibrary } = await import('../web/js/library.js');
+    const { createPainterController } = await import('../web/js/painter.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createSyncController } = await import('../web/js/sync.js');
+    const { sanitizeRecapProse } = await import('../shared/lib/memory.js');
+
+    // 1. P3-11b/c/d: Lantern title noun not capitalized, Rain filtered from suggestions, raw JSON stripped from Catch-Up Recap
+    const lanternMsgs = [
+        { is_user: false, mes: 'Welcome to The Emerald Lantern where Mara watches the harbor.' },
+    ];
+    assert.equal(storyNameStats(lanternMsgs).has('lantern'), false, 'P3-11b: common noun "lantern" from title must not enter storyNameStats');
+    assert.equal(fixNameCase("I trim the green lantern's wick for mara", null, lanternMsgs), "I trim the green lantern's wick for Mara");
+
+    const rainMsgs = [
+        { is_user: false, mes: 'Cold rain fell. — Rain hammered the glass while Mara stood by the door.' },
+        { is_user: false, mes: 'Soft rain drifted. "Wait," Rain whispered? No, Mara laughed at the rain.' },
+        { is_user: false, mes: 'Heavy rain echoed. — Rain pooled beside Mara and Mara stepped back.' },
+    ];
+    const sugNames = findStoryNames(rainMsgs, [], 3).map(s => s.name);
+    assert.equal(sugNames.includes('Rain'), false, 'P3-11c: common lowercase word / post-punctuation "Rain" must not be suggested as a card');
+    assert.equal(sugNames.includes('Mara'), true, 'Real recurring name Mara must still be suggested');
+
+    assert.equal(sanitizeRecapProse('{"summary":"Kael crossed the bridge."}'), 'Kael crossed the bridge.');
+    assert.equal(sanitizeRecapProse('{"ok":true,"facts":[]}'), '', 'P3-11d: raw non-prose JSON must be dropped from recap');
+    assert.equal(sanitizeRecapProse('[1,2,3]'), '', 'P3-11d: JSON arrays must be dropped from recap');
+    assert.equal(recapText([{ text: '{"raw":123}' }, { text: 'Mara opened the gate.' }], 2), 'Mara opened the gate.');
+
+    // 2. P3-4: Toast deduplication + cap at 3 + body.dep-has-toast
+    const toastNodes = [];
+    const bodyClasses = new Set();
+    const docVars = new Map();
+    const fakeToastStack = {
+        get children() { return toastNodes; },
+        appendChild(el) { toastNodes.push(el); el.isConnected = true; return el; },
+        getBoundingClientRect: () => ({ height: toastNodes.length * 40 }),
+    };
+    await withMockGlobals({
+        document: {
+            body: { classList: { toggle: (c, on) => (on ? bodyClasses.add(c) : bodyClasses.delete(c)), add: (c) => bodyClasses.add(c), remove: (c) => bodyClasses.delete(c) } },
+            documentElement: { style: { setProperty: (k, v) => docVars.set(k, v), removeProperty: (k) => docVars.delete(k) } },
+            createElement: () => ({
+                className: '', textContent: '', isConnected: false,
+                remove() { this.isConnected = false; const i = toastNodes.indexOf(this); if (i >= 0) toastNodes.splice(i, 1); },
+            }),
+        },
+    }, async () => {
+        const { toast } = createUiDialogs({
+            toastStackEl: fakeToastStack,
+            modalBackdropEl: { hidden: true, addEventListener() {} },
+            modalTitleEl: {}, modalBodyEl: {}, modalFooterEl: {}, closeBtn: null, dialogEl: null,
+        });
+        toast('Saved', 'ok', 60_000);
+        toast('Saved', 'ok', 60_000); // duplicate coalesced
+        assert.equal(toastNodes.length, 1, 'P3-4: identical visible toasts must coalesce');
+        toast('Second', 'info', 60_000);
+        toast('Third', 'info', 60_000);
+        toast('Fourth', 'error', 60_000);
+        assert.equal(toastNodes.length, 3, 'P3-4: toast stack must cap at 3 visible items');
+        assert.deepEqual(toastNodes.map(n => n.textContent), ['Second', 'Third', 'Fourth']);
+        assert.equal(bodyClasses.has('dep-has-toast'), true, 'P3-4: dep-has-toast class must activate when toasts are shown');
+        toast('c1', 'info', 1); toast('c2', 'info', 1); toast('c3', 'info', 1);
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(toastNodes.length, 0);
+        assert.equal(bodyClasses.has('dep-has-toast'), false);
+    });
+
+    // 3. P3-2: Composer renders standard boolean `disabled` (never literal `?disabled=`) when Ideas request is in flight
+    const compStore = createStore({ storage: null });
+    compStore.beginSession({ avatar: 'Guide.png', file: 'S1', lines: [{ chat_metadata: { depart: {} } }, { is_user: false, mes: 'Hi.' }] });
+    const compEls = makeComposerEls();
+    let resolveIdeas;
+    const comp = createComposer({
+        els: compEls,
+        store: compStore,
+        onRequestIdeas: () => new Promise(r => { resolveIdeas = r; }),
+    });
+    comp.open(true);
+    compEls.modeTrigger.click();
+    assert.doesNotMatch(compEls.stripBody.innerHTML, /\?disabled=/, 'P3-2: composer mode strip must never render broken ?disabled= attribute');
+    // Trigger Ideas in flight, then open mode strip again while still in flight -> standard ` disabled` attribute appears
+    const ideasBtn = { dataset: { stripAct: 'ideas' }, closest: () => ideasBtn };
+    compEls.stripBody.dispatch('click', { target: ideasBtn });
+    compEls.modeTrigger.click();
+    assert.match(compEls.stripBody.innerHTML, /data-strip-act="ideas" disabled>/, 'P3-2: Ideas button must render valid disabled attribute while in flight');
+    resolveIdeas([]);
+    await new Promise(r => setTimeout(r, 5));
+
+    // 4. P3-6 & P3-11a: Library shows "Loading stories…" before first fetch resolves (no empty flash) & uses placeholder="Traveler"
+    let resolveListStories;
+    let listCalls = 0;
+    const libStore = createStore({ storage: null });
+    const libBody = {
+        innerHTML: '',
+        addEventListener() {},
+        querySelector(sel) {
+            if (sel === '#libSearchInput') return null;
+            if (sel === '#libResults') return this._results;
+            return null;
+        },
+        querySelectorAll: () => [],
+        _results: { innerHTML: '' },
+    };
+    const origSetHtmlBody = libBody;
+    const lib = createLibrary({
+        sheetEl: { hidden: true, querySelector: () => null },
+        titleEl: { textContent: '' },
+        bodyEl: origSetHtmlBody,
+        store: libStore,
+        api: {
+            listStories: () => (++listCalls === 1
+                ? new Promise(r => { resolveListStories = r; })
+                : Promise.resolve({ stories: [], characters: [], tries: [] })),
+            listWorldRuleSources: async () => ({ packs: [] }),
+        },
+        toast: () => {},
+    });
+    // Use real mock querySelector for #libResults after setHtml
+    origSetHtmlBody.querySelector = (sel) => {
+        if (sel === '#libResults') return origSetHtmlBody._results;
+        if (sel === '#libSearchInput') return origSetHtmlBody._search || (origSetHtmlBody._search = { value: '', addEventListener() {} });
+        return { value: '', checked: false, hidden: false, disabled: false, addEventListener() {}, querySelectorAll: () => [] };
+    };
+    const openP = lib.open('list');
+    assert.match(origSetHtmlBody._results.innerHTML, /Loading stories…/, 'P3-6: Library must show Loading state before first listStories resolves');
+    resolveListStories({ stories: [], characters: [], tries: [] });
+    await openP;
+    assert.match(origSetHtmlBody._results.innerHTML, /No stories match yet/, 'P3-6: Empty state shows only after fetch completes');
+    await lib.open('new');
+    assert.match(origSetHtmlBody.innerHTML, /id="newPlayerName"[^>]*placeholder="Traveler"/, 'P3-11a: rendered New Story form uses placeholder="Traveler"');
+    assert.doesNotMatch(origSetHtmlBody.innerHTML, /id="newPlayerName"[^>]*value="Traveler"/);
+
+    // 5. P2-2: Concurrent paint 409 conflict rebases onto refreshed session.lines and retries save once
+    const paintStore = createStore({ storage: null });
+    const pMsg = { name: 'Narrator', is_user: false, is_system: false, send_date: '2026-12-23T01:00:00Z', mes: 'Lantern glow on wet stone.' };
+    paintStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'PaintRace',
+        stamp: 's1',
+        lines: [{ chat_metadata: { depart: {} } }, pMsg],
+    });
+    let persistAttempts = 0;
+    const paintToasts = [];
+    const deletedImgs = [];
+    const paintOptsSeen = [];
+    const painter = createPainterController({
+        store: paintStore,
+        api: {
+            paintStart: async () => ({ job: 'pj1' }),
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ url: '/user/images/Guide/tab2.png', seed: 42, engine: 'mock' }] }),
+            deleteImage: async (p) => { deletedImgs.push(p); },
+        },
+        toast: (m, k) => paintToasts.push({ m, k }),
+        runFaithfulHelper: async () => 'Wet stone street glowing softly.',
+        persistStory: async (opts) => {
+            paintOptsSeen.push(opts || {});
+            persistAttempts++;
+            if (persistAttempts === 1) {
+                // Simulate Tab 1 saved a different passage's picture & refreshed our session.lines from disk!
+                paintStore.state.session.stamp = 's2';
+                paintStore.state.session.lines = [
+                    { chat_metadata: { depart: {} } },
+                    { name: 'Narrator', is_user: false, is_system: false, send_date: '2026-12-23T01:00:00Z', mes: 'Lantern glow on wet stone.' },
+                    { name: 'Narrator', is_user: false, is_system: false, send_date: '2026-12-23T01:01:00Z', mes: 'Tab 1 passage.' },
+                ];
+                return { conflicted: true };
+            }
+            return { conflicted: false };
+        },
+        onRender: () => {},
+    });
+    await painter.paintPassage(0, { seeText: 'Wet cobblestones' });
+    assert.equal(persistAttempts, 2, 'P2-2: painter must rebase and retry persist once on 409 conflict');
+    assert.equal(paintOptsSeen[0].quietConflict, true, 'P2-2: initial paint persist must suppress spurious conflict toast before rebase');
+    assert.equal(paintStore.state.session.lines[1].extra?.media?.[0]?.url, '/user/images/Guide/tab2.png', 'P2-2: rebased picture must attach to refreshed passage');
+    assert.equal(deletedImgs.length, 0, 'P2-2: successfully rebased picture must not be deleted');
+    assert.ok(paintToasts.some(t => t.m === 'Picture ready' && t.k === 'ok'));
+
+    // 6. P2-3 & P2-4: Empty 0-byte turn rollback shows error toast; stale Try 409 on both Continue and Do/Say shows actionable toast & banner
+    const trStore = createStore({ storage: null });
+    trStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'TryStale',
+        tryId: 'try-expired-1',
+        lines: [{ chat_metadata: { depart: {} } }, { is_user: false, mes: 'Opening line.' }],
+    });
+    const trToasts = [];
+    const tr = createTurnRunner(makeTurnRunnerOptions({
+        store: trStore,
+        api: {
+            acquireWakeLock: () => {},
+            releaseWakeLock: () => {},
+            buildPrompt: async () => { throw Object.assign(new Error('This Try is no longer open.'), { status: 409 }); },
+        },
+        toast: (m, k) => trToasts.push({ m, k }),
+        persistCurrentStory: async () => { throw Object.assign(new Error('This Try is no longer open.'), { status: 409 }); },
+        lastNonSystemText: () => 'Opening line.',
+    }));
+    await tr.runGeneration({ type: 'normal', fromContinue: true });
+    assert.ok(trToasts.some(t => /expired after a server restart/i.test(t.m) && t.k === 'error'), 'P2-4: stale Try 409 on Continue must show actionable error toast');
+    assert.match(trStore.state.ui.offlineMessage, /expired after a server restart/i);
+    trToasts.length = 0;
+    trStore.state.ui.offlineMessage = '';
+    await tr.submitPlayerTurn({ mode: 'do', text: 'Look around the pier.' });
+    assert.equal(trToasts.length, 1, 'P2-4: stale Try 409 on Do/Say must emit a single actionable toast (no duplicate generic error)');
+    assert.ok(trToasts.some(t => /expired after a server restart/i.test(t.m) && t.k === 'error'), 'P2-4: stale Try 409 on Do/Say must show actionable error toast');
+    assert.match(trStore.state.ui.offlineMessage, /expired after a server restart/i);
+
+    // 7. P3-9: Discarding an active Try restores saved parent story Undo/Redo stacks when parent stamp is unchanged
+    const sfStore = createStore({ storage: null });
+    const parentLines = [
+        { chat_metadata: { integrity: 'p-int-1', depart: { title: 'Harbor' } } },
+        { is_user: false, mes: 'Line 1' },
+        { is_user: false, mes: 'Line 2' },
+    ];
+    sfStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'Harbor',
+        stamp: 'parent-stamp-1',
+        lines: structuredClone(parentLines),
+        character: { name: 'Narrator' },
+    });
+    sfStore.pushUndoSnapshot();
+    assert.equal(sfStore.state.session.undoStack.length, 1);
+
+    const sf = createSessionFlow(makeSessionFlowOptions({
+        store: sfStore,
+        api: {
+            createTry: async () => ({ id: 'try-undo-1' }),
+            saveStory: async () => ({ stamp: 'try-s1' }),
+            saveBook: async () => ({ rev: 1 }),
+            deleteFork: async () => ({ ok: true }),
+            loadStory: async () => ({ lines: structuredClone(parentLines), stamp: 'parent-stamp-1' }),
+            loadBook: async () => ({ data: { entries: {} }, stamp: 'b1' }),
+            getCharacter: async () => ({ name: 'Narrator' }),
+            listTries: async () => ({ tries: [] }),
+            pendingTurn: async () => null,
+        },
+    }));
+    await sf.startTry();
+    assert.equal(sfStore.state.session.tryId, 'try-undo-1');
+    await sf.discardTry();
+    assert.equal(sfStore.state.session.file, 'Harbor');
+    assert.equal(sfStore.state.session.tryId, '');
+    assert.equal(sfStore.state.session.undoStack.length, 1, 'P3-9: discarding Try must restore parent story Undo stack when stamp unchanged');
+
+    // 8. P3-11f: sync.js fires onEventsDropped immediately when an active Gate SSE stream closes unexpectedly
+    let droppedCount = 0;
+    let closeSseStream;
+    const sseStream = new ReadableStream({
+        start(controller) { closeSseStream = () => controller.close(); },
+    });
+    const syncStore = createStore({ storage: null });
+    const syncCtl = createSyncController({
+        store: syncStore,
+        api: {
+            gateEnabled: true,
+            openEvents: async () => new Response(sseStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+        },
+        onEventsDropped: () => { droppedCount++; },
+    });
+    try {
+        syncCtl.startEvents();
+        await new Promise(r => setTimeout(r, 20));
+        closeSseStream();
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(droppedCount, 1, 'P3-11f: unexpected close of active Gate SSE stream must immediately notify onEventsDropped');
+    } finally {
+        syncCtl.destroy();
+    }
+});
+
+test('Wave 3 Pillar 8 regressions (boot reload fallback, serialized persistence 409/rollback, shared SSE parser, anySignal cleanup, gate teardown, deferred session teardown)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const { parseSseFrames, anySignal } = await import('../web/js/api.js');
+    const { transactMeta } = await import('../web/js/persistence.js');
+    const { createGateUiController } = await import('../web/js/gate-ui.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+    // 1. JS-failure reload fallback CSS is strictly gated on body.dep-booted and app.js sets dep-booted
+    const css = fs.readFileSync(path.join(rootDir, 'web', 'style.css'), 'utf8');
+    const appJs = fs.readFileSync(path.join(rootDir, 'web', 'js', 'app.js'), 'utf8');
+    assert.match(css, /body\.dep-booted\s+\.dep-reload-fallback\s*\{\s*display:\s*none;\s*\}/);
+    assert.doesNotMatch(css, /^\.dep-reload-fallback\s*\{\s*display:\s*none/m);
+    assert.match(appJs, /classList\.add\(['"]dep-booted['"]\)/);
+
+    // 2. Serialized persistence queue: op1 fails & rolls back ONLY itself; op2 sees clean state and saves;
+    //    on 409 conflict, queued sibling is cancelled with status 'conflicted' without mutating reloaded state!
+    const pStore = createStore({ storage: null });
+    pStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'QueueStory',
+        lines: [{ chat_metadata: { depart: { title: 'Init', noteA: '', noteB: '' } } }],
+    });
+    let releaseFirst;
+    let calls = 0;
+    const persistOrdered = async () => {
+        calls++;
+        if (calls === 1) {
+            await new Promise(r => { releaseFirst = r; });
+            throw new Error('disk busy');
+        }
+        return { stamp: 's2' };
+    };
+    const p1 = transactMeta(pStore, persistOrdered, (m) => { m.noteA = 'FAIL_A'; });
+    const p2 = transactMeta(pStore, persistOrdered, (m) => { m.noteB = 'OK_B'; });
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 'error');
+    assert.equal(r2.status, 'saved');
+    assert.equal(pStore.getMeta().noteA, '', 'failed op1 must roll back without leaking into op2');
+    assert.equal(pStore.getMeta().noteB, 'OK_B', 'op2 must run cleanly after op1 rollback');
+
+    // 409 conflict cancels queued sibling cleanly
+    let releaseConflict;
+    let siblingMutated = false;
+    const persistConflict = async () => {
+        await new Promise(r => { releaseConflict = r; });
+        pStore.getMeta().title = 'RemoteWinner';
+        return { stamp: 's-remote', conflicted: true };
+    };
+    const c1 = transactMeta(pStore, persistConflict, (m) => { m.title = 'Local1'; });
+    const c2 = transactMeta(pStore, persistConflict, (m) => { siblingMutated = true; m.title = 'StaleLocal2'; });
+    releaseConflict();
+    const [cr1, cr2] = await Promise.all([c1, c2]);
+    assert.equal(cr1.status, 'conflicted');
+    assert.equal(cr2.status, 'conflicted');
+    assert.equal(siblingMutated, false, 'queued sibling must NOT mutate reloaded state after 409 conflict');
+    assert.equal(pStore.getMeta().title, 'RemoteWinner');
+
+    // 3. Shared parseSseFrames handles split CRLF across chunks in both block and line modes
+    const b1 = parseSseFrames('', 'event: story-saved\r\ndata: {"seq":1}\r', { mode: 'block' });
+    assert.equal(b1.events.length, 0);
+    const b2 = parseSseFrames(b1.carry, '\n\r\n', { mode: 'block' });
+    assert.equal(b2.events.length, 1);
+    assert.equal(b2.events[0].event, 'story-saved');
+    assert.equal(b2.events[0].data, '{"seq":1}');
+    const l1 = parseSseFrames('', 'data: {"choices":[{"text":"Hi"}]}\r', { mode: 'line' });
+    assert.equal(l1.events.length, 0);
+    const l2 = parseSseFrames(l1.carry, '\ndata: [DONE]\n', { mode: 'line' });
+    assert.equal(l2.events.length, 2);
+
+    // 4. anySignal fallback detaches listeners from remaining signals on abort
+    const origAny = AbortSignal.any;
+    try {
+        AbortSignal.any = undefined;
+        let removed = 0;
+        const makeTracked = () => {
+            const ac = new AbortController();
+            const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+            ac.signal.removeEventListener = (...a) => { removed++; return origRemove(...a); };
+            return ac;
+        };
+        const a = makeTracked();
+        const b = makeTracked();
+        const combo = anySignal([a.signal, b.signal]);
+        a.abort();
+        assert.equal(combo.aborted, true);
+        assert.ok(removed >= 2, 'anySignal fallback must detach listeners from all input signals on abort');
+    } finally {
+        AbortSignal.any = origAny;
+    }
+
+    // 5. gate-ui teardownForAccountExit clears library, tools, sceneDrawer, painter, and extras
+    const cleared = [];
+    const gStore = createStore({ storage: null });
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    try {
+        const gateUi = createGateUiController({
+            appEl: { inert: false },
+            gateCoverEl: { hidden: true, innerHTML: '', appendChild() {} },
+            storyListEl: { replaceChildren() { cleared.push('storyList'); } },
+            store: gStore,
+            getApi: () => ({ gateEnabled: true, setAccountHandle() {} }),
+            getControllers: () => ({
+                turnWork: { cancel() { cleared.push('turnWork'); } },
+                continueBuf: { reset() { cleared.push('continueBuf'); } },
+                voices: { clear() { cleared.push('voices'); } },
+                extras: { disconnectEvents() {}, clearSession() { cleared.push('extras'); } },
+                library: { clearSession() { cleared.push('library'); } },
+                tools: { clearSession() { cleared.push('tools'); } },
+                sceneDrawer: { clearSession() { cleared.push('sceneDrawer'); } },
+                painter: { clearSession() { cleared.push('painter'); } },
+            }),
+            onResume: () => {},
+        });
+        gateUi.teardownForAccountExit();
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+    }
+    for (const key of ['library', 'tools', 'sceneDrawer', 'painter', 'extras', 'voices']) {
+        assert.ok(cleared.includes(key), `teardownForAccountExit must clear ${key}`);
+    }
+
+    // 6. Deferred session teardown: failed openStory must NOT wipe currently open story or studios
+    const fStore = createStore({ storage: null });
+    fStore.beginSession({
+        avatar: 'Guide.png',
+        file: 'KeepMe',
+        lines: [{ chat_metadata: { depart: { title: 'Keep Me' } } }, { is_user: false, mes: 'Still open.' }],
+    });
+    let studioCleared = false;
+    const fFlow = createSessionFlow(makeSessionFlowOptions({
+        store: fStore,
+        api: {
+            loadStory: async () => { throw new Error('network down'); },
+            getCharacter: async () => ({ name: 'Guide' }),
+        },
+        painter: { hideUi() {}, clearSession() { studioCleared = true; }, restoreForStory() {} },
+        voices: { stop() {}, clear() { studioCleared = true; } },
+    }));
+    await fFlow.openStory('Guide.png', 'MissingStory');
+    assert.equal(fStore.state.session.file, 'KeepMe', 'failed openStory must preserve current open story');
+    assert.equal(studioCleared, false, 'failed openStory must not prematurely tear down active studios');
+});
+
+test('iOS PWA app-switch resume: coalesces visibilitychange+pageshow+focus, retries transient wake failure, and lifts gateCover on focus', async () => {
+    const { createGateUiController } = await import('../web/js/gate-ui.js');
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const doc = {
+        hidden: false,
+        addEventListener: (k, fn) => (docListeners.get(k) || docListeners.set(k, []).get(k)).push(fn),
+        removeEventListener: () => {},
+        querySelector: () => null,
+    };
+    const win = {
+        addEventListener: (k, fn) => (winListeners.get(k) || winListeners.set(k, []).get(k)).push(fn),
+        removeEventListener: () => {},
+    };
+    await withMockGlobals({ document: doc, window: win }, async () => {
+        const store = createStore({ storage: null });
+        const appEl = { inert: false };
+        const gateCoverEl = { hidden: true };
+        let checks = 0;
+        let resumes = 0;
+        let failFirst = false;
+        let resolveGateCheck = null;
+
+        const ctrl = createGateUiController({
+            appEl,
+            gateCoverEl,
+            store,
+            getApi: () => ({
+                gateEnabled: true,
+                touchGate() {},
+                async checkGate() {
+                    checks++;
+                    if (failFirst) {
+                        failFirst = false;
+                        return null;
+                    }
+                    if (resolveGateCheck) {
+                        const fn = resolveGateCheck;
+                        resolveGateCheck = null;
+                        return new Promise((r) => fn(r));
+                    }
+                    return { gate: true, locked: false, account: { handle: 'alice' } };
+                },
+            }),
+            getControllers: () => ({}),
+            getBootHandle: () => 'alice',
+            onResume: () => { resumes++; },
+        });
+
+        // 1. Switch away -> privacy veil shows; switch back with overlapping visibilitychange + pageshow + focus
+        doc.hidden = true;
+        for (const fn of docListeners.get('visibilitychange') || []) fn();
+        assert.equal(gateCoverEl.hidden, false);
+
+        let releaseCheck;
+        resolveGateCheck = (r) => { releaseCheck = r; };
+        doc.hidden = false;
+        for (const fn of docListeners.get('visibilitychange') || []) fn();
+        for (const fn of winListeners.get('pageshow') || []) fn({ persisted: false });
+        for (const fn of winListeners.get('focus') || []) fn();
+        assert.equal(checks, 1, 'overlapping visibilitychange + pageshow + focus must coalesce into one check');
+        releaseCheck({ gate: true, locked: false, account: { handle: 'alice' } });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(gateCoverEl.hidden, true, 'gateCover must lift after coalesced check resolves');
+        assert.equal(appEl.inert, false);
+        assert.equal(resumes, 1, 'onResume must fire once after coalesced foreground resume');
+
+        // 2. Transient first-fetch null on iOS wake retries once and lifts gateCover without wedging
+        doc.hidden = true;
+        for (const fn of docListeners.get('visibilitychange') || []) fn();
+        assert.equal(gateCoverEl.hidden, false);
+        failFirst = true;
+        doc.hidden = false;
+        for (const fn of docListeners.get('visibilitychange') || []) fn();
+        await new Promise((r) => setTimeout(r, 380));
+        assert.equal(gateCoverEl.hidden, true, 'transient wake null must retry and lift gateCover');
+        assert.equal(resumes, 2);
+
+        // 3. focus alone while gateCover is up (iOS missed visibilitychange) lifts gateCover
+        gateCoverEl.hidden = false;
+        appEl.inert = true;
+        for (const fn of winListeners.get('focus') || []) fn();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(gateCoverEl.hidden, true, 'window focus must lift stranded gateCover');
+        assert.equal(appEl.inert, false);
+        assert.equal(resumes, 3);
+        ctrl.destroy();
+    });
+});
+
+test('Gate SW recovery & api.js rawFetch self-healing: 30m sliding TTL, sign-out forwarding, and dead-fetch retry without unsafe POST replay', async () => {
+    const vm = await import('node:vm');
+    const swPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../server/gate/sw.js');
+    const swSrc = fs.readFileSync(swPath, 'utf8');
+
+    // 1. Service Worker sliding recovery TTL survives >15s (e.g. 20s and 45m active) and forwards sign-out before clearing
+    let fakeNow = 1_700_000_000_000;
+    const swHandlers = {};
+    const swFetched = [];
+    const FakeDate = class extends Date { static now() { return fakeNow; } };
+    const swSandbox = {
+        Date: FakeDate,
+        URL,
+        Response,
+        Map,
+        Set,
+        Promise,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        self: {
+            location: { origin: 'https://host.test' },
+            skipWaiting() {},
+            clients: { claim() {} },
+            addEventListener(ev, fn) { swHandlers[ev] = fn; },
+        },
+        fetch: async (req) => {
+            swFetched.push(`${req.method} ${new URL(req.url).pathname}${new URL(req.url).search}`);
+            return { ok: true, redirected: false, status: 200 };
+        },
+    };
+    vm.runInNewContext(swSrc, swSandbox);
+
+    const dispatchSwFetch = async (url, { method = 'GET', clientId = 'win-1', mode = 'cors' } = {}) => {
+        let responded = null;
+        swHandlers.fetch({
+            clientId,
+            resultingClientId: '',
+            request: { url, method, mode, cache: 'no-store' },
+            respondWith(p) { responded = p; },
+        });
+        if (responded) await responded;
+        return Boolean(responded);
+    };
+
+    assert.equal(await dispatchSwFetch('https://host.test/__gate/status?fresh=1'), true, '?fresh=1 must arm SW recovery');
+    fakeNow += 25_000; // Previously broke after 15s RECOVERING_TTL_MS!
+    assert.equal(await dispatchSwFetch('https://host.test/api/relay/paint/status?job=j1'), true, 'active paint poll at +25s must remain SW-forwarded');
+    fakeNow += 25 * 60_000; // Still within 30m sliding window from last activity
+    assert.equal(await dispatchSwFetch('https://host.test/api/relay/voices', { method: 'POST' }), true, 'sliding TTL must keep active tab forwarded past 25m');
+    fakeNow += 25 * 60_000; // Renewed again by previous request -> total 50m active!
+    assert.equal(await dispatchSwFetch('https://host.test/api/depart/helper', { method: 'POST' }), true, 'renewed sliding TTL must stay active at 50m');
+    // Sign-out must forward through SW on a rescued client AND clear recovery for subsequent calls
+    assert.equal(await dispatchSwFetch('https://host.test/__gate/lock', { method: 'POST' }), true, 'sign-out on rescued client must be SW-forwarded');
+    assert.equal(await dispatchSwFetch('https://host.test/api/ping'), false, 'subsequent fetch after lock must not be SW-forwarded');
+
+    // 2. api.js rawFetch re-arms SW forwarding after iOS SW restart when direct window.fetch is dead
+    let swArmed = false;
+    let paintStartCalls = 0;
+    const seenUrls = [];
+    await withMockGlobals({
+        navigator: { serviceWorker: { controller: {} } },
+    }, async () => {
+        const api = createApi({
+            fetchImpl: async (url) => {
+                const u = String(url);
+                seenUrls.push(u);
+                if (u.startsWith('/__gate/status?fresh=')) {
+                    swArmed = true;
+                    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ gate: true, locked: false, account: { handle: 'admin' } }) };
+                }
+                if (u === '/__gate/status') {
+                    if (!swArmed) throw new TypeError('Load failed');
+                    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ gate: true, locked: false, account: { handle: 'admin' } }) };
+                }
+                if (u === '/api/relay/paint') {
+                    paintStartCalls++;
+                    if (!swArmed) throw new TypeError('Load failed');
+                    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ job: 'paint-rescued' }) };
+                }
+                return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+            },
+        });
+        // Prime gateEnabled via initial checkGate (simulating earlier unlock before SW restart)
+        swArmed = true;
+        await api.checkGate();
+        api.setAccountHandle('admin');
+        // Now simulate iOS restarting the idle SW (wiping recovering map while window.fetch stays dead)
+        swArmed = false;
+        const started = await api.paintStart({ avatar: 'A.png', chat: 'S1', items: [] });
+        assert.equal(started.job, 'paint-rescued', 'rawFetch must re-arm SW and retry when direct window.fetch is proven dead');
+        assert.equal(paintStartCalls, 2);
+        assert.ok(seenUrls.some(u => u.startsWith('/__gate/status?fresh=')), 'must probe SW via ?fresh=');
+
+        // 3. When direct window.fetch IS alive (real mid-flight drop), rawFetch must NEVER replay a non-idempotent POST
+        let livePostCalls = 0;
+        const apiLive = createApi({
+            fetchImpl: async (url) => {
+                const u = String(url);
+                if (u === '/__gate/status') {
+                    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ gate: true, locked: false, account: { handle: 'admin' } }) };
+                }
+                if (u === '/api/relay/paint') {
+                    livePostCalls++;
+                    throw new TypeError('Load failed');
+                }
+                return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) };
+            },
+        });
+        await apiLive.checkGate();
+        await assert.rejects(() => apiLive.paintStart({ avatar: 'A.png', chat: 'S1', items: [] }), TypeError);
+        assert.equal(livePostCalls, 1, 'must NOT replay non-idempotent POST when direct window.fetch is healthy');
+    });
+});
+
+test('Consensus Track 2 UI invariants: Say/Cue validation, coarse Cmd+Enter, generating composer lock, Try banner & non-destructive openStory, painter pre-check/repaint/delete, and dock h=0 reset', async () => {
+    const { createComposer } = await import('../web/js/composer.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createPainterController } = await import('../web/js/painter.js');
+
+    // 1. P1 #3: empty straight/padded quotes and bare say:/[Direction:] format to '' and never wipe composer input
+    assert.equal(formatInput('""', 'say', []).text, '');
+    assert.equal(formatInput('"   "', 'say', []).text, '');
+    assert.equal(formatInput('say:', 'say', []).text, '');
+    assert.equal(formatInput('[Direction:]', 'direct', []).text, '');
+
+    const store = createStore({ storage: null });
+    store.beginSession({ avatar: 'Guide.png', file: 'S1', lines: [{ chat_metadata: { depart: {} } }, { is_user: false, mes: 'Night.' }] });
+    const els = makeComposerEls();
+    const sent = [];
+    const comp = createComposer({ els, store, onSubmit: (p) => sent.push(p) });
+    comp.open(true);
+    store.updateSetting('mode', 'say');
+    store.state.sayTone = 'flirty';
+    els.input.value = '""';
+    els.btnSend.click();
+    assert.equal(sent.length, 0, 'P1 #3: empty quoted Say must not submit');
+    assert.equal(store.state.composerOpen, true, 'P1 #3: invalid submit must keep composer open');
+    assert.equal(els.input.value, '""', 'P1 #3: invalid submit must not wipe draft');
+    assert.equal(store.state.sayTone, 'flirty', 'P1 #3: invalid submit must preserve selected tone');
+
+    // 2. P1 #6 & P1 #2: Cmd+Enter submits on coarse pointers while Alt+Enter is ignored; generating.active closes composer
+    els.input.value = 'Hello';
+    await withMockGlobals({ matchMedia: () => ({ matches: true }) }, () => {
+        els.input.dispatch('keydown', { key: 'Enter', altKey: true, preventDefault() {} });
+        assert.equal(sent.length, 0, 'P1 #6: Alt+Enter must never submit');
+        els.input.dispatch('keydown', { key: 'Enter', metaKey: true, preventDefault() {} });
+        assert.equal(sent.length, 1, 'P1 #6: Cmd+Enter must submit even on coarse pointers');
+    });
+    comp.open(true);
+    assert.equal(store.state.composerOpen, true);
+    store.state.generating.active = true;
+    comp.render();
+    assert.equal(store.state.composerOpen, false, 'P1 #2: generating.active must force composer closed');
+    comp.open(true);
+    assert.equal(store.state.composerOpen, false, 'P1 #2: open() must block while generating.active');
+    store.state.generating.active = false;
+
+    // 3. P1 #8 & P1 #9: discarding unrelated Try keeps open story unfinishedTry; missing target keeps open story alive
+    store.state.tries = [
+        { id: 'tA', avatar: 'Guide.png', file: 'TryA', parent: 'S1' },
+        { id: 'tB', avatar: 'Guide.png', file: 'TryB', parent: 'S2' },
+    ];
+    store.state.ui.unfinishedTry = store.state.tries[0];
+    const sf = createSessionFlow(makeSessionFlowOptions({
+        store,
+        api: {
+            deleteFork: async () => ({ ok: true }),
+            loadStory: async () => ({ lines: [], stamp: '' }),
+        },
+    }));
+    await sf.discardTry(store.state.tries[1]);
+    assert.equal(store.state.ui.unfinishedTry?.id, 'tA', 'P1 #8: discarding Try B must keep S1 unfinishedTry banner');
+    assert.equal(await sf.openStory('Guide.png', 'DeletedParent'), false);
+    assert.equal(store.state.session.file, 'S1', 'P1 #9: missing target must not destroy open session');
+
+    // 4. P1 #22 & Painter P2s: unconfigured paintPing skips LLM helper; Repaint preserves mature slot & title; deletePassageImage renders synchronously
+    let helperCalls = 0, modalCount = 0, renderCount = 0, releaseSave = null;
+    store.state.session.lines[1].extra = {
+        media: [{ url: '/user/images/Guide/a.png', title: 'Moonlit pier', slot: 'mature' }, { url: '/user/images/Guide/b.png', title: 'Scene picture' }],
+        media_index: 1,
+    };
+    let pingAvail = false;
+    const paintedItems = [];
+    const painter = createPainterController({
+        store,
+        api: {
+            paintPing: async () => ({ available: pingAvail, problems: pingAvail ? [] : ['Not configured'] }),
+            paintStart: async (p) => { paintedItems.push(p.items[0]); return { job: 'j1' }; },
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ url: '/user/images/Guide/new.png', seed: 1 }] }),
+            deleteImage: async () => ({ ok: true }),
+        },
+        toast: () => {},
+        openModal: () => { modalCount++; },
+        runFaithfulHelper: async () => { helperCalls++; return 'helper prompt'; },
+        persistStory: () => releaseSave ? new Promise(r => { releaseSave = r; }) : Promise.resolve({}),
+        onRender: () => { renderCount++; },
+    });
+    await painter.paintPassage(0, { seeText: 'Harbor' });
+    assert.equal(helperCalls, 0, 'Unconfigured paintPing must skip LLM helper call');
+    assert.equal(modalCount, 1, 'Unconfigured paintPing must open setup modal');
+
+    pingAvail = true;
+    await painter.paintPassage(0, { replaceIndex: 0 });
+    assert.equal(paintedItems[0].slot, 'mature', 'Repaint must preserve mature/direct slot');
+    assert.equal(store.state.session.lines[1].extra.media[0].title, 'Moonlit pier', 'Repaint must preserve custom See title');
+
+    renderCount = 0;
+    releaseSave = true;
+    await withMockGlobals({ confirm: () => true }, async () => {
+        const delP = painter.deletePassageImage(0, 1);
+        assert.equal(renderCount, 1, 'P1 #22: deletePassageImage must project to DOM synchronously before save resolves');
+        releaseSave({});
+        await delP;
+    });
+
+    // 5. P1 #36: bindViewport updates --dep-dock-h to 0px when #depDock is hidden
+    let h = 64, ro = null;
+    const vars = {};
+    const vp = bindViewport({
+        appEl: { style: { setProperty: (k, v) => { vars[k] = v; } }, classList: { toggle() {} }, querySelector: () => ({ getBoundingClientRect: () => ({ height: h }) }) },
+        win: { innerWidth: 390, innerHeight: 844, scrollX: 0, scrollY: 0, addEventListener() {}, removeEventListener() {}, ResizeObserver: class { constructor(cb) { ro = cb; } observe() {} disconnect() {} }, document: { hidden: false, documentElement: { style: { setProperty: (k, v) => { vars[k] = v; } } }, addEventListener() {}, removeEventListener() {} } },
+    });
+    assert.equal(vars['--dep-dock-h'], '64px');
+    h = 0;
+    ro?.();
+    assert.equal(vars['--dep-dock-h'], '0px', 'P1 #36: hidden dock must reset --dep-dock-h to 0px');
+    vp.destroy();
+});
+
+test('Round 2 Track A invariants: Try draft isolation, submitting save-window lock, Lightbox inert & Escape z-order, undo bookmark pruning, double-delete lock, AI Read aloud preservation, formatInput & CSS guards', async () => {
+    const { createComposer } = await import('../web/js/composer.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createPainterController } = await import('../web/js/painter.js');
+    const { createLightboxController } = await import('../web/js/lightbox.js');
+    const { bindShortcuts } = await import('../web/js/shortcuts.js');
+    const { renderAiTab } = await import('../web/js/tools-ai.js');
+    const { createVoiceStudioUi } = await import('../web/js/voice-studio-ui.js');
+
+    // 1. formatInput bare '>' and quote-only Say inputs (#299 P2 #2)
+    assert.equal(formatInput('>', 'do', []).text, '');
+    assert.equal(formatInput('>   ', 'say', []).text, '');
+    assert.equal(formatInput('"', 'say', []).text, '');
+    assert.equal(formatInput('"" ""', 'say', []).text, '');
+    assert.equal(formatInput('“ ”', 'say', []).text, '');
+    assert.equal(formatInput('> You nod.', 'do', []).text, '> You nod.');
+    assert.equal(formatInput('...', 'say', []).text, '> You say "..."');
+
+    // 2. Try carried draft deletes parent localStorage draft & 0-passage Try sets forkOf.at = null (#297 P1 #1 & P2 #3)
+    const storage = makeMemoryStorage();
+    const store = createStore({ storage });
+    const parentLines = [{ chat_metadata: { integrity: 'p-1', depart: { title: 'Harbor' } } }, { is_user: false, mes: 'Waves.' }];
+    store.beginSession({ avatar: 'Guide.png', file: 'S1', lines: structuredClone(parentLines) });
+    store.saveDraft('PRIVATE_TRY_SECRET_DRAFT');
+    const parentDraftKey = 'depart_draft_v2:default-user:Guide.png::S1';
+    assert.equal(storage.getItem(parentDraftKey), 'PRIVATE_TRY_SECRET_DRAFT');
+
+    const compEls = makeComposerEls();
+    const comp = createComposer({ els: compEls, store });
+    compEls.input.value = 'PRIVATE_TRY_SECRET_DRAFT';
+    const sfOpts = makeSessionFlowOptions({
+        store,
+        api: {
+            createTry: async () => ({ id: 'try-99' }),
+            saveStory: async () => ({ stamp: 'st-try' }),
+            saveBook: async () => ({ rev: 1 }),
+            deleteFork: async () => ({ ok: true }),
+            loadStory: async () => ({ lines: structuredClone(parentLines), stamp: 'st-p' }),
+            loadBook: async () => ({ data: { entries: {} }, stamp: 'b-1' }),
+            listTries: async () => [],
+            pendingTurn: async () => null,
+        },
+        cleanupTransientStudios: () => { comp.close(); comp.clearInput(); },
+    });
+    sfOpts.getDeps = () => ({ ...sfOpts.ctx, composer: comp, renderer: { scrollToBottom() {} }, turnRunner: { stopGeneration: async () => {} } });
+    const sf = createSessionFlow(sfOpts);
+
+    await sf.startTry({ carryDraft: 'PRIVATE_TRY_SECRET_DRAFT' });
+    assert.equal(store.state.session.tryId, 'try-99');
+    assert.equal(storage.getItem(parentDraftKey), null, 'Parent localStorage draft must be cleared when moved into Try');
+    assert.equal(store.state.draftText, 'PRIVATE_TRY_SECRET_DRAFT', 'Carried draft must live strictly in Try RAM');
+    assert.equal([...storage.map.values()].some(v => v.includes('PRIVATE_TRY_SECRET_DRAFT')), false);
+
+    store.clearDraft();
+    await sf.discardTry();
+    assert.equal(store.state.session.file, 'S1');
+    assert.equal(store.state.draftText, '', 'Returning to parent after Try must not resurrect carried draft');
+
+    // 0-passage Try forkOf.at === null
+    store.beginSession({ avatar: 'Guide.png', file: 'EmptyStory', lines: [{ chat_metadata: { integrity: 'e-1', depart: { title: 'Blank' } } }] });
+    await sf.startTry();
+    assert.equal(store.getMeta().forkOf?.at, null, '0-passage Try must set forkOf.at to null, not 0');
+
+    // 3. submittingTurn save-window locks composer & generation-guards cleanup + Undo bookmark pruning (#299 P1 #2 & #305 P1 #5)
+    store.beginSession({
+        avatar: 'Guide.png',
+        file: 'S1',
+        lines: [
+            { chat_metadata: { integrity: 'p-2', depart: { bookmarks: [{ index: 0, createdAt: 1 }] } } },
+            { is_user: false, mes: 'Opening.' },
+        ],
+    });
+    // Simulate Turn 1 (indices 1 & 2), bookmark them, Undo twice, check Redo preserves, Undo twice, then new turn prunes
+    store.pushUndoSnapshot();
+    store.state.session.lines.push({ is_user: true, mes: '> You knock.' });
+    store.pushUndoSnapshot();
+    store.state.session.lines.push({ is_user: false, mes: 'No answer.' });
+    store.getMeta().bookmarks.push({ index: 1, createdAt: 2 }, { index: 2, createdAt: 3 });
+    assert.equal(store.undo(), true);
+    assert.equal(store.undo(), true);
+    assert.equal(store.redo(), true);
+    assert.equal(store.redo(), true);
+    assert.deepEqual(store.getMeta().bookmarks.map(b => b.index), [0, 1, 2], 'Undo -> Redo must preserve bookmarks');
+    assert.equal(store.undo(), true);
+    assert.equal(store.undo(), true);
+
+    let releaseTurnSave = null;
+    const trOpts = makeTurnRunnerOptions({
+        store,
+        composer: comp,
+        renderAll: () => comp.render(),
+        persistCurrentStory: () => new Promise((r) => { releaseTurnSave = r; }),
+        api: {
+            buildPrompt: async () => ({ params: {}, cardPosition: null }),
+            relayTurn: async () => makeSseResponse('data: {"choices":[{"text":"A door creaks."}]}\n\ndata: [DONE]\n\n'),
+            acquireWakeLock() {},
+            releaseWakeLock() {},
+        },
+    });
+    const tr = createTurnRunner(trOpts);
+    const turnP = tr.submitPlayerTurn({ mode: 'do', text: 'step up the stairs' });
+    assert.equal(store.state.generating.submitting, true, 'submitting flag must be active while save is in flight');
+    assert.equal(compEls.btnTakeTurn.disabled, true, '#btnTakeTurn must disable during save window');
+    assert.equal(compEls.btnStop.hidden, true, '#btnStop must stay hidden until generation stream starts');
+    comp.open(true);
+    assert.equal(store.state.composerOpen, false, 'composer.open() must refuse while generating.submitting');
+    compEls.input.value = 'Second turn draft';
+    compEls.btnSend.click();
+    assert.equal(compEls.input.value, 'Second turn draft', 'composer submit must not wipe input during save window');
+    assert.deepEqual(store.getMeta().bookmarks.map(b => b.index), [0], 'New user turn after Undo must prune ghost bookmarks >= curCount');
+
+    // Verify generation-guarded finally: switching sessions before stale save settles never clears new session submitting
+    store.beginSession({ avatar: 'Guide.png', file: 'S2', lines: [{ chat_metadata: { depart: {} } }, { is_user: false, mes: 'Other.' }] });
+    store.state.generating.submitting = true;
+    releaseTurnSave({ stamp: 'st-late' });
+    await turnP;
+    assert.equal(store.state.generating.submitting, true, 'Stale session save completion must not clear new session submitting flag');
+    store.state.generating.submitting = false;
+
+    // 4. Overlay Escape z-order (Lightbox -> Modal -> Finder) & Lightbox sibling inert + Tab wrap (#305 P1 #3 & #4)
+    const docListeners = new Map();
+    const winCapListeners = [];
+    const makeOverlayChild = (id, tag = 'div') => {
+        const node = makeMockEl(tag);
+        node.id = id;
+        node.inert = false;
+        node.contains = (other) => other === node || (node._kids || []).includes(other);
+        return node;
+    };
+    const appRoot = makeOverlayChild('app');
+    const finderNode = makeOverlayChild('dep_finder', 'section');
+    const modalNode = makeOverlayChild('modalBackdrop');
+    modalNode.hidden = true;
+    const toastNode = makeOverlayChild('toastStack');
+    const lbNode = makeOverlayChild('lightbox');
+    lbNode.hidden = true;
+    const lbBtn1 = makeOverlayChild('lbZoomOut', 'button');
+    const lbCloseBtn = makeOverlayChild('lbClose', 'button');
+    const lbImg = makeOverlayChild('lbImage', 'img');
+    lbImg.removeAttribute = () => {};
+    for (const b of [lbBtn1, lbCloseBtn]) {
+        b.getClientRects = () => [{ width: 30, height: 30 }];
+        b.hasAttribute = (a) => a === 'inert' && !!b.inert;
+    }
+    let activeFocus = finderNode;
+    lbBtn1.focus = () => { activeFocus = lbBtn1; };
+    lbCloseBtn.focus = () => { activeFocus = lbCloseBtn; };
+    finderNode.focus = () => { activeFocus = finderNode; };
+    lbNode._kids = [lbBtn1, lbCloseBtn, lbImg];
+    lbNode.querySelector = (s) => (s === '#lbClose' ? lbCloseBtn : (s === '#lbImage' ? lbImg : null));
+    lbNode.querySelectorAll = () => [lbBtn1, lbCloseBtn];
+    appRoot.children = [finderNode, modalNode, toastNode, lbNode];
+    for (const c of appRoot.children) c.parentElement = appRoot;
+
+    let modalClosedCalls = 0;
+    await withMockGlobals({
+        HTMLElement: Object,
+        window: {
+            innerWidth: 1280,
+            addEventListener: (ev, fn) => { if (ev === 'keydown') winCapListeners.push(fn); },
+        },
+        document: {
+            hidden: false,
+            get activeElement() { return activeFocus; },
+            body: { classList: { contains: () => false, add() {}, remove() {}, toggle() {} } },
+            contains: () => true,
+            getElementById: (id) => (id === 'dep_finder' ? finderNode : null),
+            addEventListener: (ev, fn) => docListeners.set(ev, fn),
+        },
+    }, () => {
+        const lbCtrl = createLightboxController({ lightboxEl: lbNode, normalizeImageUrl: u => u });
+        bindShortcuts({
+            appEl: appRoot, gateCoverEl: { hidden: true }, modalBackdropEl: modalNode,
+            moreMenuEl: { hidden: true, querySelectorAll: () => [] }, btnMoreEl: makeMockEl('button'),
+            lightboxEl: lbNode, passageEditorEl: { hidden: true }, sceneSheetEl: { hidden: true }, toolsSheetEl: { hidden: true },
+            store, composer: comp, renderer: { closeEditor() {}, render() {} }, library: { close() {} },
+            sceneDrawer: { close() {} }, tools: { close() {} }, voices: { getPlayback: () => null }, extras: {},
+            closeModal: () => { modalClosedCalls++; modalNode.hidden = true; return true; },
+            renderHeader: () => {}, onToggleTools: () => {}, onToggleScene: () => {},
+        });
+
+        // Escape with Modal open over Finder MUST close Modal
+        modalNode.hidden = false;
+        finderNode.inert = true;
+        let escDefaultPrevented = false;
+        docListeners.get('keydown')({ key: 'Escape', preventDefault() { escDefaultPrevented = true; } });
+        assert.equal(modalClosedCalls, 1, 'Escape must close Modal even when #dep_finder is mounted beneath it');
+        assert.equal(escDefaultPrevented, true);
+        finderNode.inert = false;
+
+        // Opening Lightbox over Finder sets Finder inert (leaving toastStack non-inert), traps Tab, and restores focus after un-inerting
+        activeFocus = finderNode;
+        lbCtrl.open([{ url: '/user/images/Guide/a.png', title: 'Pic' }], 0);
+        assert.equal(finderNode.inert, true, 'Lightbox must mark sibling #dep_finder inert');
+        assert.equal(toastNode.inert, false, 'Lightbox must never mark #toastStack inert');
+        assert.equal(activeFocus, lbCloseBtn);
+        let tabPrevented = false;
+        winCapListeners[0]({ key: 'Tab', shiftKey: false, preventDefault() { tabPrevented = true; } });
+        assert.equal(tabPrevented, true);
+        assert.equal(activeFocus, lbBtn1, 'Tab on last Lightbox control must wrap back to first control');
+
+        let finderInertDuringRestore = null;
+        finderNode.focus = () => { finderInertDuringRestore = finderNode.inert; activeFocus = finderNode; };
+        lbCtrl.close();
+        assert.equal(finderNode.inert, false, 'Closing Lightbox must clear sibling inert');
+        assert.equal(finderInertDuringRestore, false, 'Sibling inert must clear BEFORE restoring returnFocus');
+    });
+
+    // 5. Painter: 5ms double-click delete lock, runPortraitPaint paintPing preflight, and Repaint URL match (#301 P1 #6, P2 #2 & #4)
+    store.beginSession({
+        avatar: 'Guide.png',
+        file: 'S1',
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Rowan', playerLooks: 'dark wool coat' } } },
+            {
+                is_user: false,
+                mes: 'Lantern light.',
+                extra: {
+                    media: [
+                        { url: '/user/images/Guide/img1.png', title: 'One' },
+                        { url: '/user/images/Guide/img2.png', title: 'Two', slot: 'mature' },
+                        { url: '/user/images/Guide/img3.png', title: 'Three' },
+                    ],
+                    media_index: 2,
+                },
+            },
+        ],
+    });
+    let confirmCalls = 0, portraitModals = 0, paintStarts = 0, pingOk = false;
+    let releaseDelSave = null, releasePaintPoll = null;
+    const deletedPaths = [];
+    const painter = createPainterController({
+        store,
+        api: {
+            paintPing: async () => ({ available: pingOk, problems: pingOk ? [] : ['Painter offline'] }),
+            paintStart: async () => { paintStarts++; return { job: 'job-r2' }; },
+            paintStatus: () => new Promise((r) => { releasePaintPoll = r; }),
+            deleteImage: async ({ path: p }) => { deletedPaths.push(p); return { ok: true }; },
+        },
+        toast: () => {},
+        openModal: () => { portraitModals++; },
+        persistStory: () => releaseDelSave ? new Promise((r) => { const prev = releaseDelSave; releaseDelSave = prev; prev.push(r); }) : Promise.resolve({}),
+    });
+
+    // Unconfigured portrait paint must preflight paintPing and open setup modal without paintStart (#301 P2 #2)
+    await painter.paintPlayerPortrait();
+    assert.equal(paintStarts, 0, 'Unconfigured runPortraitPaint must not call paintStart');
+    assert.equal(portraitModals, 1, 'Unconfigured runPortraitPaint must open setup modal');
+
+    // Rapid double-click deletePassageImage deletes strictly 1 image (#301 P1 #6)
+    const pendingSaves = [];
+    releaseDelSave = pendingSaves;
+    await withMockGlobals({ confirm: () => { confirmCalls++; return true; } }, async () => {
+        const d1 = painter.deletePassageImage(0, 2);
+        const d2 = painter.deletePassageImage(0, 1); // simulates 5ms click on shifted button before d1 settles
+        assert.equal(confirmCalls, 1, 'In-flight delete lock must block second confirm()');
+        for (const r of pendingSaves.splice(0)) r({});
+        await Promise.all([d1, d2]);
+    });
+    assert.deepEqual(store.state.session.lines[1].extra.media.map(m => m.title), ['One', 'Two'], 'Double-click must delete only 1 image (3 -> 2)');
+
+    // Repaint matches target URL/ref even if an earlier image is deleted mid-paint (#301 P2 #4)
+    pingOk = true;
+    releaseDelSave = null;
+    const repaintP = painter.paintPassage(0, { replaceIndex: 1 }); // targets 'Two' (img2.png)
+    await new Promise(r => setTimeout(r, 10));
+    await withMockGlobals({ confirm: () => true }, () => painter.deletePassageImage(0, 0)); // deletes 'One', shifting 'Two' to index 0
+    releasePaintPoll({ phase: 'done', endedAt: Date.now(), results: [{ url: '/user/images/Guide/img2_new.png', seed: 7 }] });
+    await repaintP;
+    assert.deepEqual(store.state.session.lines[1].extra.media.map(m => m.url), ['/user/images/Guide/img2_new.png'], 'Repaint must replace target image at shifted index');
+    assert.equal(deletedPaths.at(-1), '/user/images/Guide/img2.png', 'Repaint must delete replaced target URL');
+
+    // 6. renderAiTab preserves open Read aloud <details> across async rerenders (#303 P1 #7) & Voice Studio abort/select (#303 P2, #306 P3)
+    const voiceDetails = makeMockEl('details');
+    const voiceSelect = makeMockEl('select');
+    voiceSelect.value = 'off';
+    voiceDetails.open = true;
+    voiceDetails.querySelector = (s) => (s === 'select' ? voiceSelect : null);
+    let mountedVoiceCount = 0;
+    let currentAutoMode = 'dialogue';
+    let slotChild = voiceDetails;
+    const fakeVoiceSlot = {
+        querySelector: (s) => (s === 'details.dep-voice-settings' ? slotChild : null),
+        replaceChildren: (node) => { slotChild = node; },
+    };
+    const fakeAiBody = {
+        _html: '',
+        get innerHTML() { return this._html; },
+        set innerHTML(v) { this._html = v; slotChild = null; },
+        querySelector: (s) => (s === '#voiceSettingsSlot' ? fakeVoiceSlot : makeMockEl()),
+        querySelectorAll: () => [],
+    };
+    renderAiTab({
+        bodyEl: fakeAiBody,
+        store,
+        api: {},
+        toast: () => {},
+        voices: {
+            autoMode: () => currentAutoMode,
+            mountSettings: () => { mountedVoiceCount++; },
+        },
+        painter: { imageModels: { standard: [], nsfw: [] } },
+        state: { aiRulesDraft: null },
+        bindSettingControls: () => {},
+    });
+    assert.equal(mountedVoiceCount, 0, 'In-place renderAiTab must preserve existing Read aloud <details> instead of remounting closed');
+    assert.equal(slotChild, voiceDetails);
+    assert.equal(voiceDetails.open, true);
+    assert.equal(voiceSelect.value, 'dialogue', 'Preserved Read aloud <details> must sync autoMode select value');
+
+    // Voice Studio UI: unconfigured skips ensureKey, abort restores baseStatus, Recent voices uses dep-select-mini
+    const createdNodes = [];
+    const makeDomNode = (tag) => {
+        const kids = [];
+        const listeners = new Map();
+        const node = {
+            tagName: String(tag).toUpperCase(),
+            className: '',
+            textContent: '',
+            value: '',
+            hidden: false,
+            disabled: false,
+            open: true,
+            isConnected: true,
+            children: kids,
+            set innerHTML(_v) {},
+            setAttribute() {},
+            append: (...n) => kids.push(...n),
+            prepend: (...n) => kids.unshift(...n),
+            replaceChildren: (...n) => { kids.length = 0; kids.push(...n); },
+            addEventListener: (ev, fn) => listeners.set(ev, fn),
+            click: () => listeners.get('click')?.({ preventDefault() {} }),
+            querySelector: (sel) => {
+                if (sel === '.dep-voice-state') return node._status || (node._status = makeDomNode('small'));
+                if (sel === '.dep-voice-choices') return node._choices || (node._choices = makeDomNode('div'));
+                if (sel === '.dep-voice-controls') return node._controls || (node._controls = makeDomNode('div'));
+                if (sel === '.dep-voice-privacy') return node._priv || (node._priv = makeDomNode('small'));
+                if (sel === 'textarea') return node._ta || (node._ta = makeDomNode('textarea'));
+                if (sel === 'input') return node._inp || (node._inp = makeDomNode('input'));
+                return makeDomNode('div');
+            },
+        };
+        createdNodes.push(node);
+        return node;
+    };
+    let ensureKeyCalls = 0, activeSig = null, nextInfoAvail = false;
+    await withMockGlobals({
+        Option: function (t, v) { this.text = t; this.value = v; },
+        document: {
+            hidden: false,
+            body: { classList: { contains: () => false } },
+            createElement: (tag) => makeDomNode(tag),
+        },
+    }, async () => {
+        const owner = { generation: 1 };
+        const studio = createVoiceStudioUi({
+            audio: {
+                isPlaying: () => false,
+                start: () => { const c = new AbortController(); activeSig = c; return c.signal; },
+                stop: () => {},
+                isCurrentSignal: () => false,
+                call: async (_o, fields) => {
+                    if (fields.action === 'info') return { available: nextInfoAvail, attached: nextInfoAvail, presets: [], target: { uid: 1 } };
+                    if (fields.action === 'recent') return { recent: [{ id: 'r1', name: 'Vera', remaining: 4 }], cards: [] };
+                    if (fields.action === 'listen') {
+                        activeSig.abort();
+                        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+                    }
+                    const err = new Error('Missing TTS');
+                    err.reason = 'voice_missing';
+                    throw err;
+                },
+                play: async () => {},
+            },
+            current: () => owner,
+            same: () => true,
+            request: async () => ({}),
+            flush: async () => {},
+            createCard: async () => ({}),
+            notify: () => {},
+            confirm: async () => true,
+            isLocked: () => false,
+        });
+        const cardHost = makeDomNode('div');
+        studio.mountCardEditor(cardHost, 'Book1', { uid: 1, comment: 'Elena', depart_type: 'character' }, async () => { ensureKeyCalls++; });
+        const editorDetails = cardHost.children[0];
+        editorDetails.ontoggle();
+        await new Promise(r => setTimeout(r, 0));
+        const unconfMakeBtn = editorDetails._controls.children.find(b => b.textContent === 'Make a voice');
+        await unconfMakeBtn.click();
+        assert.equal(ensureKeyCalls, 0, 'Unconfigured Voice Studio must not persist depart_speaker_id via ensureKey');
+
+        nextInfoAvail = true;
+        editorDetails.ontoggle();
+        await new Promise(r => setTimeout(r, 0));
+        assert.equal(editorDetails._status.textContent, 'Saved to this card');
+        const listenSavedBtn = editorDetails._controls.children.find(b => b.textContent === 'Listen to saved');
+        await listenSavedBtn.click();
+        assert.equal(editorDetails._status.textContent, 'Saved to this card', 'Aborting Listen to saved must restore baseStatus, not "Stopped"');
+
+        const recentHost = makeDomNode('div');
+        studio.mountRecent(recentHost);
+        recentHost.children[0].ontoggle();
+        await new Promise(r => setTimeout(r, 0));
+        assert.ok(createdNodes.some(n => n.tagName === 'SELECT' && n.className === 'dep-select-mini'), 'Recent voices select must use dep-select-mini');
+    });
+
+    // 7. Static CSS regression guards (#298, #299, #304, #306)
+    const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web/style.css');
+    const cssSrc = fs.readFileSync(cssPath, 'utf8');
+    const stepBlock = cssSrc.match(/\.dep-setup-step\s*\{[^}]*\}/)?.[0] || '';
+    assert.ok(stepBlock && !/\btransition\s*:/.test(stepBlock), '.dep-setup-step must not transition custom-property background in WebKit');
+    assert.equal(cssSrc.includes('.has-side-panel:not(.has-library):not([data-empty="1"])'), false, 'Desktop splash docked Tools must center #toastStack in left column');
+    const overflowRightBlock = cssSrc.match(/\.dep-strip-scroll\.has-overflow-right[^{]*\{[^}]*\}/)?.[0] || '';
+    assert.ok(overflowRightBlock && !/padding-right\s*:\s*18px/.test(overflowRightBlock), '.has-overflow-right must not oscillate padding-right');
+    assert.match(cssSrc, /body\.dep-help-member\s+:is\(\[data-jump-step\],\s*\.dep-admin-only\)/, 'Member /help CSS must hide .dep-admin-only');
+});

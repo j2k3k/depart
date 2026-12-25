@@ -1,0 +1,435 @@
+/**
+ * Depart PWA (by Cantos AI) - Thin Composition Root & Boot Orchestrator.
+ */
+import { createContinueBuffer, createTurnWork } from '../../shared/lib/prediction.js';
+import { createApi } from './api.js';
+import { bindViewport } from './viewport.js';
+import { createStore } from './store.js';
+import { createPersistenceController } from './persistence.js';
+import { createSessionFlow } from './session-flow.js';
+import { createTurnRunner } from './turn-runner.js';
+import { createRenderer } from './render.js';
+import { createComposer } from './composer.js';
+import { createLibrary } from './library.js';
+import { createTools } from './tools.js';
+import { createSceneDrawer } from './scene-drawer.js';
+import { createVoicesController } from './voices.js';
+import { createPainterController } from './painter.js';
+import { createContinuityController } from './continuity-ui.js';
+import { createExtrasController } from './extras.js';
+import { createRemoteSyncHandlers, getActiveBookContext, lastNonSystemText } from './sync.js';
+import { collectShellElements, createChromeController } from './chrome.js';
+import { createPassageActions } from './passage-actions.js';
+import { openWorldRulesManager } from './world-rules-ui.js';
+import { openSetupWizard } from './setup-ui.js';
+import { openUpdateModal } from './update-ui.js';
+import { createUiDialogs } from './modals.js';
+import { createGateUiController, isAppLocked } from './gate-ui.js';
+import { bindShortcuts } from './shortcuts.js';
+import { readSavedThemePref } from './theme.js';
+
+const $ = (id) => document.getElementById(id);
+const els = collectShellElements();
+const store = createStore();
+const { toast, openModal, closeModal } = createUiDialogs({
+    toastStackEl: $('toastStack'), modalBackdropEl: els.modalBackdrop,
+    modalTitleEl: $('modalTitle'), modalBodyEl: $('modalBody'),
+    modalFooterEl: $('modalFooter'), closeBtn: $('btnCloseModal'), dialogEl: $('modalDialog'),
+});
+
+// Resolved post-construction via getter (eliminates two-phase appCtx & TDZ hacks)
+const deps = {};
+const getDeps = () => deps;
+
+const gateUi = createGateUiController({
+    appEl: els.app, gateCoverEl: els.gateCover, storyListEl: els.storyList, store,
+    getApi: () => api,
+    getControllers: () => ({ turnWork, continueBuf, voices, painter, extras, library, tools, sceneDrawer }),
+    cleanupTransientStudios,
+    onResume: () => {
+        viewport.sync();
+        voices.warmOnReturn();
+        void sessionFlow.recoverPendingTurn();
+        extras.startEvents();
+        void extras.checkSyncNow();
+    },
+});
+const api = createApi({
+    onLocked: () => gateUi.handleGateLocked(),
+    onNeedFresh: (sub) => gateUi.confirmFresh(sub),
+    onAccountChanged: () => gateUi.triggerAccountChangedReload(),
+    isTryActive: () => !!store.state.session.tryId,
+});
+const viewport = bindViewport({ appEl: els.app, scrollEl: els.storyScroll });
+
+const chrome = createChromeController({
+    els, store, api,
+    onVoiceRate: (rate) => deps.voices?.setRate?.(rate),
+    onModelSwitched: () => void remoteSync.refreshNameBreakers(),
+    getDeps,
+});
+
+const cancelBackgroundWork = () => { turnWork.cancel(); continueBuf.cancel(); };
+
+function cleanupTransientStudios({ clearVoiceSession = false } = {}) {
+    turnWork.cancel();
+    if (clearVoiceSession) { continueBuf.reset(); voices.clear(); }
+    else { continueBuf.cancel(); voices.stop(); }
+    painter.clearSession();
+    extras.clearSession();
+    tools.clearSession();
+    sceneDrawer.clearSession();
+    library.clearSession();
+    renderer.closeEditor?.();
+    composer.close();
+    if (els.turnAnnouncer) els.turnAnnouncer.textContent = '';
+    if (clearVoiceSession) composer.clearInput();
+}
+
+function renderAll() {
+    chrome.renderHeader();
+    renderer.render();
+    composer.render();
+    tools.render({ preserveActiveForm: true });
+    sceneDrawer.render();
+    library.render();
+}
+
+const persistence = createPersistenceController({
+    store, api, toast,
+    onRenderAll: renderAll,
+    onStopGeneration: () => turnRunner.stopGeneration(),
+    cleanupTransientStudios,
+    onOpenStory: (avatar, file) => sessionFlow.openStory(avatar, file),
+    applyAppearance: chrome.applyAppearance,
+    clearLastOpenedStoryIfMatches: (avatar, file) => store.clearLastOpenedStoryIfMatches(avatar, file),
+});
+const { persistCurrentStory, persistCurrentBook, persistSettings, flushPersist, deleteStoryOrFork } = persistence;
+
+const remoteSync = createRemoteSyncHandlers({
+    store, api, persistence, storyScrollEl: els.storyScroll,
+    applyAppearance: chrome.applyAppearance, cancelBackgroundWork, getDeps,
+});
+
+const extras = createExtrasController({
+    store, api, toast, openModal, closeModal,
+    isSaving: () => persistence.isSaving(),
+    onReloadCurrentStory: remoteSync.reloadCurrentStory,
+    onBookChanged: remoteSync.syncBooksFromRemote,
+    onSettingsChanged: remoteSync.syncSettingsFromRemote,
+    onModelChanged: remoteSync.handleRemoteModelChanged,
+    onAccountChanged: () => gateUi.triggerAccountChangedReload(),
+    onEventsOpen: () => {
+        const activeTryId = store.state.session.tryId;
+        if (activeTryId) {
+            void api.listTries().then((res) => {
+                if (store.state.session.tryId !== activeTryId) return;
+                const list = Array.isArray(res?.tries) ? res.tries : (Array.isArray(res) ? res : null);
+                if (list && !list.some(t => t?.id === activeTryId)) {
+                    const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
+                    store.state.ui.offlineMessage = msg;
+                    chrome.renderHeader();
+                    toast(msg, 'error', 6000);
+                }
+            }).catch(() => {});
+        }
+        if (store.state.account?.isAdmin !== false) {
+            void chrome.checkRelayRecovery();
+        }
+    },
+    onEventsDropped: () => gateUi.verifySessionAfterStreamDrop(),
+    onLibraryChanged: () => {
+        if (store.state.ui.libraryOpen && store.state.ui.libraryView === 'list') void library.refresh().catch(() => {});
+    },
+});
+
+const flowCtx = {
+    store, api, toast, openModal,
+    applyAppearance: chrome.applyAppearance, renderAll, renderHeader: chrome.renderHeader,
+    cleanupTransientStudios, persistCurrentStory, flushPersist,
+    saveLastOpenedStory: (avatar, file) => store.saveLastOpenedStory(avatar, file),
+    getActiveBookContext: () => getActiveBookContext(store),
+    lastNonSystemText,
+    refreshNameBreakers: remoteSync.refreshNameBreakers,
+    loadExtraBooks: remoteSync.loadExtraBooksForSession,
+    onReloadCurrentStory: remoteSync.reloadCurrentStory,
+};
+
+const turnRunner = createTurnRunner({
+    ctx: flowCtx, getDeps,
+    readProgressEl: els.readProgress, readProgressLabelEl: els.readProgressLabel,
+    readProgressTimeEl: els.readProgressTime, turnAnnouncerEl: els.turnAnnouncer,
+});
+const sessionFlow = createSessionFlow({ ctx: flowCtx, getDeps, storyListEl: els.storyList });
+
+const voices = createVoicesController({
+    store, api, toast, openModal, flush: flushPersist, persistBook: persistCurrentBook,
+    playerEl: $('voicePlayer'), readAloudBtn: $('btnReadAloud'),
+    moreListenBtn: document.querySelector('#moreMenu [data-menu="listen"]'),
+    getActiveBooks: () => {
+        const ctx = getActiveBookContext(store);
+        return [...new Set([...(ctx.extraBooks || []), ...(ctx.characterBooks || [])].filter(Boolean))];
+    },
+    onOpening: (after, ready) => continueBuf.opening(after, ready),
+    getDepth: () => continueBuf.depth(),
+    onAutoModeChange: () => continueBuf.reset(),
+    onCardCreated: () => { void remoteSync.refreshNameBreakers(); tools.refreshCardsList(); sceneDrawer.render(); },
+    onSpeakingPassage: (idx) => renderer.setSpeakingPassage?.(idx),
+    onSaveRate: (rate) => { store.updateSetting('voiceRate', rate); void persistSettings(); },
+    onFixVoice: (info) => {
+        if (info.kind === 'player') { tools.open('ai'); voices.openSettingsDetails(); }
+        else if (info.cardUid !== undefined && store.getAllBookEntries().some(r => r.entry?.uid === info.cardUid)) tools.openCard(info.cardUid, { focusVoice: true });
+        else tools.openRecentVoices();
+        chrome.renderHeader();
+    },
+    reportEvent: extras.reportEvent,
+});
+
+const painter = createPainterController({
+    store, api, toast, openModal,
+    bannerEl: $('paintBanner'), bannerTextEl: $('paintBannerText'), bannerCancelBtn: $('btnCancelPaint'),
+    lightboxEl: $('lightbox'), runFaithfulHelper: turnRunner.runFaithfulHelper,
+    persistStory: persistCurrentStory, persistBook: persistCurrentBook, persistSettings,
+    onRender: () => renderer.render(), reportEvent: extras.reportEvent,
+});
+
+const continuity = createContinuityController({
+    store, toast, runFaithfulHelper: turnRunner.runFaithfulHelper,
+    persistStory: persistCurrentStory, persistBook: persistCurrentBook,
+    onRenderTools: () => {
+        tools.render({ preserveActiveForm: true, onlyTab: 'memory' });
+        if (store.state.ui.sceneOpen) sceneDrawer.render();
+    },
+    reportEvent: extras.reportEvent,
+});
+
+const continueBuf = createContinueBuffer({
+    send: (subpath, body, signal) => api.predictRaw(subpath, { ...body, audio: voices.autoMode() || 'off' }, signal),
+    device: store.state.deviceId,
+    sameStory: (o) => !!(o && store.state.session.generation === o.generation && store.state.session.avatar === o.avatar
+        && store.state.session.file === o.file && (store.state.session.tryId || '') === (o.tryId || '')),
+    autoAudio: () => (voices.autoMode() || 'off') !== 'off',
+    audioBusy: () => !!voices.audioBusy(),
+});
+const turnWork = createTurnWork({
+    audioBusy: () => !!voices.audioBusy(),
+    autoAudio: () => (voices.autoMode() || 'off') !== 'off',
+});
+const passageActions = createPassageActions({
+    store, toast, openModal, closeModal, persistCurrentStory, cancelBackgroundWork, getDeps,
+});
+
+const renderer = createRenderer({
+    listEl: els.storyList, scrollEl: els.storyScroll, emptyEl: els.emptyState,
+    latestBtn: els.btnLatest, editorEl: $('passageEditor'), viewport, store,
+    onSelectPassage: (idx) => { store.state.session.selectedPassage = idx; renderer.render(); },
+    onEditSave: passageActions.editPassage, onDeletePassage: passageActions.deletePassage,
+    onSwipe: passageActions.switchPassageVersion, onCompareVersions: passageActions.openCompareVersionsModal,
+    onBranchTry: (idx) => sessionFlow.startTry({ atIndex: idx }), onForkHere: (idx) => sessionFlow.forkStoryHere(idx),
+    onReadPassage: (idx) => voices.readPassage(idx), onToggleBookmark: passageActions.toggleBookmark,
+    onPaintPassage: (idx, opts) => painter.paintPassage(idx, opts),
+    onFlipImage: (idx, delta) => painter.flipPassageImage(idx, delta),
+    onDeleteImage: (idx, mediaIdx) => painter.deletePassageImage(idx, mediaIdx),
+    onOpenLightbox: (items, startIdx) => painter.openLightbox(items, startIdx),
+});
+
+const composer = createComposer({
+    els: els.composerEls, store, viewport,
+    onSubmit: turnRunner.submitPlayerTurn,
+    onContinue: () => turnRunner.runGeneration({ type: 'normal', fromContinue: true }),
+    onRetry: (note) => turnRunner.runGeneration({ type: 'swipe', retryNote: note }),
+    onRetryNote: passageActions.openRetryNoteModal,
+    onExtend: () => turnRunner.runGeneration({ type: 'normal', extend: true }),
+    onCompareVersions: passageActions.openLatestVersions,
+    onStop: turnRunner.stopGeneration,
+    onStartTry: (draft) => sessionFlow.startTry({ carryDraft: draft }),
+    onTimeSkip: (label) => {
+        const chosen = label || prompt('Time skip (e.g. "Two days later"):')?.trim();
+        if (chosen) turnRunner.submitPlayerTurn({ mode: 'direct', text: `Skip ahead to ${chosen}.` });
+    },
+    onPersistSettings: () => { void persistSettings(); },
+    onRequestIdeas: turnRunner.requestIdeas, onRequestExpand: turnRunner.requestExpand,
+});
+
+const openWorldPacks = (onPackSaved = null) => openWorldRulesManager({ store, api, toast, openModal, voices, packOnly: true, onPackSaved });
+const openLocalSetup = () => openSetupWizard({
+    api, store, openModal, toast,
+    onApplied: async () => {
+        await turnRunner.refreshModels();
+        painter.refreshImageModels();
+        if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') tools.render();
+        extras.broadcastSync({ type: 'model-changed' });
+    },
+});
+let cachedUpdateCheck = null;
+let cachedUpdateCheckAt = 0;
+let updateStateSeq = 0;
+const rerenderAiTab = () => { if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') tools.render({ preserveActiveForm: true, onlyTab: 'ai' }); };
+const syncLocalUpdateStatus = () => {
+    if (isAppLocked() || store.state.account?.isAdmin === false || typeof api.getUpdateStatus !== 'function') return;
+    const seq = ++updateStateSeq;
+    void api.getUpdateStatus().then((st) => {
+        if (seq !== updateStateSeq || isAppLocked() || !st?.ok) return;
+        cachedUpdateCheck = st.cached || null;
+        cachedUpdateCheckAt = cachedUpdateCheck ? Date.now() : 0;
+        store.state.update = {
+            version: st.version || store.state.update?.version || '',
+            shortCommit: st.shortCommit || '',
+            isGitCheckout: Boolean(st.isGitCheckout),
+            autoCheck: Boolean(st.autoCheck),
+            lastCheckedAt: st.lastCheckedAt || '',
+            available: st.cached?.updateAvailable ? { title: st.cached.title || '', latestVersion: st.cached.latestVersion || '' } : null,
+        };
+        rerenderAiTab();
+    }).catch(() => {});
+};
+const openDepartUpdate = () => {
+    const freshCached = cachedUpdateCheck && (Date.now() - cachedUpdateCheckAt) < 14 * 60 * 1000
+        && cachedUpdateCheck.updateAvailable && cachedUpdateCheck.planId
+        ? cachedUpdateCheck
+        : null;
+    openUpdateModal({
+        api, store, openModal, toast, gateUi,
+        initialResult: freshCached,
+        onUpdateState: (next) => {
+            updateStateSeq++;
+            cachedUpdateCheck = next?.updateAvailable && next?.planId ? next : null;
+            cachedUpdateCheckAt = cachedUpdateCheck ? Date.now() : 0;
+            rerenderAiTab();
+        },
+    });
+};
+
+const library = createLibrary({
+    sheetEl: els.librarySheet, titleEl: $('libraryTitle'), bodyEl: $('libraryBody'), store, api, toast,
+    onOpenStory: sessionFlow.openStory, onOpenTry: sessionFlow.openTry,
+    onDiscardTry: (t) => sessionFlow.discardTry(t), onCreateStory: sessionFlow.createNewStory,
+    onStoryRenamed: sessionFlow.handleStoryRenamed,
+    onDeleteStory: ({ avatar, file, isFork }) => deleteStoryOrFork({ avatar, file, isFork, successMessage: 'Story deleted' }),
+    onOpenWorldPacks: openWorldPacks, onClose: chrome.renderHeader,
+});
+
+const tools = createTools({
+    sheetEl: els.toolsSheet, tabsEl: els.toolsSheet.querySelector('.dep-sheet-tabs'), bodyEl: $('toolsBody'),
+    store, api, toast, openModal, voices, painter, continuity,
+    onSaveMeta: async () => { const res = await persistCurrentStory(); chrome.renderHeader(); sceneDrawer.render(); return res; },
+    onSaveBook: async (bookName = '') => { const res = await persistCurrentBook(bookName); void remoteSync.refreshNameBreakers(); sceneDrawer.render(); return res; },
+    onReloadExtraBooks: () => remoteSync.loadExtraBooksForSession(store.state.session.generation),
+    onSaveSettings: persistSettings, onRefreshModels: turnRunner.refreshModels,
+    onSwitchModel: async (id) => { await turnRunner.switchStoryModel(id); extras.broadcastSync({ type: 'model-changed' }); },
+    onOpenSetup: openLocalSetup,
+    onOpenUpdate: openDepartUpdate,
+    onSyncUpdateStatus: syncLocalUpdateStatus,
+    onUpdatePrefsChanged: (autoCheck) => {
+        updateStateSeq++;
+        if (!autoCheck) { cachedUpdateCheck = null; cachedUpdateCheckAt = 0; }
+    },
+    onToggleOpen: chrome.syncSidePanel,
+});
+
+const sceneDrawer = createSceneDrawer({
+    sheetEl: els.sceneSheet, bodyEl: $('sceneBody'), store, painter,
+    onJumpPassage: (idx) => { if (!renderer.scrollToPassage(idx)) toast('Passage not currently visible', 'info'); },
+    onOpenCard: (uid, bookName = '') => {
+        if (uid === null || uid === undefined) tools.open('cards');
+        else tools.openCard(uid, { bookName });
+        chrome.renderHeader();
+    },
+    onOpenMemory: () => { tools.open('memory'); chrome.renderHeader(); },
+    onToggleBookmark: passageActions.toggleBookmark, onToggleOpen: chrome.syncSidePanel,
+});
+
+Object.assign(deps, {
+    chrome, renderer, composer, library, tools, sceneDrawer,
+    voices, painter, continuity, extras, turnWork, continueBuf, turnRunner, sessionFlow, renderAll,
+});
+
+const handleMenuAction = chrome.bindShellControls({
+    toast, persistCurrentStory, deleteStoryOrFork, cancelBackgroundWork,
+    openLocalSetup, openWorldPacks: () => openWorldPacks(), gateUi, onRetryBoot: () => boot(),
+});
+
+bindShortcuts({
+    appEl: els.app, gateCoverEl: els.gateCover, modalBackdropEl: els.modalBackdrop,
+    moreMenuEl: els.moreMenu, btnMoreEl: $('btnMore'), lightboxEl: $('lightbox'),
+    passageEditorEl: $('passageEditor'), sceneSheetEl: els.sceneSheet, toolsSheetEl: els.toolsSheet,
+    store, composer, renderer, library, sceneDrawer, tools, voices, extras,
+    closeModal, renderHeader: chrome.renderHeader,
+    onToggleTools: chrome.toggleToolsPanel, onToggleScene: chrome.toggleScenePanel,
+    onStepPassageVersion: passageActions.stepLatestPassageVersion, onMenuAction: handleMenuAction,
+});
+
+async function boot() {
+    document.body.classList.add('dep-booted');
+    viewport.sync();
+    chrome.applyAppearance({ themeOverride: readSavedThemePref(), persistThemeHint: false });
+    if (location.search.startsWith('?reconnect=1')) {
+        try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
+    }
+    const gateStatus = await api.checkGate();
+    if (api.gateEnabled) void gateUi.loadGateClient().then(mod => mod.registerOfflineWorker?.()).catch(() => {});
+    if (gateStatus?.account?.handle && !gateStatus.locked) {
+        gateUi.seedBootAccount(gateStatus.account, { multiAccount: gateStatus.multiAccount });
+    }
+    if (gateStatus?.locked) {
+        const ok = await gateUi.handleGateLocked(gateStatus);
+        if (ok === false) return;
+    }
+
+    try {
+        const pingRes = await api.ping();
+        if (!pingRes?.user?.handle) throw new Error('Could not verify active account.');
+        const bootHandle = gateUi.getBootHandle();
+        if (bootHandle && pingRes.user.handle !== bootHandle) {
+            gateUi.triggerAccountChangedReload();
+            return;
+        }
+        gateUi.seedBootAccount(pingRes.user, { multiAccount: Boolean(pingRes.multiAccount) });
+        if (pingRes.update && typeof pingRes.update === 'object') {
+            store.state.update = { ...(store.state.update || {}), ...pingRes.update };
+        } else if (pingRes.version) {
+            store.state.update = { ...(store.state.update || {}), version: pingRes.version };
+        }
+        const remembered = store.loadLastOpenedStory();
+        const [setRes, libRes, _models, preloadedStory] = await Promise.all([
+            api.getSettings(),
+            api.listStories(),
+            turnRunner.refreshModels().catch(() => {}),
+            remembered ? api.loadStory(remembered).catch((err) => ({ _error: err })) : Promise.resolve(null),
+        ]);
+        store.state.ui.offlineMessage = '';
+        store.applyServerSettings(setRes);
+        store.state.characters = Array.isArray(libRes?.characters) ? libRes.characters : [];
+        store.state.tries = Array.isArray(libRes?.tries) ? libRes.tries : [];
+        chrome.applyAppearance();
+
+        if (remembered && preloadedStory?.lines?.length) {
+            await sessionFlow.openStory(remembered.avatar, remembered.file, {
+                preloaded: preloadedStory, knownTries: store.state.tries,
+            });
+        } else {
+            const missing = !preloadedStory?._error || preloadedStory._error?.status === 404 || preloadedStory._error?.status === 400;
+            if (remembered && missing) store.clearLastOpenedStory();
+            const latest = Array.isArray(libRes?.stories) && libRes.stories.length ? libRes.stories[0] : null;
+            if (latest) await sessionFlow.openStory(latest.avatar, latest.file, { knownTries: store.state.tries });
+            else renderAll();
+        }
+        painter.refreshImageModels();
+        extras.startEvents();
+        if (store.state.account?.isAdmin !== false) {
+            void chrome.checkRelayRecovery();
+            if (store.state.update?.available) {
+                toast('Depart update available — open Story Tools → AI to review patch notes.', 'info', 6000);
+            }
+        }
+    } catch (err) {
+        if (err?.code === 'account-changed') return;
+        store.state.ui.offlineMessage = `Could not reach Depart server (${err.message})`;
+        renderAll();
+    } finally {
+        els.app.dataset.ready = '1';
+    }
+}
+
+globalThis.__departTest = { viewport, store, composer, renderer, voices, painter, continuity, extras, turnRunner, sessionFlow };
+boot();

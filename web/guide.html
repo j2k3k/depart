@@ -1,0 +1,1043 @@
+<!doctype html>
+<html lang="en" class="dep-about-html">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Depart">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#030914">
+<link rel="manifest" href="/manifest.json?v=3">
+<link rel="icon" href="/favicon.ico?v=2" sizes="any">
+<link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=2">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
+<title>Full User Guide - Depart</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/guide.css">
+<link rel="modulepreload" href="/js/theme.js">
+<link rel="modulepreload" href="/js/guide.js">
+</head>
+<body class="dep-about-body">
+  <div class="dep-about-shell dep-docs-shell">
+    <nav class="dep-docs-nav" aria-label="User Guide navigation">
+      <a class="dep-btn dep-btn-sm dep-about-back" href="/">&lt;- Back to Depart</a>
+      <div class="dep-docs-tabs" role="navigation" aria-label="Documentation pages">
+        <a class="dep-docs-tab" href="/help">Setup &amp; Help</a>
+        <a class="dep-docs-tab is-active" href="/guide" aria-current="page">User Guide</a>
+      </div>
+      <a class="dep-about-maker" href="/about">About Depart</a>
+    </nav>
+
+    <header class="dep-about-hero dep-docs-hero">
+      <img class="dep-brand-mark dep-about-mark" src="/icons/icon.svg?v=2" alt="Depart logo" width="64" height="64">
+      <div class="dep-about-eyebrow">Depart Documentation</div>
+      <h1 class="dep-about-title">User Guide</h1>
+      <p class="dep-about-lead">Every button, play mode, tone token, Story Tool tab, voice &amp; painting studio, keyboard shortcut, Gate screen, config option, and CLI command — searchable in real time.</p>
+      <div class="dep-about-meta">
+        <span class="dep-chip" id="guideVersion">v0.1.0</span>
+        <span class="dep-chip">15 Chapters</span>
+        <span class="dep-chip">10 Annotated Screenshots</span>
+        <span class="dep-chip">Instant Search</span>
+      </div>
+    </header>
+
+    <!-- Sticky Search & Topic Filter Toolbar -->
+    <div class="dep-guide-toolbar" role="search" aria-label="Search the Depart User Guide">
+      <div class="dep-guide-search-row">
+        <div class="dep-guide-search-wrap">
+          <input
+            id="guideSearch"
+            class="dep-input dep-guide-search-input"
+            type="search"
+            autocomplete="off"
+            placeholder="Search any button, mode, setting, shortcut, or command (e.g. Banter, Try, Paint, Qwen4, Cmd+K, gate pair)…"
+            aria-label="Search the Depart User Guide"
+          >
+          <span id="guideSearchHint" class="dep-guide-search-hint" aria-hidden="true"><kbd>/</kbd> to search</span>
+          <button id="guideSearchClear" class="dep-chip dep-guide-search-clear" type="button" hidden>Clear</button>
+        </div>
+      </div>
+      <div class="dep-guide-search-meta">
+        <div id="guideCategories" class="dep-row-wrap" role="group" aria-label="Filter guide chapters by topic">
+          <button type="button" class="dep-chip is-active" data-guide-cat="all" aria-pressed="true">All</button>
+          <button type="button" class="dep-chip" data-guide-cat="play" aria-pressed="false">Play &amp; Composer</button>
+          <button type="button" class="dep-chip" data-guide-cat="reading" aria-pressed="false">Reading &amp; Branches</button>
+          <button type="button" class="dep-chip" data-guide-cat="tools" aria-pressed="false">Story Tools</button>
+          <button type="button" class="dep-chip" data-guide-cat="media" aria-pressed="false">Voices &amp; Art</button>
+          <button type="button" class="dep-chip" data-guide-cat="library" aria-pressed="false">Library &amp; Packs</button>
+          <button type="button" class="dep-chip" data-guide-cat="system" aria-pressed="false">Shortcuts, Gate &amp; CLI</button>
+        </div>
+        <span id="guideCount" class="dep-guide-count" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+
+    <!-- Mobile / Tablet Collapsible TOC -->
+    <details id="guideMobileToc" class="dep-guide-mobile-toc">
+      <summary>Jump to chapter (15 chapters)</summary>
+      <div class="dep-guide-mobile-toc-list">
+        <a class="dep-chip" href="#getting-around">1. Getting Around</a>
+        <a class="dep-chip" href="#taking-turns">2. Taking Turns &amp; Composer</a>
+        <a class="dep-chip" href="#reading-passages">3. Passages &amp; Editing</a>
+        <a class="dep-chip" href="#tries-forks">4. Tries &amp; Forks</a>
+        <a class="dep-chip" href="#scene-finder">5. Scene Drawer &amp; Finder</a>
+        <a class="dep-chip" href="#tools-plot">6. Tools: Plot</a>
+        <a class="dep-chip" href="#tools-cards">7. Tools: Cards &amp; Pictures</a>
+        <a class="dep-chip" href="#tools-memory">8. Tools: Memory &amp; Facts</a>
+        <a class="dep-chip" href="#tools-ai">9. Tools: AI &amp; Appearance</a>
+        <a class="dep-chip" href="#voices-studio">10. Read Aloud &amp; Voices</a>
+        <a class="dep-chip" href="#painting-lightbox">11. Painting &amp; Lightbox</a>
+        <a class="dep-chip" href="#library-packs">12. Library, Packs &amp; Import</a>
+        <a class="dep-chip" href="#more-sync-debug">13. More Menu, Sync &amp; Debug</a>
+        <a class="dep-chip" href="#shortcuts-gestures">14. Shortcuts &amp; Gestures</a>
+        <a class="dep-chip" href="#gate-config-cli">15. Gate, Config &amp; CLI</a>
+      </div>
+    </details>
+
+    <div class="dep-guide-layout">
+      <!-- Sticky Desktop Sidebar TOC -->
+      <aside class="dep-guide-sidebar" aria-label="Guide chapters">
+        <div class="dep-guide-toc-head">Chapters</div>
+        <ol class="dep-guide-toc-list">
+          <li><a class="dep-guide-toc-link" href="#getting-around"><span class="dep-guide-toc-num">01</span><span>Getting Around Depart</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#taking-turns"><span class="dep-guide-toc-num">02</span><span>Taking Turns &amp; Composer</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#reading-passages"><span class="dep-guide-toc-num">03</span><span>Passages, Versions &amp; Editing</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#tries-forks"><span class="dep-guide-toc-num">04</span><span>Tries, Forks &amp; Privacy</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#scene-finder"><span class="dep-guide-toc-num">05</span><span>Scene Drawer &amp; Find in Story</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#tools-plot"><span class="dep-guide-toc-num">06</span><span>Story Tools: Plot</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#tools-cards"><span class="dep-guide-toc-num">07</span><span>Story Tools: Cards &amp; Pictures</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#tools-memory"><span class="dep-guide-toc-num">08</span><span>Story Tools: Memory &amp; Facts</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#tools-ai"><span class="dep-guide-toc-num">09</span><span>Story Tools: AI &amp; Appearance</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#voices-studio"><span class="dep-guide-toc-num">10</span><span>Read Aloud &amp; Voice Studio</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#painting-lightbox"><span class="dep-guide-toc-num">11</span><span>Scene Painting &amp; Lightbox</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#library-packs"><span class="dep-guide-toc-num">12</span><span>Library, World Packs &amp; Import</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#more-sync-debug"><span class="dep-guide-toc-num">13</span><span>More Menu, Export &amp; Sync</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#shortcuts-gestures"><span class="dep-guide-toc-num">14</span><span>Shortcuts &amp; Gestures</span></a></li>
+          <li><a class="dep-guide-toc-link" href="#gate-config-cli"><span class="dep-guide-toc-num">15</span><span>Gate, Config &amp; CLI</span></a></li>
+        </ol>
+        <div class="dep-guide-toc-foot">
+          <a class="dep-btn dep-btn-sm" href="/help#setup">Guided Setup Wizard</a>
+          <a class="dep-btn dep-btn-sm" href="/help#faq">Quick FAQ &amp; Uninstall</a>
+        </div>
+      </aside>
+
+      <!-- Main Full Manual Column -->
+      <main id="guideContent" class="dep-guide-content">
+        <div id="guideEmpty" class="dep-card dep-guide-empty" hidden>
+          <strong>No controls or chapters matched your search.</strong>
+          <p class="dep-muted">Try a shorter keyword (such as <code>Say</code>, <code>Banter</code>, <code>Try</code>, <code>Card</code>, <code>Voice</code>, <code>Paint</code>, or <code>gate</code>) or reset the topic filter.</p>
+          <button id="guideResetEmpty" class="dep-btn dep-btn-primary dep-btn-sm" type="button">Reset search &amp; filters</button>
+        </div>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 1: GETTING AROUND DEPART                             -->
+        <!-- ============================================================ -->
+        <section id="getting-around" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="play" data-keywords="welcome splash screen header bar buttons banners offline status start story ai latest scroll docked desktop mobile layout">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 01</span>
+              <h2>Getting Around Depart</h2>
+            </div>
+            <span class="dep-chip">Play &amp; Composer</span>
+          </div>
+          <p class="dep-guide-lead">Depart uses a clean 3-row layout on every screen size: a compact <strong>top header</strong>, an independently scrolling <strong>story column</strong>, and a <strong>bottom dock</strong> that stays flush above mobile keyboards. On wide desktop monitors (<code>1100px+</code>), <strong>Story Tools</strong> and <strong>Scene &amp; Chapters</strong> dock cleanly alongside your story instead of covering it.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Welcome screen screenshot">
+              <img src="/assets/guide/01-welcome.jpg" alt="Depart Welcome splash screen showing the live AI status pill, New story and Open Stories buttons, and footer links" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Welcome screen:</strong> Displays live local AI readiness, quick-start buttons, and links to the User Guide, Setup &amp; Help, Local AI Setup, and About.</figcaption>
+          </figure>
+
+          <h3>Welcome Splash Screen</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td>Status pill (top of card)</td><td>Live connection indicator with four states: <strong>Connecting to local AI…</strong> (pulsing while booting), <strong>Ready · &lt;Model Name&gt;</strong> (green dot when a model is loaded), <strong>Local AI ready · N model(s)</strong> (models discovered and ready to load), or <strong>No local AI connected yet</strong> if no backend is running.</td></tr>
+                <tr><td>New story</td><td>Opens the <strong>New Story</strong> creation sheet to start from a custom premise, one of 6 built-in starter scenarios, or a World Pack scenario.</td></tr>
+                <tr><td>Open Stories</td><td>Opens the <strong>Stories Library</strong> showing your saved stories, grouped fork trees, and any active in-memory Tries.</td></tr>
+                <tr><td>Setup Local AI <span class="dep-guide-badge is-admin">Host admin</span></td><td>Shown inside the splash card whenever no local Story AI is connected (and always accessible via <strong>Local AI Setup</strong> in the footer). Opens the quick backend modal or links to <a class="dep-inline-link" href="/help#setup">Guided Setup</a>.</td></tr>
+                <tr><td>Footer links</td><td><strong>User Guide</strong> opens this full manual (<code>/guide</code>); <strong>Setup &amp; Help</strong> opens the 5-step graphical installer &amp; FAQ (<code>/help</code>); <strong>Local AI Setup</strong> configures engines; <strong>About</strong> opens the About modal.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Top Header Bar</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Button</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td>Story Title pill (top-left)</td><td>Displays the open story's title (or <strong>Depart</strong> on the welcome screen). Click to open the <strong>Stories Library</strong>.</td></tr>
+                <tr><td>Read Aloud (speaker icon)</td><td>Reads the most recent passage aloud with automatic cast voices, or stops active playback. Disabled when no story is open.</td></tr>
+                <tr><td>Undo (curved left arrow)</td><td>Reverts the last story change (up to 30 steps per session: turns, retries, extensions, edits, or deletes; switching between existing swipe versions does not consume an undo step).</td></tr>
+                <tr><td>Redo (curved right arrow)</td><td>Re-applies an undone story change.</td></tr>
+                <tr><td>Scene &amp; Chapters (compass icon)</td><td>Toggles the <strong>Scene &amp; Chapters</strong> drawer (recap, live scene facts, nearby cast, bookmarks, and chapters). Zero LLM calls. Shortcut: <kbd>Cmd/Ctrl+Shift+\</kbd>. On narrow phones (<code>&lt;480px</code>), this header button hides to save space — open it from <strong>⋮ More -&gt; Scene &amp; Chapters</strong>.</td></tr>
+                <tr><td>Story Tools (sliders icon)</td><td>Toggles the 4-tab <strong>Story Tools</strong> drawer (<strong>Plot</strong>, <strong>Cards</strong>, <strong>Memory</strong>, <strong>AI</strong>). Shortcut: <kbd>Cmd/Ctrl+\</kbd>.</td></tr>
+                <tr><td>More menu (<code>⋮</code> three dots)</td><td>Opens the action menu for branching, searching, exporting, diagnostics, Gate security, User Guide, Setup &amp; Help, About, and Reload.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Top Banners &amp; Floating Indicators</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Banner / Indicator</th><th>When it appears &amp; what it does</th></tr></thead>
+              <tbody>
+                <tr><td>AI turn progress pill</td><td>Inline status indicator with an elapsed timer (<code>0.0s</code>) in the header whenever the Story AI is preparing a turn before tokens arrive (<code>Reading…</code>, <code>Thinking…</code>, <code>Waiting for the host's GPU…</code>, <code>Catching up…</code>, or <code>Reconnecting (N)…</code>).</td></tr>
+                <tr><td>Try bar (green)</td><td>Shown while inside an ephemeral RAM-only <strong>Try</strong>. Shows turn count plus <strong>Save as fork</strong> and <strong>Discard</strong>.</td></tr>
+                <tr><td>Unfinished Try banner (amber)</td><td>Appears on a saved story if an unsaved RAM Try branched from it is still alive on the host. Offers <strong>Open</strong> or <strong>Discard</strong>.</td></tr>
+                <tr><td>Scene Painting banner</td><td>Shows active painting progress and a <strong>Cancel</strong> button to abort the host image job cleanly.</td></tr>
+                <tr><td>Offline / Engine Recovery banner</td><td>Appears if the local Story AI server is stopped, unreachable, or reloading. Shows <strong>Start Story AI</strong> <span class="dep-guide-badge is-admin">Host admin</span> (launches KoboldCpp directly when configured) and <strong>Retry</strong> (re-probes connection).</td></tr>
+                <tr><td><code>Latest v</code> floating button</td><td>Appears near the bottom-right whenever you scroll up away from the newest passage (or when new text streams in while reading earlier turns). Click to jump straight to the bottom.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 2: TAKING TURNS & OPEN COMPOSER                      -->
+        <!-- ============================================================ -->
+        <section id="taking-turns" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="play" data-keywords="take a turn continue retry stop composer modes do say cue see whisper flirty playful scowling yelling pleading tearful screaming pained gasping whining sobbing exchange vibe banter slow burn open up push back truce exact guide nsfw ideas expand later time skip draft dot">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 02</span>
+              <h2>Taking Turns: Resting Dock &amp; Open Composer</h2>
+            </div>
+            <span class="dep-chip">Play &amp; Composer</span>
+          </div>
+          <p class="dep-guide-lead">Depart's <strong>Sentence Tokens Composer</strong> stays out of your way while reading and opens into a zero-popover writing dock with live golden grammar framing, one-tap modes, expressive speech tones, sticky exchange vibes, and in-place pickers that never collide with phone keyboards.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Reading, Passage Actions, Voice Mini-Player, and Open Composer screenshot">
+              <img src="/assets/guide/02-reading-composer.jpg" alt="Main reading view showing a selected passage with version switcher and action buttons, floating Voice Mini-Player, and Open Composer in Say mode with Whisper tone and Banter exchange vibe" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Active Story &amp; Open Composer:</strong> Selected passage with version controls and action strip, floating Read Aloud mini-player, golden <code>&gt; You whisper, "…"</code> mirror, and Sentence Tokens (<code>Say</code>, <code>Whisper</code>, <code>↔ Banter</code>).</figcaption>
+          </figure>
+
+          <h3>Resting Dock (When Reading)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Button</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td>Take a turn</td><td>Opens the composer and focuses the text box. Displays an amber <strong>draft dot</strong> whenever an unsent draft is saved for this story.</td></tr>
+                <tr><td>Continue</td><td>Lets the narrator advance the scene with no new player input — another character or the environment acts next.</td></tr>
+                <tr><td>Retry (circular arrow)</td><td><strong>Tap</strong> to regenerate the latest narrator passage as a new swipe version (preserving previous versions). <strong>Press and hold</strong> (or tap the adjacent <code>^</code> caret button) to open the passage refinement menu.</td></tr>
+                <tr><td>Retry popover (<code>^</code> caret)</td><td>Contains four targeted tools: <strong>Retry</strong> (fresh take), <strong>Retry with a note…</strong> (opens a prompt to steer the rewrite, e.g., <em>"keep it tense and mention the compass"</em>), <strong>Extend last passage</strong> (continues seamlessly onto the end of the current passage), and <strong>Compare versions</strong> (side-by-side modal when 2+ swipes exist).</td></tr>
+                <tr><td>Stop (red button)</td><td>Replaces the resting buttons while the Story AI is streaming. Immediately cancels generation and keeps or cleans up any partial text cleanly.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Open Composer Footer &amp; Play Modes</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control / Mode</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>×</code> (Close composer)</td><td>Collapses back to the resting dock while preserving your unsent draft.</td></tr>
+                <tr><td>Mode token (<code>Mode ▾</code> / active mode)</td><td>Swaps the 34px footer bar in place into the horizontal picker strip showing <code>Do</code>, <code>Say</code>, <code>Cue</code>, <code>See</code> plus <code>Ideas</code> / <code>Expand</code>, <code>Later</code>, and <code>Try</code>. Tapping the already-active mode toggles it <strong>off</strong> back to <code>Mode</code>.</td></tr>
+                <tr><td><strong>Mode</strong> (no mode selected)</td><td>1-tap <strong>Continue</strong> mode: pressing <strong>Go</strong> advances the story <em>without</em> consuming or erasing whatever draft text is sitting in the box.</td></tr>
+                <tr><td><strong>Do</strong> <span class="dep-guide-badge">Alt+1</span></td><td>Physical action or attempt. Automatically formats your input as <code>&gt; You …</code> (unless you already start with <code>&gt;</code>) and asks the narrator to follow your method and show its consequences.</td></tr>
+                <tr><td><strong>Say</strong> <span class="dep-guide-badge">Alt+2</span></td><td>Spoken dialogue. Shows a live golden grammar mirror (e.g., <code>&gt; You whisper, "…"</code>) around your text and reveals two contextual tokens: <strong>Tone</strong> and <strong>Exchange Vibe</strong>.</td></tr>
+                <tr><td><strong>Cue</strong> <span class="dep-guide-badge">Alt+3</span></td><td>Scene steering or direct authorship. Reveals the <strong>Guide / “Exact”</strong> toggle: <strong>Guide</strong> sends a silent stage direction (<code>[Direction: …]</code>); <strong>“Exact”</strong> inserts your text verbatim into the story as narrator prose and continues from it.</td></tr>
+                <tr><td><strong>See</strong> <span class="dep-guide-badge">Alt+4</span></td><td>Paints an inline illustration of the current scene (with optional extra visual details in the input box — or leave blank to illustrate the latest passage automatically). Always reveals the <strong>NSFW: Off / On</strong> toggle (enabling <strong>On</strong> routes to your Direct image model when configured and sends a direct prompt without LLM distillation) and changes the submit button label to <strong>Paint</strong>.</td></tr>
+                <tr><td><strong>Go</strong> / <strong>Paint</strong> button</td><td>Submits the turn (runs <code>Continue</code> when no mode is selected, or switches to <strong>Paint</strong> in <code>See</code> mode). Shortcut: <kbd>Enter</kbd> on desktop (with <kbd>Shift+Enter</kbd> for newline) or <kbd>Cmd/Ctrl+Enter</kbd> everywhere.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Say Mode: Delivery Tones &amp; Exchange Vibes</h3>
+          <p>Inside <strong>Say</strong> mode, two contextual tokens sit beside <code>Say ▾</code>:</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table is-3col">
+              <thead><tr><th>Token</th><th>Choices</th><th>Behavior &amp; Voice Parity</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><strong>Delivery Tone</strong><br><span class="dep-muted dep-text-xs">One-shot (resets to Natural after Go)</span></td>
+                  <td><strong>Default:</strong> <code>Natural</code><br><strong>Core (7):</strong> <code>Flirty</code>, <code>Playful</code>, <code>Whisper</code>, <code>Scowling</code>, <code>Yelling</code>, <code>Pleading</code>, <code>Tearful</code><br><strong>More ▸ (5 dramatic):</strong> <code>Screaming</code>, <code>Pained</code>, <code>Gasping</code>, <code>Whining</code>, <code>Sobbing</code></td>
+                  <td>Changes both the golden narrative lead-in (e.g. <code>&gt; You say flirtatiously, "…"</code> or <code>&gt; You yell, "…"</code>) and the hidden tone cue sent to the narrator and Read Aloud TTS performance engine. Tap <strong>More ▸</strong> / <strong>◂ Less</strong> to expand or fold the 5 dramatic tones.</td>
+                </tr>
+                <tr>
+                  <td><strong>Exchange Vibe (<code>↔</code>)</strong><br><span class="dep-muted dep-text-xs">Sticky until set back to Off</span></td>
+                  <td><code>Off</code> (single reply)<br><code>Natural</code>, <code>Banter</code>, <code>Slow burn</code>, <code>Open up</code>, <code>Push back</code>, <code>Truce</code></td>
+                  <td>When set to <code>Off</code>, the narrator gives a single beat response. Picking any vibe asks for a responsive back-and-forth exchange tuned to that interpersonal dynamic (dry wit, subtext, vulnerability, pushback, or agreement). Stays active across consecutive dialogue turns until you tap <code>Off</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>In-Place Picker Strip Actions (<code>Mode ▾</code>)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Strip Action</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Ideas</strong> (empty box) / <strong>Expand</strong> (with draft)</td><td>When the input box is empty, <strong>Ideas</strong> asks the Story AI for 3 contextual next-move chips you can tap to populate the composer. When you have already typed a brief note (in any mode except <code>See</code>), the button becomes <strong>Expand</strong> and fleshes your short thought into richer prose right inside the box.</td></tr>
+                <tr><td><strong>Later</strong> (time skip)</td><td>Opens quick time-jump chips: <code>A little later</code>, <code>That evening</code>, <code>The next morning</code>, <code>A week later</code>, and <code>Custom…</code>. Inserts a <code>[Direction: Skip ahead to ….]</code> stage cue and lets the narrator establish the new scene.</td></tr>
+                <tr><td><strong>Try</strong> <span class="dep-guide-badge is-try">Hidden while inside a Try</span></td><td>Immediately branches your current story into an ephemeral RAM-only <strong>Try</strong> while carrying your current unsent draft along with you.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="dep-guide-note"><strong>Draft Privacy:</strong> On saved stories, unsent drafts auto-save locally every 400 ms so switching apps never loses your sentence. Inside a <strong>Try</strong>, drafts are never written to browser storage or disk.</div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 3: READING, EDITING & PASSAGE ACTIONS                -->
+        <!-- ============================================================ -->
+        <section id="reading-passages" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="reading" data-keywords="passage click action strip read paint bookmark edit try from here fork here delete versions swipe compare focused editor word count inline image gallery undo redo">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 03</span>
+              <h2>Passages, Versions &amp; Focused Editing</h2>
+            </div>
+            <span class="dep-chip">Reading &amp; Branches</span>
+          </div>
+          <p class="dep-guide-lead">Click or tap any passage in the story to select it and reveal its inline action strip. Tap the passage again to deselect and return to distraction-free reading. While a new passage is revealing (in <code>Sentences</code> or <code>Words</code> mode), <strong>short-tap</strong> it to reveal the rest immediately, or <strong>press and hold</strong> to pause the reveal until you let go.</p>
+
+          <h3>Passage Visual Types</h3>
+          <ul>
+            <li><strong>Narrator prose:</strong> Full book typography in your chosen font and scale, with subtle reveal animation (<code>Sentences</code>, <code>Words</code>, or <code>Instant</code>).</li>
+            <li><strong>Player turns (<code>&gt; You …</code>):</strong> Indented with a soft vertical rule so your actions and dialogue stand out cleanly when skimming back.</li>
+            <li><strong>Stage cues (<code>[Direction: …]</code> / legacy <code>[Story Event: …]</code>):</strong> Styled in a muted italic accent so directions and time skips don't interrupt the flow of story prose.</li>
+            <li><strong>Bookmarked passages:</strong> Marked with a small gold asterisk (<code>*</code>) beside the top-left corner of the passage.</li>
+          </ul>
+
+          <h3>Passage Action Strip (Click Any Passage)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Button</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Read</strong></td><td>Plays this exact passage aloud through the Read Aloud cast engine and opens the floating Voice Mini-Player.</td></tr>
+                <tr><td><strong>Paint</strong></td><td>Generates an inline scene illustration anchored to this specific passage (shown on narrator passages).</td></tr>
+                <tr><td><strong>Bookmark</strong> / <strong>Bookmarked *</strong></td><td>Toggles a saved bookmark on this passage. All bookmarks appear in <strong>Scene &amp; Chapters -&gt; Bookmarks</strong> for one-tap jumping.</td></tr>
+                <tr><td><strong>Edit</strong></td><td>Opens the full-height <strong>Focused Passage Editor</strong> overlay with live word count, <strong>Cancel</strong>, and <strong>Save</strong> (<kbd>Cmd/Ctrl+Enter</kbd>). Supports full Undo/Redo afterward.</td></tr>
+                <tr><td><strong>Try from here</strong></td><td>Starts an ephemeral RAM-only <strong>Try</strong> branched cleanly at this exact passage (truncating everything after it inside the Try without touching the saved story).</td></tr>
+                <tr><td><strong>Fork here</strong></td><td>Creates a new permanent saved story branched from this exact passage, preserving your Story Cards, memory blocks up to that point, and parent lineage.</td></tr>
+                <tr><td><strong>Delete</strong></td><td>Deletes this single passage after confirmation (<em>"Delete this passage? (You can Undo.)"</em>). Protected by the 30-step Undo button.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Version Swiping, Compare Modal &amp; Inline Art Controls</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>&lt; Version X of Y &gt;</code></td><td>Appears on the <strong>latest narrator passage</strong> whenever it has 2 or more retried takes. Step forward or back through every generated version (keyboard shortcut while reading: <kbd>[</kbd> / <kbd>]</kbd>). Shows the retry steering note if one was used.</td></tr>
+                <tr><td><strong>Compare</strong></td><td>Opens the <strong>Compare Versions</strong> modal showing all generated versions of that passage together so you can tap <strong>Use this</strong> to switch to another take (the active version shows disabled <strong>Current</strong>).</td></tr>
+                <tr><td>Inline image <code>+</code></td><td>Paints an additional image variant on the same passage (adding to its inline gallery).</td></tr>
+                <tr><td>Inline image <code>Repaint</code></td><td>Replaces the currently visible illustration on that passage with a fresh render.</td></tr>
+                <tr><td>Inline image <code>×</code></td><td>Deletes the currently visible image from the passage (and deletes the image file on disk for saved stories, or from RAM for Tries).</td></tr>
+                <tr><td>Tap image / <code>&lt;</code> <code>&gt;</code></td><td>Tapping any inline illustration opens the <strong>5× Zoom Lightbox</strong>. When a passage holds multiple images, <code>&lt;</code> and <code>&gt;</code> cycle through them inline.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 4: TRIES, FORKS & PRIVACY ARCHITECTURE               -->
+        <!-- ============================================================ -->
+        <section id="tries-forks" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="reading" data-keywords="try fork branch privacy ram memory ephemeral save as fork discard unfinished try share back parent original delete fork protectTries kv cache">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 04</span>
+              <h2>Tries, Forks &amp; Privacy Architecture</h2>
+            </div>
+            <span class="dep-chip">Reading &amp; Branches</span>
+          </div>
+          <p class="dep-guide-lead">Depart gives you two distinct ways to explore alternate paths: <strong>Tries</strong> (ephemeral, RAM-only, zero-trace experiments) and <strong>Forks</strong> (permanent branches saved to disk in your library tree).</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Active Try screenshot">
+              <img src="/assets/guide/08-try-and-menu.jpg" alt="Active Try showing the green Try bar with Save as fork and Discard buttons, and the TRY BRANCHES HERE divider" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Active Try:</strong> Green <code>Try</code> bar at the top with live turn count, <code>Save as fork</code>, and <code>Discard</code>, plus the <code>TRY BRANCHES HERE</code> divider marking exactly where the RAM branch diverges.</figcaption>
+          </figure>
+
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table is-3col">
+              <thead><tr><th>Feature</th><th>Try (Ephemeral)</th><th>Fork (Permanent)</th></tr></thead>
+              <tbody>
+                <tr><td>Where it lives</td><td>Strictly in host RAM (automatically reaped after idle TTL or on Discard / host restart).</td><td>Saved permanently as its own <code>.jsonl</code> story file on disk.</td></tr>
+                <tr><td>Disk writes while playing</td><td><strong>Zero.</strong> Server enforces a fail-closed <code>X-Depart-Try: 1</code> policy across all disk-mutating endpoints.</td><td>Normal atomic saves, backups, Story Card edits, and cross-device sync.</td></tr>
+                <tr><td>Story Cards &amp; Books</td><td>Story's own Story Cards copy lives in RAM; attached Shared Lore Books become <strong>read-only</strong> so nothing leaks to disk.</td><td>Gets its own Story Card book copy plus shared lore links.</td></tr>
+                <tr><td>Painted art &amp; voices</td><td>Images and temporary voice sessions stay in memory and vanish completely on Discard.</td><td>Saved normally to your account's media folder.</td></tr>
+                <tr><td>KV cache privacy</td><td>When <code>kcpp.protectTries</code> is enabled on KoboldCpp, Try turns never pollute or leave residue in saved-story prompt caches.</td><td>Uses standard KV cache warm-up and steady-window pinning.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Try &amp; Fork Controls</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Save as fork</strong> (Try bar)</td><td>Opens the <strong>Save Try as Fork</strong> modal where you pick a permanent title and click <strong>Save fork</strong>. If you edited shared Story Cards or Picture Cards during the Try, an optional checkbox appears — <strong>Also share Story Card / Picture Card edits back to library</strong> (voices remain specific to the fork).</td></tr>
+                <tr><td><strong>Discard</strong> (Try bar / Library)</td><td>Permanently wipes the RAM Try, its temporary images, and its temporary voice state, then returns you to the parent story with zero trace left behind.</td></tr>
+                <tr><td><strong>Unfinished Try</strong> banner</td><td>If you switch away from a Try without discarding it, returning to the parent story displays an amber banner with <strong>Open</strong> and <strong>Discard</strong> so you never lose track of an open branch.</td></tr>
+                <tr><td><strong>Back to original</strong> (More menu)</td><td>Shown whenever you are viewing a saved Fork. Jumps straight back to its parent story.</td></tr>
+                <tr><td><strong>Delete this fork</strong> (More menu)</td><td>Permanently deletes the active Fork (after confirmation) and returns you to its parent story.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 5: SCENE & CHAPTERS DRAWER & FIND IN STORY           -->
+        <!-- ============================================================ -->
+        <section id="scene-finder" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="reading" data-keywords="scene chapters drawer catch up recap now in scene facts cast nearby bookmarks find in story search cmd k filter my turns narrator newest oldest earlier later">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 05</span>
+              <h2>Scene &amp; Chapters Drawer &amp; Find in Story</h2>
+            </div>
+            <span class="dep-chip">Reading &amp; Branches</span>
+          </div>
+          <p class="dep-guide-lead">Return to a long story days later and get oriented in two seconds without spending a single LLM token — or search across hundreds of passages instantaneously.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Scene & Chapters drawer and Retry popover screenshot">
+              <img src="/assets/guide/03-scene-drawer.jpg" alt="Scene & Chapters docked drawer showing Catch-Up Recap, Now in Scene facts, Cast Nearby with character portraits, and the Retry popover menu" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Scene &amp; Chapters Drawer &amp; Retry Popover:</strong> Zero-cost story briefing on the right (Catch-Up Recap, live scene facts, nearby cast with portraits, bookmarks) alongside the resting dock's <code>^</code> passage options menu.</figcaption>
+          </figure>
+
+          <h3>Scene &amp; Chapters Drawer (Compass Button / <code>⋮</code> More / <kbd>Cmd/Ctrl+Shift+\</kbd>)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Section / Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Catch-Up Recap</strong></td><td>Displays your current Story Summary and total passage count instantly with zero AI calls (hidden automatically when a new story has no summary yet).</td></tr>
+                <tr><td><strong>Now in Scene</strong> + <strong>Edit facts</strong></td><td>Lists currently active World State Facts (locations, held items, conditions, promises, statuses) relevant to the current stretch. Click <strong>Edit facts</strong> to jump straight to <strong>Story Tools -&gt; Memory</strong>.</td></tr>
+                <tr><td><strong>Cast Nearby</strong> + <strong>All cards</strong></td><td>Automatically surfaces character Story Cards referenced in recent passages (<code>In scene</code> badge) as well as pinned <code>Always included</code> character cards (<code>Always</code> badge), with portraits. Click any character card to jump directly to its editor, or tap <strong>All cards</strong>.</td></tr>
+                <tr><td><strong>Bookmarks</strong></td><td>Lists every passage you bookmarked with a text preview. Click any bookmark to scroll straight to that passage (with a brief highlight flash), or click <code>×</code> to remove the bookmark.</td></tr>
+                <tr><td><strong>Chapters</strong></td><td>Auto-generated chapter index built from archived Memory blocks (title + passage range). Click any chapter to jump immediately to the start of that stretch.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Find in Story Overlay (<kbd>Cmd/Ctrl+K</kbd> or More Menu)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td>Search input</td><td>Instant substring filtering across story passages (stage cues like <code>[Direction: …]</code> are excluded from search noise). Press <kbd>Enter</kbd> to move focus straight to the first result card.</td></tr>
+                <tr><td>Scope chips: <code>All</code> / <code>My turns</code> / <code>Narrator</code></td><td>Restricts search results to all passages, only your actions/dialogue, or only narrator responses.</td></tr>
+                <tr><td>Sort chip: <code>Newest first</code> / <code>Oldest first</code></td><td>Flips result ordering between reverse-chronological (most recent first) and chronological (from the start of the story).</td></tr>
+                <tr><td><strong>Catch up</strong> header button</td><td>Located beside <strong>Close</strong> in the finder header. Opens an instant catch-up digest displaying <strong>Earlier memories</strong>, <strong>Your last turn</strong>, and <strong>Latest passage</strong> without leaving the overlay.</td></tr>
+                <tr><td>Result cards &amp; in-overlay reader (<code>&lt; Results</code>, <code>&lt; Earlier</code>, <code>Later &gt;</code>)</td><td>Clicking any result opens a full-passage reader right inside the overlay. Use <strong>&lt; Earlier</strong> and <strong>Later &gt;</strong> (or <kbd>←</kbd> / <kbd>→</kbd>) to read the adjacent passages before or after it, and <strong>&lt; Results</strong> (or <kbd>Escape</kbd>) to return to your search list.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 6: STORY TOOLS — PLOT TAB                            -->
+        <!-- ============================================================ -->
+        <section id="tools-plot" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story tools plot tab title essentials authors note depth story summary character setup player name appearance portrait self-contained isolate world rules generic import">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 06</span>
+              <h2>Story Tools — Plot Tab</h2>
+            </div>
+            <span class="dep-chip">Story Tools</span>
+          </div>
+          <p class="dep-guide-lead">The <strong>Plot</strong> tab controls the high-level facts, tone steering, summary, your protagonist's profile, and which World Rules govern the open story. Writing style, length, and narrator rules live on the <a class="dep-inline-link" href="#tools-ai">AI tab</a>.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Tools Plot tab screenshot">
+              <img src="/assets/guide/04-tools-plot.jpg" alt="Story Tools Plot tab showing Story title, Plot Essentials, Author's Note, Story Summary, and expanded Character & Story Setup" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Story Tools -&gt; Plot:</strong> Live story steering fields plus the collapsible <code>Character &amp; Story Setup</code> section for your character name, appearance/portrait, Author's Note depth, isolation, and World Rules.</figcaption>
+          </figure>
+
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Field / Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Story title</strong></td><td>Display name shown in the top header and Stories Library (does not break existing fork links when changed).</td></tr>
+                <tr><td><strong>Plot Essentials (always in context)</strong></td><td>Persistent core premise, setting rules, and protagonist truths injected into every turn prompt near the top of context so the AI never forgets them.</td></tr>
+                <tr><td><strong>Author's Note</strong></td><td>Short steering reminder injected dynamically near the end of recent story context (great for tone shifts, pacing cues, or temporary arc goals).</td></tr>
+                <tr><td><strong>Story Summary</strong></td><td>Rolling high-level overview of what has happened so far. Updated automatically by <strong>Memory &amp; Continuity</strong> or editable directly at any time (manual edits are preserved).</td></tr>
+                <tr><td><strong>Your character name</strong> <span class="dep-guide-badge">In Character &amp; Story Setup</span></td><td>The protagonist's name used in prompts, Story Card references, and Read Aloud player-voice casting.</td></tr>
+                <tr><td><strong>Your appearance &amp; portrait</strong> + <strong>Paint / Repaint</strong></td><td>Describes how your character looks for both narrator prose and Scene Painting. Clicking <strong>Paint</strong> (or <strong>Repaint</strong>) paints a portrait thumbnail that automatically feeds visual reference tags into standard scenes. Click the thumbnail to inspect it full-screen.</td></tr>
+                <tr><td><strong>Author's Note depth</strong> (<code>0–20</code>, default <code>4</code>)</td><td>How many passages back from the latest turn the Author's Note is injected. Lower values (<code>1–2</code>) steer strongly; higher values (<code>4–8</code>) nudge subtly.</td></tr>
+                <tr><td><strong>Self-contained story</strong> toggle</td><td>When checked, isolates this story so it uses <em>only</em> its own Story Cards and explicitly attached Shared Lore Books — ignoring any global or external voice/book sharing.</td></tr>
+                <tr><td><strong>Story World Rules</strong> (<code>Edit rules &amp; voices</code>, <code>Use generic</code>, <code>Import</code>)</td><td>Shows which World Pack or custom rule set is active on this story. Click <strong>Edit rules &amp; voices</strong> to customize archetypes, narrator voice, tone cues, and painter styles; click <strong>Import</strong> to copy rules from another story or saved pack; click <strong>Use generic</strong> to detach custom rules.</td></tr>
+                <tr><td><strong>Save Plot</strong></td><td>Commits all Plot edits atomically to the story header (or to RAM inside a Try) with conflict-safe version stamps.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 7: STORY TOOLS — CARDS, PICTURE CARDS & SHARED BOOKS -->
+        <!-- ============================================================ -->
+        <section id="tools-cards" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story cards tab search add card suggested shared lore books picture cards portrait repaint ai card writer draft refresh brief balanced detailed triggers fixed facts appearance personality how they talk scene notes hidden always included disabled speaking voice">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 07</span>
+              <h2>Story Tools — Cards, Portraits &amp; Picture Cards</h2>
+            </div>
+            <span class="dep-chip">Story Tools</span>
+          </div>
+          <p class="dep-guide-lead"><strong>Story Cards</strong> keep characters, locations, items, factions, and lore consistent across hundreds of turns without crowding the prompt — activating automatically whenever their trigger keywords appear in recent passages (or pinned via <em>Always included</em>).</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Tools Cards list screenshot">
+              <img src="/assets/guide/05-tools-cards.jpg" alt="Story Tools Cards tab showing search bar, + Card button, character and location Story Cards with portraits, and attached Shared Lore Books" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Story Tools -&gt; Cards (List View):</strong> Search across this story's cards and attached Shared Lore Books, check portrait thumbnails and badges (<code>Always</code>, <code>character</code>, <code>location</code>, <code>lore</code>), and manage Picture Cards or Recent voices.</figcaption>
+          </figure>
+
+          <h3>Cards List View</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Search Story Cards…</strong></td><td>Filters cards immediately by name, triggers, kind, or description across both this story's book and attached Shared Lore Books.</td></tr>
+                <tr><td><strong>+ Card</strong></td><td>Opens a blank Story Card editor (defaults to kind <code>character</code>).</td></tr>
+                <tr><td><strong>Suggested from this story</strong> <span class="dep-guide-badge">4+ passages</span></td><td>Automatically scans recent passages locally (zero LLM calls) for proper nouns mentioned 3+ times without an existing Story Card, surfacing <code>+ &lt;Name&gt; (&lt;count&gt;)</code> chips (with <code>×</code> to dismiss). Clicking a chip creates the card and launches the AI Story Card Writer to draft it.</td></tr>
+                <tr><td><strong>Shared Lore Books</strong></td><td>Attach reusable lorebooks (created in other stories or imported via <code>.json</code>) to <em>this story only</em>. Click <code>×</code> on a chip to detach. Inside a Try, the attach/detach control card is hidden while any already-attached shared books stay visible in read-only mode so nothing mutates disk.</td></tr>
+                <tr><td><strong>Recent voices</strong></td><td>Collapsible drawer showing characters who were automatically cast a temporary Read Aloud voice during play — lets you audition them or promote any recurring speaker into a permanent Story Card with one tap.</td></tr>
+                <tr><td><strong>Picture Cards</strong></td><td>Collapsible editor for reusable text-only painter prompt rules (<code>+ Picture Card</code>): set <strong>Name</strong>, <strong>Trigger words</strong>, <strong>Visual appearance for the painter</strong>, <strong>Optional detail hint</strong>, and the <strong>Named character (only when in scene)</strong> checkbox to keep props, outfits, or recurring characters visually consistent during Scene Painting without adding prose lore.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Card Editor screenshot">
+              <img src="/assets/guide/10-card-editor.jpg" alt="Open Story Card Editor for Mira Vance showing Character portrait with Repaint portrait button, AI Story Card Writer & Refresh disclosure, Name, Kind, Triggers, Core description, and Fixed facts" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Story Card Editor:</strong> Painted character portrait (automatically used as a visual reference in standard scenes), collapsible AI Story Card Writer &amp; Refresh, structured lore fields, and Character Speaking Voice Studio below.</figcaption>
+          </figure>
+
+          <h3>Story Card Editor Fields</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Field / Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Character portrait</strong> + <strong>Paint portrait</strong> / <strong>Repaint portrait</strong></td><td>Shown on saved cards. Paints a clean character portrait from the card's appearance and name. Standard scene painting automatically detects characters in the scene and passes their saved portraits as visual reference tags (no manual file uploads required).</td></tr>
+                <tr><td><strong>AI Story Card Writer &amp; Refresh</strong></td><td>Collapsible assistant with depth selector (<code>Brief</code>, <code>Balanced</code>, <code>Detailed</code>), optional guidance input (e.g. <em>"relationships, secrets"</em>), <strong>Draft from story</strong> (writes a full structured card from what happened in the story), and <strong>Refresh card</strong> (updates an existing card with new story events). Previews the draft with <strong>Accept</strong>, <strong>Try again</strong>, and <strong>Discard</strong>.</td></tr>
+                <tr><td><strong>Name</strong> &amp; <strong>Kind</strong></td><td>Card title and category: <code>character</code>, <code>location</code>, <code>item</code>, <code>faction</code>, <code>race</code>, <code>class</code>, <code>lore</code>, or <code>other</code>.</td></tr>
+                <tr><td><strong>Triggers (comma-separated)</strong></td><td>Keywords that activate this card when mentioned in recent passages (defaults to the card's Name if left blank).</td></tr>
+                <tr><td><strong>Core description</strong></td><td>Main biography or lore summary injected into context when triggered.</td></tr>
+                <tr><td><strong>Fixed facts</strong></td><td>Canonical unchanging facts (e.g. scars, titles, family ties, carried artifacts) kept crisp and unmistakable.</td></tr>
+                <tr><td><strong>Appearance (used in story &amp; pictures)</strong></td><td>Physical looks, clothing, and visual traits fed into both narrative context and Scene Painting prompts.</td></tr>
+                <tr><td><strong>Personality &amp; motives</strong> &amp; <strong>How they talk</strong></td><td>Guides characterization, cadence, dialect, and dialogue style.</td></tr>
+                <tr><td><strong>Speaking voice</strong> <span class="dep-guide-badge">Saved character cards</span></td><td>Mounts the full <a class="dep-inline-link" href="#voices-studio">Voice Studio</a> editor directly inside any saved, named, non-read-only <code>character</code> card.</td></tr>
+                <tr><td><strong>Scene notes (one bullet per line)</strong></td><td>Ongoing situational notes or evolving relationships formatted as compact bullets.</td></tr>
+                <tr><td><strong>Hidden from AI (author notes)</strong></td><td>Private scratchpad strictly for you — never sent to the Story AI, Read Aloud, or Scene Painter.</td></tr>
+                <tr><td><strong>Always included</strong> / <strong>Disabled</strong></td><td><strong>Always included</strong> pins the card into every turn regardless of triggers; <strong>Disabled</strong> keeps the card saved without ever injecting it.</td></tr>
+                <tr><td><strong>Delete</strong> &amp; <strong>Save card</strong></td><td>Permanently removes the card (with confirmation) or saves changes atomically to the book.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 8: STORY TOOLS — MEMORY & CONTINUITY TAB             -->
+        <!-- ============================================================ -->
+        <section id="tools-memory" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story tools memory continuity tab story window full 32k standard 20k short 15k catch up memories update summary rebuild world state facts pin fact location holder condition mood relationship knowledge belief unaware goal promise status topic edit reset hide steady window kv cache 4k buffer stable cards memory bank">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 08</span>
+              <h2>Story Tools — Memory &amp; Continuity Tab</h2>
+            </div>
+            <span class="dep-chip">Story Tools</span>
+          </div>
+          <p class="dep-guide-lead">Depart's structured Continuity engine automatically compresses older stretches into <strong>Memory Bank</strong> chapters, tracks exact <strong>World State Facts</strong> (including who knows what secret!), and pins your prompt prefix so local KV caches stay blazing fast.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Tools Memory tab screenshot">
+              <img src="/assets/guide/06-tools-memory.jpg" alt="Story Tools Memory tab showing Story Window presets, Memory & Continuity actions, World State Facts with Edit, Reset, and Hide controls, and Memory toggles" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Story Tools -&gt; Memory:</strong> Context budget presets, one-click continuity workers, editable pinned &amp; automatic World State Facts, and prompt stability toggles.</figcaption>
+          </figure>
+
+          <h3>Story Window &amp; Continuity Controls</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Story Window</strong>: <code>Full (32k)</code> / <code>Standard (20k)</code> / <code>Short (15k)</code></td><td>Sets the target prompt context budget (automatically clamped to your active model's actual context size). Lower presets respond faster on tighter hardware; <code>Full (32k)</code> keeps more verbatim recent passages before archiving.</td></tr>
+                <tr><td><strong>Catch up memories</strong></td><td>Runs the continuity worker immediately on any unsummarized older passage blocks (shows pending block count when behind).</td></tr>
+                <tr><td><strong>Update summary</strong></td><td>Rebuilds the high-level <strong>Story Summary</strong> from your archived Memory Bank blocks and recent turns.</td></tr>
+                <tr><td><strong>Rebuild</strong> (red)</td><td>Clears automatically generated memory blocks and re-extracts the story's memory bank from scratch (preserves manually pinned facts). Useful after major earlier edits.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>World State Facts (11 Tracked Fields)</h3>
+          <p>World State Facts stop classic AI amnesia — tracking exact injuries, who holds an item, promises made, and <strong>epistemic privacy</strong> (who knows a secret versus who still believes a cover story or remains unaware).</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control / Field</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>+ Pin fact</strong></td><td>Manually adds a pinned fact that persists until you edit or reset it. Choose Subject, Field, optional Topic, and Value.</td></tr>
+                <tr><td>All 11 Fact Fields</td><td><code>location</code>, <code>holder</code> (object &rarr; who holds it), <code>condition</code> (exact injury/state), <code>mood</code>, <code>relationship</code> (use <code>Name A / Name B</code>), <code>knowledge</code>, <code>belief</code>, <code>unaware</code>, <code>goal</code>, <code>promise</code>, and <code>status</code>.</td></tr>
+                <tr><td><strong>Topic</strong> (for <code>knowledge</code> / <code>belief</code> / <code>unaware</code>)</td><td>Required short topic keyword (e.g. <code>tide-key</code> or <code>ambush</code>) so when a character later learns the truth, a <code>knowledge</code> fact cleanly replaces their earlier <code>belief</code> or <code>unaware</code> row on that topic.</td></tr>
+                <tr><td><strong>Edit</strong> / <strong>Reset</strong> / <strong>Hide</strong></td><td><strong>Edit</strong> lets you adjust any fact's value (turning it into a manual override). Pinned/manual facts show <strong>Reset</strong> (removes the pin/override); automatic memory-derived facts show <strong>Hide</strong> (suppresses that automatic fact without editing past prose).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Memory &amp; Prompt Stability Toggles + Memory Bank</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Toggle / Section</th><th>Default &amp; Effect</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Memory system</strong></td><td><strong>On.</strong> Enables automatic background archiving of older passages into Memory Bank blocks and World State Facts.</td></tr>
+                <tr><td><strong>Steady window (KV cache pinning)</strong></td><td><strong>On.</strong> Holds the older prompt prefix steady across consecutive turns instead of shifting by 1 message every turn — dramatically speeding up local prompt processing by reusing KoboldCpp's KV cache.</td></tr>
+                <tr><td><strong>4K extra story buffer (32k+ models)</strong></td><td><strong>On.</strong> Adds an extra 4,096-token verbatim buffer before archiving when running models with 32k+ context.</td></tr>
+                <tr><td><strong>Place Story Cards near the scene</strong></td><td><strong>On.</strong> Keeps triggered Story Cards in a stable slot close to the active scene so models pay sharper attention to character details while maintaining KV cache reuse.</td></tr>
+                <tr><td><strong>Memory Bank (N)</strong> + <strong>Edit</strong></td><td>Lists the 12 most recent archived memory blocks (chapter title, passage range, <code>edited</code> or <code>outdated</code> flags). Click <strong>Edit</strong> on any block to rewrite its summary directly.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 9: STORY TOOLS — AI, APPEARANCE & UPDATES TAB        -->
+        <!-- ============================================================ -->
+        <section id="tools-ai" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story tools ai tab story model switch qwen4 profile native moderate official chatml read aloud settings scene painting standard direct cinematic painterly dark fantasy anime steps style length focused balanced creative auto short medium long appearance theme default dark grimoire chronicle light font book serif sans mono text size reveal sentences words instant keep screen awake auto sync skip thinking tags fresh phrasing guard narrator rules reset defaults updates github daily auto check patch notes local ai setup">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 09</span>
+              <h2>Story Tools — AI, Appearance &amp; Updates Tab</h2>
+            </div>
+            <span class="dep-chip">Story Tools</span>
+          </div>
+          <p class="dep-guide-lead">Everything controlling your active AI models, sampling personality, reply length, Read Aloud automation, Scene Painting quality, reading themes, narrator instructions, and opt-in GitHub updates lives on the <strong>AI</strong> tab.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Tools AI tab screenshot">
+              <img src="/assets/guide/07-tools-ai.jpg" alt="Story Tools AI tab showing Story Model switcher, Read aloud collapsible drawer, Scene Painting model and style/step presets, Style & Length controls, and Reading & Appearance" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Story Tools -&gt; AI:</strong> Active Story Model switcher and capability readout, Read Aloud settings, Scene Painting models/styles/steps, Style &amp; Length presets, and Reading &amp; Appearance below.</figcaption>
+          </figure>
+
+          <h3>Story Model &amp; Qwen4 Profiles</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Setup</strong> <span class="dep-guide-badge is-admin">Host admin</span> / <strong>Refresh</strong></td><td><strong>Setup</strong> opens the in-app Local AI Setup modal (switch backend, port, or models folder, or open <a class="dep-inline-link" href="/help#setup">Guided Setup</a>). <strong>Refresh</strong> rescans local models and live backend status.</td></tr>
+                <tr><td>Model chips</td><td>Host admins can click any discovered <code>.gguf</code> (on KoboldCpp) or loaded model to switch live without leaving the browser. Non-admin Gate members see the active model name in read-only mode.</td></tr>
+                <tr><td>Capability readout</td><td>Displays detected prompt format (e.g. <code>Gemma 4</code>, <code>Qwen4</code>, <code>ChatML</code>), whether <code>KV cache borrow</code> is enabled, and live context size (e.g. <code>32k ctx</code>).</td></tr>
+                <tr><td><strong>Qwen4 prompt &amp; sampling profile</strong> <span class="dep-guide-badge">Shown for Qwen4 models</span></td><td>Chooses between <code>Native (auto)</code>, <code>Native + Moderate samplers</code>, <code>Native + Official samplers</code>, and <code>Standard ChatML</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Read Aloud Settings (Collapsible Drawer)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>New replies on this device</strong></td><td>Per-device auto-read mode: <code>Off</code> (manual tap only), <code>Narration and characters</code> (full cast), <code>Dialogue only</code> (spoken lines only), or <code>Narrator only</code>.</td></tr>
+                <tr><td><strong>Hear your voice</strong> + <strong>Stop</strong></td><td>Previews the voice cast for your protagonist (when configured on the story).</td></tr>
+                <tr><td><strong>Forget temporary audio after this many silent turns</strong> (<code>1–1000</code>, default <code>10</code>)</td><td>Controls how many silent turns temporary/auto-cast audio stays cached on the host before being forgotten. Saved per story; discarded immediately when a Try is discarded.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Scene Painting Settings</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Standard image model</strong> &amp; <strong>Refresh</strong></td><td>Selects which local image model paints standard scenes and portraits (defaults to <code>Auto (default)</code>). Click <strong>Refresh</strong> after adding models or starting an image server.</td></tr>
+                <tr><td><strong>Direct image model</strong> <span class="dep-guide-badge">When configured</span></td><td>Optional model used when you toggle <code>NSFW: On</code> inside <code>See</code> mode.</td></tr>
+                <tr><td>Visual Style chips</td><td><code>Cinematic</code> (default), <code>Painterly</code>, <code>Dark fantasy</code>, or <code>Anime</code>.</td></tr>
+                <tr><td>Quality / Steps chips</td><td><code>Auto steps</code> (lets the model pick its native step count), <code>Fast (8)</code>, <code>Detailed (9)</code>, or <code>High (20)</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Style &amp; Length</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>Options &amp; Exact Behavior</th></tr></thead>
+              <tbody>
+                <tr><td>Sampler Style</td><td><strong>Focused</strong> (temp 0.75, tighter consistency), <strong>Balanced</strong> (temp 0.90, default all-rounder), or <strong>Creative</strong> (temp 1.0 + XTC, freer prose &amp; surprises).</td></tr>
+                <tr><td>Reply Length</td><td><strong>Auto</strong> (adaptive: quick banter stays snappy, big turns expand naturally; ~80–160 words), <strong>Short</strong> (1 concise paragraph, ~40–80 words), <strong>Medium</strong> (1–2 paragraphs, ~90–170 words), or <strong>Long</strong> (2–4 rich paragraphs, ~180–340 words).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Reading &amp; Appearance</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>Options &amp; Effect</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Theme</strong></td><td><strong>Default</strong> (Midnight Ink &amp; Burnished Gold), <strong>Dark</strong> (Deep Slate &amp; Teal), <strong>Grimoire</strong> (Candlelit Plum &amp; Amber), <strong>Chronicle</strong> (Warm Sepia Parchment), <strong>Light</strong> (Crisp Paper), or <strong>Auto</strong> (follows OS dark/light preference).</td></tr>
+                <tr><td><strong>Font</strong></td><td><strong>Book</strong> (editorial serif), <strong>Serif</strong> (classic literary serif), <strong>Sans</strong> (clean system UI sans), or <strong>Mono</strong> (typewriter monospace).</td></tr>
+                <tr><td><strong>Text size</strong> slider</td><td>Scales story typography smoothly from <code>85%</code> to <code>150%</code> in <code>5%</code> increments.</td></tr>
+                <tr><td><strong>Text reveal</strong></td><td><strong>Sentences</strong> (smooth sentence-by-sentence cadence), <strong>Words</strong> (flowing word cadence), or <strong>Instant</strong> (prints tokens immediately as streamed).</td></tr>
+                <tr><td><strong>Keep screen awake while writing</strong></td><td><strong>On by default.</strong> Uses the browser Wake Lock API during active turns and Read Aloud so phones/tablets don't dim mid-passage.</td></tr>
+                <tr><td><strong>Auto-sync between devices</strong></td><td><strong>On by default.</strong> Keeps open stories, settings, and Story Cards live-synced across phones, tablets, and desktop tabs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Prompt Guards, Narrator Rules &amp; Updates</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Skip thinking tags</strong></td><td><strong>On by default.</strong> Suppresses and strips hidden chain-of-thought (<code>&lt;think&gt;…&lt;/think&gt;</code>) blocks from reasoning models so only clean story prose enters the page.</td></tr>
+                <tr><td><strong>Fresh phrasing guard</strong></td><td><strong>On by default.</strong> Automatically tracks recently overused idioms or gestures in your story and gently nudges the narrator to pick fresh wording.</td></tr>
+                <tr><td><strong>Narrator Rules</strong> + <strong>Reset defaults</strong> + <strong>Save rules</strong></td><td>Full editor for Depart's core second-person present-tense narrator instructions. Edit freely to customize POV, tense, or style, click <strong>Save rules</strong>, or restore Depart's built-in defaults anytime with <strong>Reset defaults</strong>.</td></tr>
+                <tr><td><strong>Updates</strong> <span class="dep-guide-badge is-admin">Host admin</span></td><td><strong>Offline by default</strong> — Depart makes zero outbound network requests unless you click <strong>Update Depart</strong> (or <strong>Review update</strong>) to fetch release patch notes from GitHub, or manually opt in to <strong>Check GitHub for updates automatically (daily)</strong>. Updates always show full patch notes for your approval before installing and verify release integrity automatically.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 10: READ ALOUD, VOICE MINI-PLAYER & VOICE STUDIO     -->
+        <!-- ============================================================ -->
+        <section id="voices-studio" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="media" data-keywords="read aloud voice mini player speed 1x 1.1x 1.25x 0.9x pause resume skip fix voice stop voice studio describe voice say their name like pronunciation make a voice regenerate listen keep clear reset recent voices custom cloned wav">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 10</span>
+              <h2>Read Aloud, Voice Mini-Player &amp; Voice Studio</h2>
+            </div>
+            <span class="dep-chip">Voices &amp; Art</span>
+          </div>
+          <p class="dep-guide-lead">Depart automatically separates narration from spoken dialogue, assigns consistent voices to each character, and plays lines seamlessly through a low-latency WebAudio queue. Need to connect Kokoro-FastAPI, Qwen3-TTS, or train a custom cloned WAV voice? See the <a class="dep-inline-link" href="/help#voices">Voice Setup &amp; Cloning Guide</a>.</p>
+
+          <h3>Floating Voice Mini-Player (Docked Above Composer)</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td>Pulsing dot, Speaker &amp; Progress</td><td>Shows who is currently speaking (e.g., <code>Narrator</code> or <code>Mira Vance</code>) and your position in the passage queue (e.g., <code>2/3</code>).</td></tr>
+                <tr><td>Speed button (<code>1×</code>)</td><td>Cycles playback speed through <code>1× &rarr; 1.1× &rarr; 1.25× &rarr; 0.9× &rarr; 1×</code> and remembers your preferred speed automatically.</td></tr>
+                <tr><td><strong>Pause</strong> / <strong>Resume</strong></td><td>Suspends or resumes the WebAudio playback clock cleanly mid-sentence. Keyboard shortcut while reading: <kbd>Space</kbd>.</td></tr>
+                <tr><td><strong>Skip</strong></td><td>Jumps immediately to the next spoken line or speaker segment in the current passage (hidden on single-part passages and on the final segment).</td></tr>
+                <tr><td><strong>Fix voice</strong></td><td>Hidden when the <code>Narrator</code> is speaking. Otherwise routes straight to the right voice editor: opens <strong>Story Tools -&gt; AI -&gt; Read aloud</strong> for your protagonist, opens the character's Story Card <strong>Speaking voice</strong> section if a card exists, or opens <strong>Story Tools -&gt; Cards -&gt; Recent voices</strong> for auto-cast speakers without a card yet.</td></tr>
+                <tr><td><code>×</code> (Stop)</td><td>Stops playback, clears the current queue, and dismisses the mini-player.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Character Speaking Voice Studio (Inside Any Saved Character Card)</h3>
+          <p>Open <strong>Story Tools -&gt; Cards</strong>, select any saved <code>character</code> card with a name, and expand <strong>Speaking voice</strong>:</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Describe the voice</strong></td><td>Natural-language direction describing accent, age, pitch, texture, and energy (e.g. <em>"A soft northern lilt, quick and slightly breathy"</em>).</td></tr>
+                <tr><td><strong>Say their name like</strong></td><td>Optional phonetic spelling (up to 60 characters) so unusual fantasy or sci-fi names are pronounced properly whenever spoken aloud.</td></tr>
+                <tr><td><strong>Make a voice</strong> / <strong>Stop</strong></td><td>Generates a voice audition on your local TTS backend using your description (and any active World Pack voice archetypes). <strong>Stop</strong> appears while any sample is playing.</td></tr>
+                <tr><td>Unsaved audition bar (<code>Audition ready · unsaved</code>)</td><td>Appears right after generating a sample with three buttons: <strong>Save to this card</strong> (labeled <strong>Save in this Try</strong> inside a Try), <strong>Listen again</strong>, and <strong>Try another</strong>.</td></tr>
+                <tr><td><strong>Listen to saved</strong> / <strong>Listen to current</strong></td><td>Replays the voice currently saved on this card — or, if the character only has a temporary/preset voice so far, plays that current voice.</td></tr>
+                <tr><td><strong>Use current voice</strong> / <strong>Recreate voice</strong></td><td><strong>Use current voice</strong> promotes an auto-cast temporary voice straight onto this card without regenerating. <strong>Recreate voice</strong> rebuilds the audio from remembered voice settings if the recording was previously removed.</td></tr>
+                <tr><td><strong>Hear &lt;preset&gt;</strong></td><td>Shown for each installed reference voice preset so you can audition and attach custom or built-in presets directly.</td></tr>
+                <tr><td><strong>Remove voice</strong> / <strong>Forget voice details</strong></td><td><strong>Remove voice</strong> deletes the saved voice recording while remembering your written description; <strong>Forget voice details</strong> clears the saved voice and all remembered voice settings completely.</td></tr>
+                <tr><td><strong>Custom voice guide</strong> link</td><td>Jumps straight to <a class="dep-inline-link" href="/help#voices">/help#voices</a> for custom cloned reference WAV preparation (24 kHz mono WAV + <code>references.json</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 11: SCENE PAINTING & 5× ZOOM LIGHTBOX                -->
+        <!-- ============================================================ -->
+        <section id="painting-lightbox" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="media" data-keywords="scene painting see mode paint portrait picture cards lightbox zoom 5x pinch double tap pan gallery arrows keyboard nsfw direct standard reference">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 11</span>
+              <h2>Scene Painting &amp; 5× Zoom Lightbox</h2>
+            </div>
+            <span class="dep-chip">Voices &amp; Art</span>
+          </div>
+          <p class="dep-guide-lead">Illustrate moments inline using your local image generator (<code>mflux</code> on Apple Silicon, KoboldCpp <code>--sdmodel</code>, Forge / Automatic1111 / SD.Next, or a local OpenAI Images server). Setup walkthrough: <a class="dep-inline-link" href="/help?step=painting#setup">Step 3 in Guided Setup</a>.</p>
+
+          <h3>Four Ways to Paint</h3>
+          <ul>
+            <li><strong>See mode in Composer:</strong> Open the composer, pick <strong>See</strong>, optionally add framing or mood notes (or leave blank to illustrate the latest scene), toggle <strong>NSFW: Off / On</strong> if you want direct prompt routing to your Direct image model, and tap <strong>Paint</strong>.</li>
+            <li><strong>Passage action strip:</strong> Click any narrator passage and tap <strong>Paint</strong> to anchor an illustration to that specific moment.</li>
+            <li><strong>Inline gallery controls:</strong> Tap <strong>+</strong> to add another angle/variant to an illustrated passage, or <strong>Repaint</strong> to regenerate the active image.</li>
+            <li><strong>Portraits &amp; Picture Cards:</strong> Paint your protagonist's portrait under <strong>Plot -&gt; Character &amp; Story Setup</strong> or any character's portrait inside their <strong>Story Card</strong> (saved portraits automatically feed visual reference tags into standard scenes). Use <strong>Cards -&gt; Picture Cards</strong> for reusable text-only visual rules for props, outfits, or characters.</li>
+          </ul>
+
+          <h3>Full-Screen 5× Zoom Lightbox Controls</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control / Gesture</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>−</code> / <code>+</code> buttons</td><td>Zooms out or in smoothly between <code>100%</code> and <code>500%</code> (<code>1×</code> to <code>5×</code>).</td></tr>
+                <tr><td>Zoom readout (<code>100%</code>–<code>500%</code>) &amp; <code>1:1</code> button</td><td>The percentage badge displays your current magnification; tap the adjacent <strong>1:1</strong> button to reset zoom and pan cleanly back to fit-to-screen.</td></tr>
+                <tr><td><code>‹</code> / <code>›</code> arrows (or <kbd>←</kbd> / <kbd>→</kbd>)</td><td>Cycles across all images in the story or passage gallery without leaving the lightbox.</td></tr>
+                <tr><td>Mouse wheel / Pinch / Double-tap / Drag</td><td>Scroll wheel or two-finger pinch zooms smoothly (anchored around image center); double-click or double-tap toggles between <code>1×</code> and <code>2.5×</code>; drag pans around zoomed artwork.</td></tr>
+                <tr><td><strong>Close</strong> (or <kbd>Escape</kbd>)</td><td>Dismisses the lightbox and restores focus cleanly to the story. Clicking the dark backdrop intentionally does <em>not</em> dismiss the lightbox so panning near image edges never closes your art by accident.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 12: LIBRARY, NEW STORY, WORLD PACKS & IMPORTER       -->
+        <!-- ============================================================ -->
+        <section id="library-packs" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="library" data-keywords="stories library fork tree search new story scenarios packs world rules voice archetypes subtypes traits vtl anchor narrator tone directors dramatic cues painter rules export import worldpack jsonl json png character card">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 12</span>
+              <h2>Stories Library, New Story, World Packs &amp; Importer</h2>
+            </div>
+            <span class="dep-chip">Library &amp; Packs</span>
+          </div>
+          <p class="dep-guide-lead">Organize entire worlds, branch histories, reusable voice &amp; visual rulebooks, and imported stories or lorebooks from the <strong>Stories</strong> sheet.</p>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Stories Library and Grouped Fork Tree screenshot">
+              <img src="/assets/guide/09-library-forks.jpg" alt="Stories Library showing full-text search, active Try card, parent story with expanded Grouped Fork Tree, and New/Packs/Import header buttons" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Stories Library:</strong> Live title &amp; full-text search, active RAM Try cards at the top, and Grouped Fork Trees nesting child branches under their original story.</figcaption>
+          </figure>
+
+          <h3>Stories Library Controls</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Search titles or story text…</strong></td><td>Filters story titles immediately and runs full-text search across every passage on disk, displaying matching snippets so you can jump back to any remembered scene.</td></tr>
+                <tr><td>Active Try cards (top, green title)</td><td>Lists any live RAM Tries on the host with <strong>Open</strong> and <strong>Discard</strong> buttons.</td></tr>
+                <tr><td>Grouped Fork Tree (<code>+ N forks</code> / <code>- N forks</code>)</td><td>Groups saved forks hierarchically beneath their parent story (tracked via <code>parentIntegrity</code> so renaming never breaks the tree). Click the fork count chip to expand or collapse branches.</td></tr>
+                <tr><td><strong>Rename</strong> / <strong>Delete</strong></td><td>Renames a story's display title or permanently deletes it (with confirmation). Disabled while inside a Try so disk files cannot be mutated.</td></tr>
+                <tr><td>Header buttons: <strong>New</strong>, <strong>Packs</strong>, <strong>Import</strong>, <strong>Close</strong></td><td><strong>New</strong> starts a story; <strong>Packs</strong> opens the World Rules &amp; Voice Archetypes manager; <strong>Import</strong> opens the native file importer.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>New Story View</h3>
+          <p>Create a fresh adventure by choosing a <strong>Story title</strong>, <strong>Your character name</strong>, optional <strong>World Rules</strong> (copy from a saved World Pack or an existing story, with a shortcut to <strong>Manage packs</strong>), and picking <strong>Write your own</strong>, one of <strong>6 built-in starter scenarios</strong>, or a scenario bundled in your saved World Packs — then customize <strong>Plot Essentials</strong> and the <strong>Opening passage</strong> before launching. New stories start self-contained by default (you can adjust isolation anytime under <strong>Story Tools -&gt; Plot -&gt; Character &amp; Story Setup</strong>).</p>
+
+          <h3>World Rules &amp; Voice Archetypes Manager (<code>Packs</code>)</h3>
+          <p>World Packs bundle reusable voice casting rules, narrator voices, starter scenarios, starter Story Cards, dialogue tone cues, and painting presets into portable <code>.worldpack.json</code> files — editable visually with zero raw JSON editing:</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Overview / Sub-Editor</th><th>What you can configure</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Pack Overview &amp; Saved Local World Packs</strong></td><td><strong>Pack name</strong>, <strong>Allow default voice presets</strong> toggle, <strong>Enable voice archetypes</strong> toggle, <strong>Default regional accent</strong>, <strong>Narrator voice</strong> (Default, Preset, or Custom with 7 voice traits, custom instruction, regional anchor + blend <code>0–1</code>, and deterministic seed), plus the <strong>Saved Local World Packs</strong> list to <strong>Load</strong> or <strong>Delete</strong> packs.</td></tr>
+                <tr><td><strong>1. Archetypes &amp; Subtypes</strong></td><td>Define character archetypes by noun regex (e.g. <code>\bdwarf\b</code>) and one or more subtypes with all 7 voice traits (<code>accent</code>, <code>age</code>, <code>register</code>, <code>pitch</code>, <code>texture</code>, <code>pace</code>, <code>tone</code>), vocal tract length scale (<code>0.80–1.25</code>), regional/storybook anchor + blend, and live <strong>Audition</strong> playback.</td></tr>
+                <tr><td><strong>2. Starter Scenarios</strong></td><td>Bundle custom playable starting scenarios (<strong>Title</strong>, <strong>Genre</strong>, <strong>Short blurb</strong>, <strong>Plot Essentials</strong> with <code>{name}</code> placeholder, and <strong>Opening passage</strong> with <code>{name}</code> placeholder) that appear automatically in <strong>New Story</strong>.</td></tr>
+                <tr><td><strong>3. Starter Cards</strong> + <strong>Capture story's cards</strong></td><td>Pre-populate recurring characters, locations, or factions whenever a new story uses this pack, or click <strong>Capture story's cards</strong> to pull cards straight from your open story into the pack.</td></tr>
+                <tr><td><strong>4. Tone Directors &amp; Dramatic Cues</strong></td><td>Customize how Read Aloud directs emotional lines and maps character roles to vocal cues.</td></tr>
+                <tr><td><strong>5. Painter Rules</strong></td><td>Configure world-specific painting automation: <strong>Local character LoRAs file</strong> (<code>mflux</code> only), <strong>Subject noun</strong>, <strong>Reference similarity note</strong>, regex <strong>Visual Detail Triggers</strong>, regex <strong>Prompt Rewrites</strong>, <strong>Pose States &amp; Edit Passes</strong> (<code>mflux</code> only), and <strong>Advanced Scene Patterns</strong>.</td></tr>
+                <tr><td><strong>Import / Export JSON / Save to story / Save as pack</strong></td><td>Share packs as portable <code>.worldpack.json</code> files. Inside a Try, <strong>Save to story</strong> updates only the RAM Try while disk-writing buttons (<strong>Save as pack</strong>, <strong>Export JSON</strong>, and pack <strong>Delete</strong>) are hidden.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Native Importer (<code>Import</code>)</h3>
+          <ul>
+            <li><strong>Story transcripts (<code>.jsonl</code>):</strong> Imports Depart or SillyTavern-compatible JSONL chat logs into the selected character/narrator folder with automatic conflict-safe numbering so existing stories are never accidentally overwritten.</li>
+            <li><strong>Lorebooks (<code>.json</code>):</strong> Imports standard world-info JSON lorebooks as reusable <strong>Shared Lore Books</strong> you can attach to any story.</li>
+            <li><strong>Character cards (<code>.png</code>):</strong> Parses embedded V2 (<code>chara</code>) and V3 (<code>ccv3</code>) PNG character cards into playable character/narrator profiles under <code>characters/</code>.</li>
+          </ul>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 13: MORE MENU, EXPORT, DIAGNOSTICS & SYNC            -->
+        <!-- ============================================================ -->
+        <section id="more-sync-debug" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="library" data-keywords="more menu share export txt try warning debug status diagnostics scrubbed privacy telemetry about reload app cross device sync sse broadcastchannel">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 13</span>
+              <h2>More Menu, Export, Diagnostics &amp; Cross-Device Sync</h2>
+            </div>
+            <span class="dep-chip">Library &amp; Packs</span>
+          </div>
+          <p class="dep-guide-lead">Tap the <code>⋮</code> button in the top-right header for quick session tools, plain-text story export, privacy-scrubbed diagnostics, account controls, and links to Help.</p>
+
+          <h3>Every Item in the More (<code>⋮</code>) Menu</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Menu Item</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>New story</strong></td><td>Opens the New Story creation view (disabled while inside a Try).</td></tr>
+                <tr><td><strong>Start a Try</strong></td><td>Branches the open story at its latest passage into an ephemeral RAM-only Try (hidden while already inside a Try).</td></tr>
+                <tr><td><strong>Fork story here</strong></td><td>Creates a permanent saved Fork from the latest passage (hidden while inside a Try — use <strong>Save as fork</strong> on the Try bar instead).</td></tr>
+                <tr><td><strong>Back to original</strong> / <strong>Delete this fork</strong></td><td>Shown only while viewing a saved Fork: returns to the parent story or deletes the fork permanently.</td></tr>
+                <tr><td><strong>Scene &amp; Chapters</strong></td><td>Opens the Scene &amp; Chapters drawer (same as the compass header button; also the main entry point on narrow phones <code>&lt;480px</code>).</td></tr>
+                <tr><td><strong>Read last passage</strong></td><td>Starts Read Aloud on the newest passage (same as the speaker header button).</td></tr>
+                <tr><td><strong>Find in story…</strong></td><td>Opens the full-story search &amp; catch-up overlay (<kbd>Cmd/Ctrl+K</kbd>).</td></tr>
+                <tr><td><strong>Share / Export .txt</strong></td><td>Opens a clean plain-text transcript modal with <strong>Copy text</strong>, <strong>Download .txt</strong>, and a native <strong>Share…</strong> button on browsers supporting Web Share. Inside a Try, displays an explicit privacy reminder before you intentionally export or copy anything off the device.</td></tr>
+                <tr><td><strong>Debug &amp; Status</strong></td><td>Opens the <strong>Scrubbed Diagnostics</strong> modal probing live host endpoints (<code>/health</code>, <code>/paint/ping</code>, <code>/__gate/status</code>), viewport metrics, and a fixed-code event log with one-click copy. <strong>Privacy guarantee:</strong> never records or exposes story prose, prompts, drafts, character names, story titles, or filenames.</td></tr>
+                <tr><td>Account badge, <strong>Sign-in &amp; security</strong>, <strong>Sign out</strong> <span class="dep-guide-badge">When Gate is enabled</span></td><td><strong>Sign-in &amp; security</strong> (links to <code>/__gate/settings</code>) and <strong>Sign out</strong> appear whenever Depart Gate is active; the <code>Signed in as &lt;username&gt;</code> badge appears when multiple Gate accounts exist on the host.</td></tr>
+                <tr><td><strong>User Guide</strong> &amp; <strong>Setup &amp; Help</strong></td><td>Opens this complete searchable manual (<code>/guide</code>) or the lightweight Guided Setup &amp; FAQ page (<code>/help</code>).</td></tr>
+                <tr><td><strong>About Depart</strong></td><td>Opens the About modal (version, highlights, links to <code>/about</code>, <code>/guide</code>, and <code>/help</code>).</td></tr>
+                <tr><td><strong>Reload app</strong></td><td>Cancels background requests and forces a clean cache-busted reconnect (useful after host updates or network handoffs).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>How Cross-Device Sync Works</h3>
+          <p>When <strong>Auto-sync between devices</strong> is enabled (on by default), Depart combines live Server-Sent Events (<code>/api/events</code>) with same-browser <code>BroadcastChannel</code> messages and file revision stamps (<code>X-Depart-Stamp</code> / <code>X-Depart-Book-Stamp</code>). If you play a turn on your phone and walk back to your desktop, the desktop tab updates automatically — and if an in-flight turn finished while your phone screen was asleep, Depart catches up seamlessly when you return.</p>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 14: KEYBOARD SHORTCUTS & TOUCH GESTURES              -->
+        <!-- ============================================================ -->
+        <section id="shortcuts-gestures" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="system" data-keywords="keyboard shortcuts hotkeys touch gestures press hold retry escape priority stack cmd ctrl alt enter space undo redo find tools library modes swipe">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 14</span>
+              <h2>Keyboard Shortcuts &amp; Touch Gestures</h2>
+            </div>
+            <span class="dep-chip">Shortcuts, Gate &amp; CLI</span>
+          </div>
+          <p class="dep-guide-lead">Depart supports full keyboard navigation on desktop &amp; tablet keyboards alongside mobile-first touch gestures. On macOS use <kbd>Cmd</kbd>; on Windows and Linux use <kbd>Ctrl</kbd>.</p>
+
+          <h3>Global &amp; Reader Shortcuts</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table is-3col">
+              <thead><tr><th>Shortcut</th><th>Where it works</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Cmd/Ctrl+K</kbd></td><td>Anywhere in a story (and on <code>/guide</code>)</td><td>Opens <strong>Find in story…</strong> (or focuses the search bar on this User Guide page).</td></tr>
+                <tr><td><kbd>Cmd/Ctrl+\</kbd></td><td>Anywhere in the app</td><td>Toggles the <strong>Story Tools</strong> panel.</td></tr>
+                <tr><td><kbd>Cmd/Ctrl+Shift+\</kbd></td><td>Anywhere in the app</td><td>Toggles the <strong>Scene &amp; Chapters</strong> drawer.</td></tr>
+                <tr><td><kbd>Space</kbd></td><td>Reading while Read Aloud is active</td><td>Toggles <strong>Pause / Resume</strong> on the Voice Mini-Player (only when not typing in an input or modal).</td></tr>
+                <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Reading (when 2+ versions exist)</td><td>Swipes to the previous or next version on the latest narrator passage (no modifier keys).</td></tr>
+                <tr><td><kbd>/</kbd></td><td>On this <code>/guide</code> page</td><td>Focuses the User Guide instant search bar.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Composer, Editor, Finder, Lightbox &amp; Touch Gestures</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table is-3col">
+              <thead><tr><th>Shortcut / Gesture</th><th>Context</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd></td><td>Open Composer (desktop)</td><td><kbd>Enter</kbd> submits <strong>Go</strong> / <strong>Paint</strong>; <kbd>Shift+Enter</kbd> inserts a line break. On touch devices, Enter inserts a newline and the button submits.</td></tr>
+                <tr><td><kbd>Cmd/Ctrl+Enter</kbd></td><td>Composer or Passage Editor</td><td>Submits <strong>Go</strong> / <strong>Paint</strong> in the Composer, or clicks <strong>Save</strong> in the Focused Passage Editor.</td></tr>
+                <tr><td><kbd>Alt+1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd></td><td>Open Composer</td><td>Switches mode directly to <strong>Do</strong> (<code>1</code>), <strong>Say</strong> (<code>2</code>), <strong>Cue</strong> (<code>3</code>), or <strong>See</strong> (<code>4</code>).</td></tr>
+                <tr><td><kbd>Enter</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Find in story</td><td><kbd>Enter</kbd> focuses the first result card; inside the passage detail view, <kbd>←</kbd> and <kbd>→</kbd> step to the Earlier or Later passage.</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>5× Zoom Lightbox</td><td>Steps to the previous or next image in the story or passage gallery.</td></tr>
+                <tr><td>Short-tap live passage</td><td>While text is revealing (<code>Sentences</code> / <code>Words</code>)</td><td>Immediately flushes and reveals the remaining text of the streaming passage.</td></tr>
+                <tr><td>Press &amp; hold live passage (<code>240ms+</code>)</td><td>While text is revealing</td><td>Pauses the live reveal cadence until you release your finger or mouse button.</td></tr>
+                <tr><td>Press &amp; hold <strong>Retry</strong></td><td>Touch or mouse on resting dock</td><td>Opens the Retry refinement popover (<code>Retry</code>, <code>Retry with a note…</code>, <code>Extend last passage</code>, <code>Compare versions</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>The <code>Escape</code> Priority Stack</h3>
+          <p>Pressing <kbd>Escape</kbd> always closes the highest-priority active layer cleanly in exact order: <strong>1.</strong> 5× Zoom Lightbox &rarr; <strong>2.</strong> Modal dialog &rarr; <strong>3.</strong> Find in story (returns from detail reader to results first, then closes Finder) &rarr; <strong>4.</strong> Focused Passage Editor &rarr; <strong>5.</strong> More (<code>⋮</code>) menu &rarr; <strong>6.</strong> Stories Library &rarr; <strong>7.</strong> Undocked (<code>&lt;1100px</code>) Scene/Tools sheet (or docked <code>&gt;=1100px</code> Scene/Tools sheet when focus is inside it) &rarr; <strong>8.</strong> Open Composer picker strip or Retry popover &rarr; <strong>9.</strong> Open Composer &rarr; <strong>10.</strong> Unfocused docked (<code>&gt;=1100px</code>) Scene/Tools sheet.</p>
+        </section>
+
+        <!-- ============================================================ -->
+        <!-- CHAPTER 15: REMOTE ACCESS (GATE), CONFIG & CLI REFERENCE     -->
+        <!-- ============================================================ -->
+        <section id="gate-config-cli" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="system" data-keywords="remote access depart gate tailscale passkey face id password setup unlock pair settings idle timeout 5 20 60 240 720 sign out privacy cover multi account cli config local json host port dataRoot modelsDir kcpp tts painter gate relay update backup restore verify doctor status start stop uninstall">
+          <div class="dep-guide-chapter-head">
+            <div>
+              <span class="dep-guide-chapter-num">Chapter 15</span>
+              <h2>Remote Access (Depart Gate), Config &amp; CLI Reference</h2>
+            </div>
+            <span class="dep-chip">Shortcuts, Gate &amp; CLI</span>
+          </div>
+          <p class="dep-guide-lead">By default, Depart binds strictly to loopback (<code>127.0.0.1:8000</code>) and needs no login. When you enable <strong>Depart Gate</strong> over Tailscale HTTPS for phone/tablet access or household accounts, every user gets an isolated library, passkey or password sign-in, and automatic lock protection.</p>
+
+          <h3>Depart Gate Browser Screens</h3>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Route / Screen</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>/__gate/setup</code></td><td>Post-pairing credential setup screen for any freshly paired admin or member session: lets you enroll a Passkey (Face ID / Touch ID / Windows Hello) and/or set a Password right away, or choose <strong>Not now</strong> &rarr; <strong>Continue anyway</strong> to finish later.</td></tr>
+                <tr><td><code>/__gate/unlock</code></td><td>Sign-in &amp; lock screen supporting Passkey verification or username + password authentication. Also blurs/covers open story content automatically when backgrounding on mobile via the Privacy Cover.</td></tr>
+                <tr><td><code>/__gate/pair</code></td><td>One-time pairing link redemption generated on the host via <code>depart gate pair</code> (or <code>depart gate user add</code>) to enroll a phone, tablet, or new member quickly without typing long credentials.</td></tr>
+                <tr><td><code>/__gate/settings</code> (<strong>Sign-in &amp; security</strong>)</td><td>Per-account security console: <strong>Add</strong> or <strong>Remove</strong> registered Passkeys (device labels are detected automatically from the browser), set, change, or <strong>Remove password</strong> (when at least one passkey is enrolled — changing or removing a password automatically revokes other sessions), pick your <strong>Idle lock timeout</strong> (<code>5 minutes</code>, <code>20 minutes</code>, <code>1 hour</code>, <code>4 hours</code>, or <code>12 hours</code>), or click <strong>Sign out</strong>. Multi-account creation and session revocation across accounts happen strictly via host CLI (<code>depart gate user …</code> / <code>depart gate revoke &lt;user&gt; --sessions</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3><code>config.local.json</code> Reference</h3>
+          <p>Configuration resolves in strict priority order: <strong>1.</strong> CLI overrides &rarr; <strong>2.</strong> <code>DEPART_*</code> environment variables &rarr; <strong>3.</strong> <code>DEPART_CONFIG</code> / <code>config.local.json</code> / <code>config.json</code> &rarr; <strong>4.</strong> OS-aware defaults. Host and backend addresses are strictly clamped to loopback (<code>127.0.0.1</code> / <code>localhost</code> / <code>::1</code>).</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Section / Key</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><code>host</code>, <code>port</code>, <code>dataRoot</code>, <code>modelsDir</code>, <code>imageModelsDir</code>, <code>logFile</code></td><td>Core server bind (loopback only, default port <code>8000</code>), story/card data folder, <code>.gguf</code> models directory, image models directory, and detached log file path.</td></tr>
+                <tr><td><code>defaults.playerName</code></td><td>Default protagonist name pre-filled in new stories.</td></tr>
+                <tr><td><code>kcpp.*</code></td><td>Story AI engine config: <code>backend</code> (<code>koboldcpp</code> or <code>openai-compat</code>), <code>host</code>, <code>port</code> (default <code>5011</code>), <code>binary</code>, <code>defaultModel</code> / <code>model</code>, <code>protectTries</code> (KV privacy guard), <code>contextSize</code>, <code>gpuLayers</code>, <code>threads</code>, <code>batchSize</code>, <code>useMlock</code>, <code>minFreeGB</code>, <code>apiKey</code>.</td></tr>
+                <tr><td><code>tts.*</code></td><td>Read Aloud config: <code>backend</code> (<code>auto</code>, <code>mlx</code>, <code>openai-tts</code>, or <code>none</code>), <code>endpoint</code>, <code>model</code>, <code>defaultVoice</code>, <code>apiKey</code>, <code>voiceMap</code>, <code>root</code>, <code>python</code>, <code>presetsDir</code>, <code>storybookDir</code>, <code>accentsDir</code>.</td></tr>
+                <tr><td><code>painter.*</code></td><td>Scene Painting config: <code>provider</code> (<code>auto</code>, <code>mflux</code>, <code>sd-webui</code>, <code>openai-images</code>, or <code>none</code>), <code>endpoint</code>, <code>apiKey</code>, <code>remoteModel</code>, <code>unloadLlm</code> (temporarily pauses KoboldCpp while painting on smaller GPUs), <code>python</code>, <code>model</code>, <code>imageModelsDir</code>, <code>minFreeGB</code>.</td></tr>
+                <tr><td><code>profiles.modelProfilesPath</code></td><td>Optional path to a custom model prompt/sampler profiles JSON file.</td></tr>
+                <tr><td><code>gate.*</code></td><td>Remote Gate config: <code>enabled</code>, <code>tailscaleServe</code>, <code>separateProcess</code>, <code>port</code> (default <code>8001</code>), <code>hosts</code> (allowed tailnet hostnames), <code>statePath</code>, <code>passwordMinLength</code>.</td></tr>
+                <tr><td><code>relay.*</code> &amp; <code>update.*</code></td><td><code>relay.kvBorrow</code>, <code>relay.tryIdleTtlMs</code>, <code>relay.tryReapIntervalMs</code>, <code>relay.disableTidy</code>; <code>update.autoCheck</code> (default <code>false</code>) and <code>update.repoUrl</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Complete <code>depart</code> CLI Command Reference</h3>
+          <p>Run commands from your Depart folder with <code>node bin/depart.mjs &lt;command&gt;</code> (or <code>depart &lt;command&gt;</code> when linked on PATH). Every command accepts <code>--config PATH</code> (and <code>--help</code>). For uninstalling cleanly while keeping your models and stories, see <a class="dep-inline-link" href="/help#uninstall">/help#uninstall</a>.</p>
+<pre><code># Lifecycle &amp; Setup
+node bin/depart.mjs start [--detach] [--restart] [--force] [--open] [--setup] [--port N] [--config PATH] [--no-kcpp]
+node bin/depart.mjs status [--port N] [--config PATH] [--json]
+node bin/depart.mjs stop [--port N] [--config PATH] [--force]
+node bin/depart.mjs doctor [--port N] [--config PATH] [--json]
+node bin/depart.mjs setup [--yes] [--reconfigure] [--no-detect] [--no-download] [--download-engine] [--download-model ID] [--config PATH]
+node bin/depart.mjs init [--force] [--no-detect] [--config PATH]
+
+# Depart Gate (Remote Access &amp; Multi-Account Administration — Host CLI Only)
+node bin/depart.mjs gate status [--port N] [--config PATH] [--json]
+node bin/depart.mjs gate pair [username] [--expires 5m|24h] [--port N] [--config PATH] [--json]
+node bin/depart.mjs pair [username] [--expires 5m|24h] [--config PATH] [--json]   # shortcut for gate pair
+node bin/depart.mjs gate revoke [username] [--sessions] [--port N] [--config PATH] [--json]
+node bin/depart.mjs gate user list [--port N] [--config PATH] [--json]
+node bin/depart.mjs gate user add &lt;username&gt; [--role admin|member] [--password|--password-file FILE] [--expires 24h] [--tailscale LOGIN] [--config PATH]
+node bin/depart.mjs gate user password &lt;username&gt; [--password-file FILE|--clear] [--config PATH]
+node bin/depart.mjs gate user rename &lt;old&gt; &lt;new&gt; [--config PATH]
+node bin/depart.mjs gate user reset &lt;username&gt; [--expires 5m|24h] [--clear-tailscale] [--config PATH]
+node bin/depart.mjs gate user remove &lt;username&gt; --force [--delete-data] [--config PATH]
+node bin/depart.mjs gate reset --force [--config PATH]
+
+# Encrypted Backups (Pure Node AES-256-GCM — Zero External Archive Dependencies)
+node bin/depart.mjs backup [--data DIR] [--dest DIR] [--out FILE] [--passphrase-file FILE]
+node bin/depart.mjs verify &lt;archive&gt; [--passphrase-file FILE]
+node bin/depart.mjs restore &lt;archive&gt; --dest DIR [--force] [--passphrase-file FILE]</code></pre>
+        </section>
+
+        <div class="dep-about-cta">
+          <a class="dep-btn dep-btn-primary dep-about-cta-btn" href="/">Return to Depart</a>
+          <a class="dep-btn dep-about-cta-btn" href="/help">Guided Setup &amp; FAQ</a>
+          <a class="dep-btn dep-about-cta-btn" href="/about">About Depart</a>
+        </div>
+      </main>
+    </div>
+
+    <footer class="dep-about-footer">
+      <span>Depart by <a class="dep-inline-link" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Cantos AI</a></span>
+      <span aria-hidden="true">|</span>
+      <span id="aboutFooterVer">v0.1.0</span>
+    </footer>
+  </div>
+
+  <!-- Click-to-zoom Screenshot Lightbox -->
+  <div id="guideLightbox" class="dep-guide-lb" role="dialog" aria-modal="true" aria-label="Zoomed guide screenshot" hidden>
+    <div class="dep-guide-lb-bar">
+      <span id="guideLbCap" class="dep-guide-lb-cap"></span>
+      <button id="guideLbClose" class="dep-btn dep-btn-sm" type="button">Close</button>
+    </div>
+    <div id="guideLbStage" class="dep-guide-lb-stage">
+      <img id="guideLbImg" alt="">
+    </div>
+  </div>
+
+  <script type="module" src="/js/guide.js"></script>
+</body>
+</html>

@@ -1,0 +1,2362 @@
+/**
+ * Depart Voice Pipeline, Archetypes, Attribution, Playback & Pre-Seeding Tests.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createDepartServer } from '../server/app.mjs';
+import { createMemoryStore } from '../server/relay/memory.mjs';
+import { createVoiceRelay } from '../server/relay/voice/index.mjs';
+import { voiceFields, newRecipe, restoreRecipe, synthesisRequest } from '../server/relay/voice/design.mjs';
+import { createModelSwitch } from '../server/relay/models.mjs';
+import { detectModelCapabilities } from '../shared/lib/model-capabilities.js';
+import { buildStoryRequest, buildRawRequest } from '../shared/prompt-builder.mjs';
+import { presetsForRules, spokenLine } from '../server/relay/voice/presets.mjs';
+import { previousConversation } from '../server/relay/voice/apple.mjs';
+import { resolveStoryWorldRules, normalizeWorldRules, summarizeWorldRules } from '../shared/lib/world-rules.js';
+import { matchArchetypeVoice, resolveArchetypeSpec, normalizeVoiceArchetypes } from '../server/relay/voice/archetypes.mjs';
+import { recentArchetypeSpeakers, splitSpeech } from '../server/relay/voice/script.mjs';
+import { passage } from '../server/relay/voice/playback.mjs';
+import {
+    SAMPLE_CAMPAIGN,
+    TEST_SPRITE_ARCHETYPES,
+    archetypeVoice,
+    makePcmWav,
+    setupTempStorybook,
+    testArchetypeIntroductions,
+} from './lib/fixtures.mjs';
+
+test('voice-relay modularized: plan + speak + studio actions + Try never invokes cast/classify/infer', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-voice-mod-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const dirs = {
+        root: tmp,
+        chats: path.join(tmp, 'chats'),
+        worlds: path.join(tmp, 'worlds'),
+    };
+    fs.mkdirSync(path.join(dirs.chats, 'Narrator'), { recursive: true });
+    fs.mkdirSync(dirs.worlds, { recursive: true });
+
+    const memory = createMemoryStore();
+    const tinyWav = makePcmWav({ frames: 10, fillByte: 0x00 });
+
+    let castCalls = 0;
+    let inferCalls = 0;
+    let classifyCalls = 0;
+    const worker = {
+        available: () => true,
+        render: async () => Buffer.from(tinyWav),
+        pause: () => {},
+        close: () => {},
+        idleForPreview: () => true,
+    };
+    const voices = createVoiceRelay({
+        memory,
+        userKey: () => 'default-user',
+        port: 0,
+        worker,
+        catalog: () => [],
+        infer: async () => { inferCalls++; return null; },
+        cast: async () => { castCalls++; return null; },
+        classify: () => { classifyCalls++; },
+    });
+    t.after(() => voices.close());
+
+    // Create an isolated RAM Try
+    const tryStory = memory.create('default-user', {
+        file: 'Depart Try voice-mod',
+        avatar: 'Narrator.png',
+        book: 'Chat Book Depart Try voice-mod',
+        isolated: true,
+    });
+    const integrity = '11111111-2222-4333-8444-555555555555';
+    const tryLines = [
+        { chat_metadata: { integrity, book: tryStory.book, depart: { tryId: tryStory.id, isolate: true, forkOf: { temporary: true } } } },
+        { is_user: false, is_system: false, mes: 'The lantern flickers. "Hold steady," Clara whispers.' },
+    ];
+    memory.saveChat('default-user', tryStory, tryLines);
+    memory.putBook('default-user', tryStory, tryStory.book, {
+        entries: { 0: { uid: 0, comment: 'Clara', depart_type: 'character', key: ['Clara'], content: 'Harbourmaster.' } },
+    });
+
+    const req = (body) => ({ user: { directories: dirs }, body: { avatar: 'Narrator.png', file: tryStory.file, tryId: tryStory.id, integrity, ...body } });
+    const st = await voices.dispatch(req({ action: 'settings' }));
+    assert.equal(st.available, true);
+    const standaloneAud = await voices.dispatch({ body: { action: 'audition-archetype', archetypeId: 'elf', subtype: { id: 's1' } } });
+    assert.ok(standaloneAud.wav?.length > 0, 'audition-archetype works standalone without an open story');
+    const cardInfo = await voices.dispatch(req({ action: 'info', card: { book: tryStory.book, uid: 0, name: 'Clara' } }));
+    assert.equal(cardInfo.available, true);
+
+    const planned = await voices.dispatch(req({ action: 'plan', mode: 'full', index: 0, expected: tryLines[1].mes }));
+    assert.ok(planned.token && planned.count >= 1);
+    assert.equal(Array.isArray(planned.parts) && planned.parts.length, planned.count);
+    assert.ok(planned.parts.every(p => typeof p.label === 'string' && typeof p.kind === 'string'));
+
+    const spoken = await voices.dispatch(req({ action: 'speak', token: planned.token, part: 0 }));
+    assert.ok(typeof spoken.wav === 'string' && spoken.wav.length > 0);
+
+    const recent = await voices.dispatch(req({ action: 'recent' }));
+    assert.equal(recent.cards.length, 1);
+    assert.equal(recent.cards[0].name, 'Clara');
+
+    // Privacy invariant: Try MUST NEVER invoke external cast/classify/infer helpers!
+    assert.equal(castCalls, 0);
+    assert.equal(inferCalls, 0);
+    assert.equal(classifyCalls, 0);
+});
+
+test('modular voiceArchetypes: subtype routing, VTL recipes, dramatic inheritance, and strict cross-universe isolation', async () => {
+    const guildPack = normalizeWorldRules({ ...SAMPLE_CAMPAIGN, enabled: true });
+    assert.ok(guildPack?.voiceArchetypes?.enabled, 'Sample pack includes modular voiceArchetypes');
+    assert.ok(summarizeWorldRules(guildPack).includes('Archetypes'));
+
+    // 1. Subtype routing (known cast + newly invented procedural characters)
+    assert.equal(guildPack.voiceArchetypes.defaultAccent, 'southern English');
+    const eldern = matchArchetypeVoice('Eldern', null, [], null, guildPack.voiceArchetypes);
+    assert.equal(eldern?.archetype, 'hearth-sprite');
+    assert.equal(eldern?.subtype, 'sprite-ancient-bitter');
+    assert.equal(eldern?.spec.dramaticPreset, 'Hero');
+    assert.equal(eldern?.spec.anchor, 'sprite-old-male');
+
+    const tamsin = matchArchetypeVoice('Tamsin', null, [], null, guildPack.voiceArchetypes);
+    assert.equal(tamsin?.subtype, 'sprite-female-northern');
+    assert.equal(tamsin?.accent, 'northern English');
+    assert.equal(tamsin?.spec.anchor, 'sprite-adult-female');
+
+    const wren = matchArchetypeVoice('Wren', null, [], null, guildPack.voiceArchetypes);
+    assert.equal(wren?.subtype, 'sprite-elder-frail-female');
+    assert.equal(wren?.spec.anchor, 'sprite-old-female');
+
+    // World default accent applies to unspecified characters, while explicit nationalities win
+    assert.equal(voiceFields(null, 'A stern scholar in dark robes.', 'southern English').accent, 'southern English');
+    assert.equal(voiceFields({ accent: 'neutral' }, 'A quiet archivist.', 'southern English').accent, 'southern English');
+    assert.equal(voiceFields(null, 'A Highland professor from Edinburgh.', 'southern English').accent, 'Scottish');
+    assert.equal(voiceFields(null, 'A sharp-tongued Cockney shopkeeper.', 'southern English').accent, 'London');
+    assert.equal(voiceFields({ accent: 'Irish' }, 'A cheerful student.', 'southern English').accent, 'Irish');
+    assert.equal(voiceFields(null, 'A generic senator from Capitol Hill.', '').accent, 'neutral');
+    const britReq = synthesisRequest(newRecipe(voiceFields(null, 'A polite lady.', 'southern English')));
+    assert.match(britReq.instruct, /^British English with a clear southern English accent\./);
+    assert.equal(britReq.anchorProfile, 'southern-english-f');
+    assert.equal(britReq.anchorBlend, 0.15);
+    assert.ok(britReq.anchorTranscript.length > 20);
+
+    const scotReq = synthesisRequest(newRecipe(voiceFields(null, 'A gruff Highland gentleman from Edinburgh.', 'southern English')));
+    assert.equal(scotReq.anchorProfile, 'scottish-m');
+    assert.equal(scotReq.anchorBlend, 0.42);
+
+    const londonReq = synthesisRequest(newRecipe(voiceFields(null, 'A cheeky Cockney bloke.', 'southern English')));
+    assert.equal(londonReq.anchorProfile, 'london-m');
+
+    const usReq = synthesisRequest(newRecipe(voiceFields(null, 'An American senator from Texas.', 'southern English')));
+    assert.equal(usReq.anchorProfile, undefined, 'American voices stay unanchored pure VoiceDesign');
+
+    const neutralReq = synthesisRequest(newRecipe(voiceFields(null, 'A quiet stranger.', '')));
+    assert.equal(neutralReq.anchorProfile, undefined, 'neutral voices in generic stories stay unanchored');
+
+    // Newly invented procedural characters matched from card or narration
+    const procBitter = matchArchetypeVoice('Grimble', {
+        comment: 'Grimble',
+        content: 'An ancient, bitter hearth-sprite who mutters resentfully in the cellar.',
+    }, [], null, guildPack.voiceArchetypes);
+    assert.equal(procBitter?.subtype, 'sprite-ancient-bitter');
+
+    const procYoung = matchArchetypeVoice('Pip', null, ['A young hearth-sprite named Pip dashes down the hall.'], null, guildPack.voiceArchetypes);
+    assert.equal(procYoung?.subtype, 'sprite-young');
+    assert.equal(procYoung?.spec.anchor, 'sprite-young-neutral');
+
+    const procAdultA = matchArchetypeVoice('Mipsy', { comment: 'Mipsy', content: 'An eager adult male hearth-sprite.' }, [], null, guildPack.voiceArchetypes);
+    const procAdultB = matchArchetypeVoice('Bramblekin', { comment: 'Bramblekin', content: 'A nervous adult male hearth-sprite.' }, [], null, guildPack.voiceArchetypes);
+    assert.equal(procAdultA?.subtype, 'sprite-adult');
+    assert.equal(procAdultB?.subtype, 'sprite-adult');
+
+    // 2. Version 3 recipe determinism, VTL bounds, and synthesisRequest formatting
+    const recA = newRecipe(procAdultA);
+    const recB = newRecipe(procAdultB);
+    assert.equal(recA.version, 3);
+    assert.equal(recA.archetype, 'hearth-sprite');
+    assert.equal(recA.subtype, 'sprite-adult');
+    assert.ok(recA.vtlShift >= 1.01 && recA.vtlShift <= 1.05);
+    assert.notEqual(recA.seed, recB.seed, 'two procedural characters get unique seeds');
+    const restored = restoreRecipe(JSON.parse(JSON.stringify(recA)));
+    assert.deepEqual(restored, recA);
+    assert.throws(() => restoreRecipe({ ...recA, vtlShift: 2.5 }), /Invalid voice archetype/);
+    assert.throws(() => restoreRecipe({ ...recA, archetype: '../bad' }), /Invalid voice archetype/);
+
+    const specA = resolveArchetypeSpec(restored, guildPack.voiceArchetypes);
+    const reqA = synthesisRequest(restored, specA);
+    assert.equal(reqA.anchorProfile, 'sprite-adult-male');
+    assert.equal(reqA.vtl_shift, recA.vtlShift);
+    assert.ok(reqA.instruct.includes('southern English'));
+
+    // 3. Strict cross-universe isolation: generic story gets ZERO matches; separate universe defines its OWN archetype
+    const genericRules = resolveStoryWorldRules({
+        meta: { depart: { title: 'Capitol Politics', worldRules: null } },
+        cardNames: ['Eldern', 'Tamsin', 'Wren'],
+    });
+    assert.equal(genericRules.voiceArchetypes.enabled, false);
+    assert.equal(matchArchetypeVoice('Eldern', null, [], null, genericRules.voiceArchetypes), null);
+    assert.equal(matchArchetypeVoice('Tamsin', { comment: 'Tamsin', content: 'An elderly hearth-sprite.' }, [], null, genericRules.voiceArchetypes), null);
+    assert.equal(recentArchetypeSpeakers([
+        { chat_metadata: {} },
+        { is_user: false, mes: 'A young elf named Pip bows low.' },
+    ], 0, genericRules).size, 0);
+
+    const sciFiFantasyPack = normalizeWorldRules({
+        enabled: true,
+        id: 'custom-star-realm',
+        name: 'Star Realm',
+        voiceArchetypes: {
+            enabled: true,
+            archetypes: [{
+                id: 'star-elf',
+                label: 'Star Elf',
+                nounPattern: 'elf\\b',
+                thirdPersonSpeech: false,
+                known: { lyra: 'adult female' },
+                subtypes: [{
+                    id: 'star-elf-noble',
+                    match: {},
+                    accent: 'southern English',
+                    age: 'adult',
+                    register: 'feminine',
+                    pitch: 'mid',
+                    texture: 'silky',
+                    pace: 'measured',
+                    tone: 'solemn',
+                    instruct: 'An unhurried, resonant noble voice with crisp British diction.',
+                    auditionText: 'The starlight lingers over the silver spire.',
+                    vtlShift: [1.0, 1.0],
+                }],
+            }],
+        },
+    });
+    const lyra = matchArchetypeVoice('Lyra', null, [], null, sciFiFantasyPack.voiceArchetypes);
+    assert.equal(lyra?.archetype, 'star-elf');
+    assert.equal(lyra?.subtype, 'star-elf-noble');
+    assert.equal(lyra?.spec.anchor, undefined);
+    assert.equal(matchArchetypeVoice('Eldern', null, [], null, sciFiFantasyPack.voiceArchetypes), null);
+    const badNorm = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [{ id: 'ok', nounPattern: '[unclosed', subtypes: [{ id: 's1', vtlShift: [9, 9] }] }],
+    });
+    assert.equal(badNorm.enabled, false);
+
+    // 4. End-to-end VoiceRelay verification with self-contained temp storybook anchors
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-arch-relay-'));
+    const sbDir = setupTempStorybook(tmp, ['sprite-adult-male', 'sprite-old-male', 'sprite-young-neutral']);
+    try {
+        const chatsDir = path.join(tmp, 'chats', 'Depart Narrator');
+        const worldsDir = path.join(tmp, 'worlds');
+        fs.mkdirSync(chatsDir, { recursive: true });
+        fs.mkdirSync(worldsDir, { recursive: true });
+
+        const makeFakeWav = (fill) => makePcmWav({ frames: 24000, fillByte: fill });
+
+        const bookData = {
+            entries: {
+                1: { uid: 1, comment: 'Mipsy', depart_type: 'character', key: ['Mipsy'], content: 'An eager adult male hearth-sprite.', disable: false },
+                2: { uid: 2, comment: 'Alder', depart_type: 'character', key: ['Alder'], content: 'An elderly gentle hearth-sprite.', disable: false },
+            },
+        };
+        fs.writeFileSync(path.join(worldsDir, 'guild_book.json'), JSON.stringify(bookData));
+        const chatFile = path.join(chatsDir, 'GuildArchetype.jsonl');
+        const chatLines = [
+            { chat_metadata: { integrity: 'int-arch-1', book: 'guild_book', depart: { title: 'Guild Archetype', worldRules: guildPack } } },
+            { is_user: false, mes: 'Mipsy says, "The kettle is ready, sir." Alder shouts, "Watch the stairs!"' },
+        ];
+        fs.writeFileSync(chatFile, chatLines.map(x => JSON.stringify(x)).join('\n') + '\n');
+
+        const workerCalls = [];
+        const alderSeedMarker = makeFakeWav(0x33);
+        const mipsySeedMarker = makeFakeWav(0x22);
+        const fakeWorker = {
+            available: () => true,
+            idleForPreview: () => true,
+            pause() {},
+            close() {},
+            async render(job) {
+                workerCalls.push({
+                    hasAudio: !!job.audio,
+                    hasIdentity: !!job.identity,
+                    identityFill: job.identity?.[44],
+                    hasAnchor: !!job.design_anchor,
+                    vtlShift: job.vtl_shift,
+                    text: job.text,
+                    delivery: job.performance?.delivery,
+                });
+                if (!job.audio) {
+                    return /elderly/i.test(job.instruct || '') ? Buffer.from(alderSeedMarker) : Buffer.from(mipsySeedMarker);
+                }
+                return makeFakeWav(0x55);
+            },
+        };
+        const fakeP1Yell = makeFakeWav(0x77);
+        const fakeCatalog = (rules) => rules?.enabled ? [{
+            id: 'P1',
+            defaultFor: 'Pipkin',
+            forPlayer: false,
+            seed: 331,
+            transcript: 'normal P1',
+            read: () => makeFakeWav(0x11),
+            styles: {
+                yell: {
+                    transcript: 'yell P1',
+                    seed: 1380,
+                    performance: { delivery: 'yell', temperature: 0.79, top_p: 0.96 },
+                    read: () => Buffer.from(fakeP1Yell),
+                },
+            },
+        }] : [];
+
+        const memory = createMemoryStore();
+        const relay = createVoiceRelay({
+            memory,
+            userKey: () => 'u1',
+            tts: { storybookDir: sbDir },
+            worker: fakeWorker,
+            catalog: fakeCatalog,
+            infer: async () => null,
+            cast: async () => null,
+        });
+        const reqBase = {
+            user: { directories: { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir } },
+            body: { avatar: 'Depart Narrator.png', file: 'GuildArchetype', tryId: '', integrity: 'int-arch-1', books: [] },
+        };
+        const plan = await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'plan', mode: 'dialogue', index: 0, expected: chatLines[1].mes } });
+        assert.equal(plan.count, 2);
+        assert.equal(plan.parts?.[0]?.label, 'Mipsy');
+        assert.equal(plan.parts?.[1]?.label, 'Alder');
+
+        await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'speak', token: plan.token, part: 0 } });
+        await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'speak', token: plan.token, part: 1 } });
+
+        const seedDesigns = workerCalls.filter(c => !c.hasAudio && c.hasAnchor);
+        assert.equal(seedDesigns.length, 2, 'Both Mipsy and Alder used anchor-blended VoiceDesign seed generation');
+        const [mipsyDesign, alderDesign] = seedDesigns;
+        assert.ok(mipsyDesign.vtlShift >= 1.01 && mipsyDesign.vtlShift <= 1.05);
+        assert.ok(alderDesign.vtlShift >= 1.01 && alderDesign.vtlShift <= 1.04);
+
+        const alderYell = workerCalls.find(c => c.hasAudio && c.text === 'Watch the stairs!');
+        assert.ok(alderYell?.hasIdentity, 'Alder dramatic yell preserves own voice as identity');
+        assert.equal(alderYell.delivery, 'yell');
+        assert.equal(alderYell.identityFill, 0x33, 'identity buffer is Alder seed WAV');
+
+        // 5. RAM-only archetype subtype audition (never saves recipe or touches disk!)
+        const beforeCount = workerCalls.length;
+        const audRes = await relay.dispatch({
+            ...reqBase,
+            body: {
+                ...reqBase.body,
+                action: 'audition-archetype',
+                archetypeId: 'hearth-sprite',
+                subtype: {
+                    id: 'test-sub',
+                    accent: 'Scottish',
+                    age: 'elderly',
+                    register: 'masculine',
+                    pitch: 'high',
+                    texture: 'raspy',
+                    pace: 'measured',
+                    tone: 'warm',
+                    instruct: 'Warm elderly Scottish creature voice.',
+                    auditionText: 'Mind the candles, sir.',
+                    vtlShift: [1.14, 1.14],
+                    anchor: 'sprite-adult-male',
+                    anchorBlend: 0.45,
+                },
+            },
+        });
+        assert.ok(typeof audRes.wav === 'string' && audRes.wav.length > 20, 'audition-archetype returns WAV base64');
+        const audCall = workerCalls[beforeCount];
+        assert.equal(audCall.vtlShift, 1.14);
+        assert.equal(audCall.hasAnchor, true);
+        assert.equal(audCall.text, 'Mind the candles, sir.');
+
+        relay.close();
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('idle background pre-seeding: warms new procedural archetype seeds while idle, yields immediately on beforeGeneration, and skips Tries', async () => {
+    const guildPack = normalizeWorldRules({ ...SAMPLE_CAMPAIGN, enabled: true });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-preseed-'));
+    const sbDir = setupTempStorybook(tmp, ['sprite-young-neutral', 'sprite-old-male', 'sprite-adult-male']);
+    try {
+        const chatsDir = path.join(tmp, 'chats', 'Depart Narrator');
+        const worldsDir = path.join(tmp, 'worlds');
+        fs.mkdirSync(chatsDir, { recursive: true });
+        fs.mkdirSync(worldsDir, { recursive: true });
+        fs.writeFileSync(path.join(worldsDir, 'Chat Book PreseedTest.json'), JSON.stringify({ entries: {} }));
+
+        const chatFile = path.join(chatsDir, 'PreseedTest.jsonl');
+        const headerLine = {
+            chat_metadata: {
+                integrity: 'int-preseed-1',
+                book: 'Chat Book PreseedTest',
+                depart: { title: 'Preseed Test', worldRules: guildPack },
+            },
+        };
+        const msg0 = {
+            name: 'Narrator',
+            is_user: false,
+            mes: 'A young hearth-sprite named Pip dashes into the corridor with a silver tray.',
+            extra: { depart_voice_turn: '11111111-2222-3333-4444-555555555555' },
+        };
+        fs.writeFileSync(chatFile, [headerLine, msg0].map(l => JSON.stringify(l)).join('\n') + '\n');
+
+        const calls = [];
+        let holdNextDesign = false;
+        let heldAborted = false;
+        const fakeWav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(60, 0x22)]);
+        const fakeWorker = {
+            available: () => true,
+            idleForPreview: () => true,
+            warmRuntime: () => {},
+            interruptWarmup: () => {},
+            pause: () => {},
+            close: () => {},
+            render: async (job, signal) => {
+                calls.push({
+                    isDesign: !job.audio,
+                    hasAudio: !!job.audio,
+                    hasAnchor: !!job.design_anchor,
+                    vtlShift: job.vtl_shift,
+                    text: job.text,
+                });
+                if (!job.audio && holdNextDesign) {
+                    holdNextDesign = false;
+                    await new Promise((resolve, reject) => {
+                        signal.addEventListener('abort', () => {
+                            heldAborted = true;
+                            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+                        }, { once: true });
+                    });
+                }
+                return Buffer.from(fakeWav);
+            },
+        };
+
+        const memory = createMemoryStore();
+        const relay = createVoiceRelay({
+            memory,
+            userKey: () => 'u1',
+            tts: { storybookDir: sbDir },
+            worker: fakeWorker,
+            catalog: () => [],
+            infer: async () => null,
+            cast: async () => null,
+            preseedDelayMs: 0,
+        });
+        const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+        const reqBase = {
+            user: { directories: dirs },
+            body: { avatar: 'Depart Narrator.png', file: 'PreseedTest', tryId: '', integrity: 'int-preseed-1', books: [] },
+        };
+
+        // 1. Open authenticated voice session, then simulate saved passage introducing Pip
+        await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'settings' } });
+        relay.saved(chatFile, [headerLine, msg0]);
+        for (let i = 0; i < 40 && !calls.length; i++) await new Promise(r => setTimeout(r, 15));
+        await new Promise(r => setTimeout(r, 25));
+
+        assert.equal(calls.length, 1, 'Pip voice seed should be pre-generated while idle');
+        assert.equal(calls[0].isDesign, true);
+        assert.equal(calls[0].hasAnchor, true);
+        assert.ok(calls[0].vtlShift >= 1.01 && calls[0].vtlShift <= 1.05);
+
+        // 2. On Turn 2 when Pip speaks, speak hits Base immediately with ZERO new VoiceDesign call!
+        const msg1 = {
+            name: 'Narrator',
+            is_user: false,
+            mes: '"Pip brought fresh tea, sir!" Pip says eagerly.',
+            extra: { depart_voice_turn: '22222222-2222-3333-4444-555555555555' },
+        };
+        fs.writeFileSync(chatFile, [headerLine, msg0, msg1].map(l => JSON.stringify(l)).join('\n') + '\n');
+        const plan = await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'plan', mode: 'dialogue', index: 1, expected: msg1.mes } });
+        assert.equal(plan.count, 1);
+        await relay.dispatch({ ...reqBase, body: { ...reqBase.body, action: 'speak', token: plan.token, part: 0 } });
+        assert.equal(calls.filter(c => c.isDesign).length, 1, 'Pip did NOT re-run VoiceDesign on first spoken line');
+        assert.equal(calls.filter(c => c.hasAudio).length, 1, 'Pip jumped directly to Base voice synthesis');
+
+        // 3. beforeGeneration() immediately aborts an in-flight pre-seed so text generation is NEVER delayed
+        holdNextDesign = true;
+        const msg2 = {
+            name: 'Narrator',
+            is_user: false,
+            mes: 'An ancient hearth-sprite named Grimble shuffles out of the cellar.',
+            extra: { depart_voice_turn: '33333333-2222-3333-4444-555555555555' },
+        };
+        fs.writeFileSync(chatFile, [headerLine, msg0, msg1, msg2].map(l => JSON.stringify(l)).join('\n') + '\n');
+        const beforeGrimble = calls.length;
+        relay.saved(chatFile, [headerLine, msg0, msg1, msg2]);
+        for (let i = 0; i < 40 && calls.length === beforeGrimble; i++) await new Promise(r => setTimeout(r, 10));
+        relay.beforeGeneration();
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(heldAborted, true, 'beforeGeneration() immediately aborted in-flight background pre-seed');
+
+        // 4. Tries NEVER run idle background pre-seeding
+        const tryFile = 'Depart Try 99999999-2222-3333-4444-555555555555';
+        const held = memory.create('u1', {
+            avatar: 'Depart Narrator.png',
+            file: tryFile,
+            parent: 'PreseedTest',
+            isolated: true,
+            book: 'Chat Book Depart Try 99999999-2222-3333-4444-555555555555',
+        });
+        const tryHeader = {
+            chat_metadata: {
+                integrity: 'int-try-preseed',
+                book: held.book,
+                depart: { title: 'Private Try', tryId: held.id, worldRules: guildPack },
+            },
+        };
+        const tryMsg = {
+            name: 'Narrator',
+            is_user: false,
+            mes: 'A young hearth-sprite named Topsy peeks around the archway.',
+            extra: { depart_voice_turn: '44444444-2222-3333-4444-555555555555' },
+        };
+        held.chat = [tryHeader, tryMsg];
+        await relay.dispatch({
+            user: { directories: dirs },
+            body: { avatar: 'Depart Narrator.png', file: tryFile, tryId: held.id, integrity: 'int-try-preseed', books: [], action: 'settings' },
+        });
+        const callsBeforeTry = calls.length;
+        relay.saved(held, held.chat);
+        await new Promise(r => setTimeout(r, 40));
+        assert.equal(calls.length, callsBeforeTry, 'Tries must NEVER trigger background pre-seeding');
+
+        relay.close();
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('spokenLine: closes trailing commas, bare splits, and em-dashes for synthesis without altering complete lines or pauseSeed routing', () => {
+    const base = { seed: 331, performance: { temperature: 0.7, top_p: 0.96 } };
+    const eva = { seed: 817, pauseSeed: 917, performance: { temperature: 0.85, top_p: 0.97 } };
+
+    // Complete lines stay byte-identical
+    assert.deepEqual(spokenLine(base, 'It has been a very, very long time.', 1), {
+        text: 'It has been a very, very long time.',
+        seed: 331,
+    });
+    assert.deepEqual(spokenLine(base, 'Is that true?', 1), { text: 'Is that true?', seed: 331 });
+    assert.deepEqual(spokenLine(base, 'Watch out!', 1), { text: 'Watch out!', seed: 331 });
+    assert.deepEqual(spokenLine(base, 'Wait...', 1), { text: 'Wait...', seed: 331 });
+
+    // Dialogue-tag commas, bare splits, closing quotes, and em-dashes close cleanly for Qwen3-TTS
+    assert.deepEqual(spokenLine(base, 'It has been a very, very long time,', 1), {
+        text: 'It has been a very, very long time.',
+        seed: 331,
+    });
+    assert.deepEqual(spokenLine(base, 'It has been a very very long time', 1), {
+        text: 'It has been a very very long time.',
+        seed: 331,
+    });
+    assert.deepEqual(spokenLine(base, 'He whispered, "very very long time"', 1), {
+        text: 'He whispered, "very very long time."',
+        seed: 331,
+    });
+    assert.deepEqual(spokenLine(base, 'It has been a very, very long time—', 1), {
+        text: 'It has been a very, very long time...',
+        seed: 331,
+    });
+    // Em-dash closing must NOT accidentally trip Eva's ellipsis pauseSeed
+    assert.deepEqual(spokenLine(eva, 'Darling, wait—', 1), {
+        text: 'Darling, wait...',
+        seed: 817,
+    });
+    assert.deepEqual(spokenLine(eva, 'What... oh, never mind,', 1), {
+        text: 'What...? Oh, never mind.',
+        seed: 917,
+    });
+});
+
+test('voice-parser: titled speakers, British single quotes, nested quotes, and math comparisons', () => {
+    const s1 = splitSpeech('"Hold still," said Dr. Hale.').filter(s => s.dialogue);
+    assert.equal(s1[0]?.speaker, 'Dr. Hale');
+
+    const s2 = splitSpeech('"Come in," called Mr. Vance.').filter(s => s.dialogue);
+    assert.equal(s2[0]?.speaker, 'Mr. Vance');
+
+    const s3 = splitSpeech('"Hold still," Dr. Hale said.').filter(s => s.dialogue);
+    assert.equal(s3[0]?.speaker, 'Dr. Hale');
+
+    const s4 = splitSpeech('Mrs. Gable whispered, "Be careful."').filter(s => s.dialogue);
+    assert.equal(s4[0]?.speaker, 'Mrs. Gable');
+
+    const s5 = splitSpeech('‘Don’t move!’ Elena whispered.').filter(s => s.dialogue);
+    assert.deepEqual(s5.map(s => ({ text: s.text, speaker: s.speaker })), [{ text: 'Don’t move!', speaker: 'Elena' }]);
+
+    const s6 = splitSpeech("'Hello', Mira said. 'Goodbye'").filter(s => s.dialogue);
+    assert.deepEqual(s6.map(s => s.text), ['Hello', 'Goodbye']);
+    assert.equal(s6[0]?.speaker, 'Mira');
+
+    const s7 = splitSpeech("'Wait', Elena whispered.").filter(s => s.dialogue);
+    assert.deepEqual(s7.map(s => ({ text: s.text, speaker: s.speaker })), [{ text: 'Wait', speaker: 'Elena' }]);
+
+    const s8 = splitSpeech('Mira says, “He yelled "Run!" and vanished.”').filter(s => s.dialogue);
+    assert.deepEqual(s8.map(s => ({ text: s.text, speaker: s.speaker })), [{ text: 'He yelled "Run!" and vanished.', speaker: 'Mira' }]);
+
+    const s9 = splitSpeech('Mira says, "He yelled “Run!” and vanished."').filter(s => s.dialogue);
+    assert.deepEqual(s9.map(s => ({ text: s.text, speaker: s.speaker })), [{ text: 'He yelled “Run!” and vanished.', speaker: 'Mira' }]);
+
+    const s10 = splitSpeech('The meter reads x < 5 and y > 2.');
+    assert.equal(s10[0]?.text, 'The meter reads x < 5 and y > 2.');
+});
+
+test('backend regressions (voice & prompt): archetypes alternation/toggle, malformed voicePerformance, Mistral pre-read, Gemma continue/prefill, Gate Host guard, path containment, case-only rename & Kept-Try sync', async () => {
+    // 1. voice-archetypes alternation + preserving archetypes when enabled === false
+    const archNorm = normalizeVoiceArchetypes({
+        enabled: false,
+        archetypes: [{
+            id: 'greenskin', label: 'Greenskin', nounPattern: 'goblin|orc',
+            subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.9, vtlMax: 1.0 } }],
+        }],
+    });
+    assert.equal(archNorm.enabled, false);
+    assert.equal(archNorm.archetypes.length, 1, 'Unchecking enabled must preserve configured archetypes');
+    const activeArch = normalizeVoiceArchetypes({ ...archNorm, enabled: true });
+    assert.ok(matchArchetypeVoice('Grish', { content: 'Grish is an old orc who guards the gate.' }, [], null, activeArch), 'Alternation nounPattern must match second branch');
+    assert.equal(matchArchetypeVoice('A goblin hunter', null, [], null, activeArch), null, 'Alternation must not break ^...$ anchor');
+
+    // 2. Malformed voicePerformance cues never crash presetsForRules / normalizeWorldRules
+    const safeRules = normalizeWorldRules({ enabled: true, voicePerformance: { cues: { hero: null, bad: 'x' } } });
+    assert.deepEqual(safeRules.voicePerformance.cues, {});
+    assert.ok(Array.isArray(presetsForRules([], safeRules)));
+
+    // 3. Gemma 4 continue & custom prefill + ChatML thinkingStyle=none + overflow tailLine + Mistral pre-read
+    const gemmaCont = await buildStoryRequest({
+        chat: [{ is_user: false, mes: 'The iron gate creaks.' }, { is_user: true, mes: '> You step inside.' }, { is_user: false, mes: 'Cold air hits you.' }],
+        generationType: 'continue',
+        modelName: 'gemma-4-27b-it',
+        maxContext: 8192,
+        maxTokens: 256,
+        countTokens: async (s) => Math.ceil(String(s || '').length / 4),
+    });
+    assert.equal(gemmaCont.prompt.startsWith('<|turn>'), true, 'Gemma 4 continue must translate to native <|turn> format');
+    assert.ok((gemmaCont.params.stopping_strings || gemmaCont.params.stop || []).includes('<turn|>'));
+
+    const gemmaPrefill = buildRawRequest({ prompt: 'Return JSON', prefill: '{', modelName: 'gemma-4-27b-it' });
+    assert.equal(gemmaPrefill.prompt.startsWith('<|turn>'), true);
+    assert.equal(gemmaPrefill.prompt.trimEnd().endsWith('{'), true);
+
+    const overflowReq = await buildStoryRequest({
+        chat: [{ is_user: false, mes: 'Opening.' }],
+        meta: { essentials: 'word '.repeat(5000) },
+        modelName: 'gemma-4-27b-it',
+        maxContext: 2048,
+        maxTokens: 256,
+        countTokens: async (s) => Math.ceil(String(s || '').length / 4),
+    });
+    assert.equal(overflowReq.prompt.startsWith('<|turn>'), true, 'Overflow prompt must still keep tailLine and translate natively');
+
+    // 4. Case-only rename (Kept-Try fork sync + voice metadata migration) & canonical image delete
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-voice-reg1-'));
+    const dataRoot = path.join(tmp, 'data');
+    const modelsDir = path.join(tmp, 'models');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const srv = await createDepartServer({ port: 0, dataRoot, modelsDir, kcppPort: 59996, disableTidy: true, log: () => {} });
+    const bound = await srv.listen();
+    try {
+        const base = `http://127.0.0.1:${bound}`;
+        const post = async (p, body, hdrs = {}) => {
+            const r = await fetch(`${base}${p}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...hdrs },
+                body: JSON.stringify(body),
+            });
+            return { status: r.status, headers: r.headers, data: await r.json().catch(() => ({})) };
+        };
+
+        // Case-only rename + Kept-Try fork sync + voice metadata hash migration
+        const parentHeader = { chat_metadata: { integrity: 'p1', depart: { title: 'the tavern' } } };
+        const parentSave = await post('/api/chats/save', { avatar_url: 'Hero.png', file_name: 'the tavern', chat: [parentHeader, { is_user: false, mes: 'Rain.' }] });
+        assert.equal(parentSave.status, 200);
+        const keptTryName = 'Depart Try 11111111-2222-4333-8444-555555555555';
+        const keptHeader = { chat_metadata: { integrity: 'k1', depart: { title: 'Kept Branch', forkOf: { chat: 'the tavern', at: 0, keptAt: Date.now() } } } };
+        const keptPath = path.join(dataRoot, 'default-user', 'chats', 'Hero', `${keptTryName}.jsonl`);
+        fs.writeFileSync(keptPath, `${JSON.stringify(keptHeader)}\n${JSON.stringify({ is_user: false, mes: 'Rain.' })}\n`);
+        const voiceDir = path.join(dataRoot, 'default-user', 'depart-voices');
+        fs.mkdirSync(voiceDir, { recursive: true });
+        const oldVoiceKey = crypto.createHash('sha256').update(JSON.stringify(['Hero.png', 'the tavern', 'p1'])).digest('hex');
+        const oldVoiceFile = path.join(voiceDir, `${oldVoiceKey}.json`);
+        fs.writeFileSync(oldVoiceFile, JSON.stringify({ voices: { narrator: 'N8' } }));
+
+        const ren = await post('/api/chats/rename', { avatar_url: 'Hero.png', original_file: 'the tavern', renamed_file: 'The Tavern' });
+        assert.equal(ren.status, 200, 'Case-only rename must succeed on case-insensitive filesystems');
+        assert.ok(ren.data.updatedForks?.[keptTryName], 'Parent rename must update Kept-Try forkOf.chat');
+        assert.ok(fs.readdirSync(path.join(dataRoot, 'default-user', 'chats', 'Hero')).includes('The Tavern.jsonl'));
+        const newVoiceKey = crypto.createHash('sha256').update(JSON.stringify(['Hero.png', 'The Tavern', 'p1'])).digest('hex');
+        assert.equal(fs.existsSync(path.join(voiceDir, `${newVoiceKey}.json`)), true, 'Voice metadata must move to new case-sensitive hash');
+        assert.equal(fs.existsSync(oldVoiceFile), false, 'Old voice metadata file must be cleaned up');
+
+        // Non-canonical image delete path still respects saved-story & world-book references
+        const imgFile = path.join(dataRoot, 'default-user', 'user', 'images', 'Hero', 'depart-20260101-1-42.jpg');
+        fs.mkdirSync(path.dirname(imgFile), { recursive: true });
+        fs.writeFileSync(imgFile, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        await post('/api/books/edit', { name: 'PortraitsBook', data: { entries: { 0: { uid: 0, comment: 'Mira', depart_portrait: { url: 'user/images/Hero/depart-20260101-1-42.jpg' } } } } });
+        const delImg = await post('/api/images/delete', { path: 'user/images/./Hero/depart-20260101-1-42.jpg' });
+        assert.equal(delImg.data.preserved, true, 'Normalized path must detect portrait referenced in world book');
+        assert.equal(fs.existsSync(imgFile), true);
+    } finally {
+        await srv.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('backend regressions (models, Say & Gemma): non-thinking Gemma 4, quoted Say & Do rejection, voice-scene history, and models.mjs stem/.GGUF handling', async () => {
+    // 1. Non-thinking Gemma 4 story turn & explicit empty <think> strip
+    const gemmaNoThink = detectModelCapabilities({
+        modelName: 'Gemma-4-27B-Instruct',
+        chatTemplate: '<|turn>user\n{{ msg }}<turn|>\n<|turn>model\n',
+    });
+    assert.equal(gemmaNoThink.promptFormat, 'gemma4');
+    assert.equal(gemmaNoThink.thinkingStyle, 'none');
+    const storyBuilt = await buildStoryRequest({
+        chat: [{ is_user: false, mes: 'The lantern flickers.' }, { is_user: true, mes: '> You look around.' }],
+        capabilities: gemmaNoThink,
+        countTokens: async (t) => Math.ceil(String(t || '').length / 4),
+    });
+    assert.equal(storyBuilt.prompt.includes('<|channel>thought'), false, 'Non-thinking Gemma 4 story turn must not emit <|channel>thought');
+    const rawExplicit = buildRawRequest({
+        systemPrompt: 'Sys',
+        prompt: 'Hi',
+        prefill: '<think>\n\n</think>\n\n',
+        capabilities: { promptFormat: 'gemma4', thinkingStyle: 'none' },
+    });
+    assert.equal(rawExplicit.prompt.includes('<|channel>thought'), false);
+
+    // 2. Quoted Say accepted & Do-mode multi-quote action rejected by voice parser
+    const quotedSay = { is_user: true, mes: '> You say "He called it "magic" earlier."' };
+    assert.equal(passage(quotedSay, 'dialogue', true).length, 1);
+    assert.equal(passage(quotedSay, 'dialogue', null).length, 1, 'user Say dialogue succeeds without forPlayer WAV preset');
+    assert.throws(() => passage(quotedSay, 'narrator', null), 'narrator-only mode still excludes user Say');
+    assert.ok(previousConversation([{}, quotedSay, { is_user: false, mes: 'Silence.' }], 1, null).includes('He called it "magic" earlier.'));
+    const doAction = { is_user: true, mes: '> You say "Hold on" and ask "Who\'s there?"' };
+    assert.throws(() => passage(doAction, 'full', true), 'Do-mode multi-quote action must be rejected by voice passage()');
+    assert.equal(previousConversation([{}, doAction], 1, null), '', 'Do-mode multi-quote action must not be extracted as You: dialogue');
+
+    // 3. voice-scene.mjs recent() scans prior user Say & Do turns cleanly
+    const { createSceneHistory } = await import('../server/relay/voice/script.mjs');
+    const hist = createSceneHistory();
+    const chat = [
+        {},
+        { is_user: false, mes: '"Watch out," Elena whispered.' },
+        { is_user: true, mes: '> You say "Who is there?"' },
+        { is_user: false, mes: '"Only me," she replied.' },
+    ];
+    assert.ok(Array.isArray(hist.recent(chat, 2, 'p1', () => 'k1', () => 'Elena')?.active));
+    assert.ok(Array.isArray(hist.recent([{}, chat[1], { is_user: true, mes: '> You open the door.' }, chat[3]], 2, 'p1', () => 'k1', () => 'Elena')?.active));
+
+    // 4. models.mjs resolves stem-prefix collisions (exact/longest match) and uppercase .GGUF + split parts
+    const { modelParts } = await import('../server/relay/models.mjs');
+    assert.deepEqual(
+        modelParts('/models/Qwen3-32B-Q4_K_M-00001-of-00002.GGUF'),
+        ['/models/Qwen3-32B-Q4_K_M-00001-of-00002.GGUF', '/models/Qwen3-32B-Q4_K_M-00002-of-00002.GGUF'],
+    );
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-models-reg-'));
+    try {
+        const big = Buffer.alloc(1024 * 1024 + 16, 0x41);
+        fs.writeFileSync(path.join(tmp, 'Qwen3-32B.gguf'), big);
+        fs.writeFileSync(path.join(tmp, 'Qwen3-32B-Q8_0.gguf'), big);
+        fs.writeFileSync(path.join(tmp, 'UPPER-MODEL.GGUF'), big);
+        let reportedModel = 'koboldcpp/Qwen3-32B-Q8_0';
+        const sw = createModelSwitch({
+            modelsDir: tmp,
+            adminDir: tmp,
+            engine: { modelName: async () => reportedModel, isLoaded: () => true },
+        });
+        assert.equal((await sw.detectCurrent()).id, 'qwen3-32b-q8-0', 'Exact longer stem must beat prefix stem collision');
+        reportedModel = 'koboldcpp/UPPER-MODEL';
+        assert.equal((await sw.detectCurrent()).id, 'upper-model', 'Uppercase .GGUF must strip extension case-insensitively');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('archetype voice regressions (compound nouns): sprite/archetype compound-noun & third-party guards, bare-noun alias filter, and default-key descriptive titles', () => {
+    const archRules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [{
+            id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+            excludePattern: '\\b(?:human|witch|wizard)\\b',
+            subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.9, vtlMax: 1.0 } }],
+        }],
+    });
+
+    // 1. Compound nouns & third-party introductions in human/witch/wizard cards stay null
+    assert.equal(archetypeVoice('Sprite Hunter', { comment: 'Sprite Hunter', key: ['Sprite Hunter', 'Hunter'], content: 'The Sprite Hunter is a tall human ranger who tracks sprites.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Sprite Hunter', { comment: 'Sprite Hunter', key: ['Sprite Hunter', 'Hunter'], content: 'He is a sprite hunter.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Clara Vance', { comment: 'Clara Vance', key: ['Clara'], content: 'A brilliant young witch. Hearth-sprite welfare is a cause close to her heart.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Lord Ashford', { comment: 'Lord Ashford', key: ['Ashford'], content: 'A wealthy wizard. A hearth-sprite named Pipkin serves his manor.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Goblin Slayer', { comment: 'Goblin Slayer', key: ['Goblin Slayer', 'Slayer'], content: 'The Goblin Slayer is a human warrior who hunts goblins.' }, [], null, archRules), null);
+    assert.equal(matchArchetypeVoice('Bram', { comment: 'Bram', content: 'Bram is a goblin hunter.' }, [], null, archRules), null);
+    assert.equal(matchArchetypeVoice('Rowan Mercer', { comment: 'Rowan Mercer', key: ['Rowan'], content: 'A human curse-breaker. Goblin politics occupy much of his day.' }, [], null, archRules), null);
+
+    // 2. Bare species-noun aliases from defaultTriggers("Sprite Hunter") / ("Goblin Slayer") stay excluded
+    assert.equal(archetypeVoice('Sprite Hunter', { comment: 'Sprite Hunter', key: ['Sprite Hunter', 'Sprite'], content: 'A human ranger who believes every sprite is a cunning hearth-sprite.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Goblin Slayer', { comment: 'Goblin Slayer', key: ['Goblin Slayer', 'Goblin'], content: 'A human warrior who hunts the goblin, a cunning goblin.' }, [], null, archRules), null);
+
+    // 3. Descriptive titles cast cleanly even with default editor key: [name] or entry: null
+    assert.equal(archetypeVoice('Pip the Hearth-Sprite', { comment: 'Pip the Hearth-Sprite', key: ['Pip the Hearth-Sprite'], content: 'Loyal and quick to bow.' }, [], null, { enabled: true })?.profile, 'sprite-adult-neutral');
+    assert.equal(archetypeVoice('Pip (young hearth-sprite)', null, [], null, { enabled: true })?.profile, 'sprite-young-neutral');
+    assert.ok(matchArchetypeVoice('Grish the Goblin', { comment: 'Grish the Goblin', key: ['Grish the Goblin'], content: 'Works behind the marble desk.' }, [], null, archRules));
+    assert.equal(archetypeVoice('Pipkin', { comment: 'Pipkin', content: 'A loyal hearth-sprite who serves a wizard.' }, [], null, { enabled: true })?.profile, 'sprite-adult-neutral');
+});
+
+test('archetype voice regressions (boundaries): voice-archetypes internal pattern length + noun boundaries + hyphen/prep/third-party guards', () => {
+    const archRules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [
+            {
+                id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+                excludePattern: '\\b(?:human|witch|wizard)\\b',
+                subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.9, vtlMax: 1.0 } }],
+            },
+            {
+                id: 'orc', label: 'Orc', nounPattern: '(?:half[ -]?)?orc',
+                excludePattern: '\\b(?:human|witch|wizard)\\b',
+                subtypes: [{ id: 'deep', label: 'Deep', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.85, vtlMax: 0.95 } }],
+            },
+        ],
+    });
+
+    // 1. Multi-alias Story Card names no longer exceed 400-char safeRegex cap and silently drop forward matcher
+    assert.ok(
+        matchArchetypeVoice(
+            'Grish Ironfang',
+            { comment: 'Grish Ironfang', key: ['Grish Ironfang', 'Grish', 'Ironfang', 'Vault Clerk Grish'], content: 'Grish Ironfang is an old goblin banker.' },
+            [],
+            null,
+            archRules,
+        ),
+        'Multi-alias archetype card must compile forward matcher cleanly',
+    );
+
+    // 2. Archetype noun boundaries block plurals, possessives, -like, and substring collisions ("orchid")
+    assert.equal(matchArchetypeVoice('Clara Vance', { comment: 'Clara Vance', content: 'Clara Vance is a goblin-like trickster who studies goblins.' }, [], null, archRules), null);
+    assert.equal(matchArchetypeVoice('Clara Vance', { comment: 'Clara Vance', content: "Clara Vance holds a goblin's key." }, [], null, archRules), null);
+    assert.equal(matchArchetypeVoice('Lina', { comment: 'Lina', content: 'Lina is an orchid florist.' }, [], null, archRules), null);
+
+    // 3. Hyphenated compounds (-hunter/-slayer), prepositional titles ("of the ..."), third-party forward clauses, and hyphenated speaker collisions stay rejected
+    assert.equal(archetypeVoice('Marcus', { comment: 'Marcus', content: 'Marcus is a sprite-hunter.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Marcus', { comment: 'Marcus', content: 'Marcus is a goblin-slayer.' }, [], null, archRules), null);
+    assert.equal(archetypeVoice('Champion of the Hearth-Sprite', null, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Bram of the Goblin', null, [], null, archRules), null);
+    assert.equal(archetypeVoice('Lord Ashford', { comment: 'Lord Ashford', content: 'Lord Ashford, a hearth-sprite named Pipkin serves him.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Lord Ashford', { comment: 'Lord Ashford', content: 'Lord Ashford, a goblin named Grish manages his vault.' }, [], null, archRules), null);
+    assert.equal(archetypeVoice('Hearth', null, ['A loyal hearth-sprite bows.'], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Hearth', { comment: 'Hearth', content: 'Hearth is a human doctor who met a hearth-sprite.' }, [], null, { enabled: true }), null);
+
+    // 4. Subsequent legitimate forward match after a compound mention still succeeds
+    assert.equal(
+        archetypeVoice('Pipkin', { comment: 'Pipkin', content: 'Pipkin fears sprite hunters, yet Pipkin is a gentle hearth-sprite.' }, [], null, { enabled: true })?.profile,
+        'sprite-adult-neutral',
+    );
+    assert.ok(
+        matchArchetypeVoice('Grish', { comment: 'Grish', content: 'Grish despises goblin hunters, for Grish is a clever goblin.' }, [], null, archRules),
+    );
+});
+
+test('voice alignment regressions: reactionMask speaker alignment, long-story speechContext history, and archetypes third-party/case/unicode/reverse/hyphen guards', async () => {
+    const { withReactions, splitSpeech, priorStamp, createSceneHistory, LOOKBACK } = await import('../server/relay/voice/script.mjs');
+    const { speechContext, passage } = await import('../server/relay/voice/playback.mjs');
+    const { archetypeIntroductions } = await import('../server/relay/voice/archetypes.mjs');
+
+    // 1. withReactions record/replay preserves exact span count & speaker alignment for resolved non-explicit speakers
+    const textA = 'Elena starts crying. "I can\'t do this," she whispers. "Stay back," Marcus warns.';
+    const rawA = splitSpeech(textA);
+    rawA.find(s => s.dialogue && s.text.includes("can't")).speaker = 'Elena';
+    const maskA = [];
+    const plannedA = withReactions(rawA, { record: maskA });
+    assert.deepEqual(maskA, [false], 'Adjacent reaction matching resolved speaker must be suppressed');
+    const replayedA = passage({ is_user: false, mes: textA }, 'full', null, maskA);
+    assert.equal(replayedA.length, plannedA.length, 'Replayed speakChunk spans must align 1:1 with planned spans');
+    assert.equal(replayedA.some(s => s.reaction), false);
+
+    const textB = '"Please don\'t go." Elena bursts into tears. "Stay back," Marcus warns.';
+    const rawB = splitSpeech(textB);
+    rawB.find(s => s.dialogue && s.text.includes('Please')).speaker = 'Elena';
+    const maskB = [];
+    const plannedB = withReactions(rawB, { record: maskB });
+    const replayedB = passage({ is_user: false, mes: textB }, 'full', null, maskB);
+    assert.equal(replayedB.length, plannedB.length);
+
+    // 2. speechContext decodes 2*LOOKBACK turns so priorStamp & ctx.history.recent() work past message 12
+    const lines = [{ chat_metadata: {} }];
+    for (let i = 0; i < 16; i++) {
+        lines.push({ is_user: false, mes: i === 13 ? '"Wait by the lantern," Elena whispers.' : `Passage ${i}.` });
+    }
+    const jsonl = lines.map(l => JSON.stringify(l)).join('\n');
+    const chat13 = speechContext(jsonl, 13);
+    const chat14 = speechContext(jsonl, 14);
+    assert.equal(priorStamp(chat13, 13), priorStamp(chat14, 13), 'priorStamp(chat, 13) must match across consecutive speechContext slices past LOOKBACK');
+    const hist = createSceneHistory();
+    const keyAt13 = i => `${i}:${priorStamp(chat13, i)}`;
+    const keyAt14 = i => `${i}:${priorStamp(chat14, i)}`;
+    hist.remember(13, keyAt13(13), 'prof', [{ dialogue: true, speaker: 'spk-elena', text: 'Wait by the lantern,', paragraph: 0 }], [{ source: 'explicit' }]);
+    const rec = hist.recent(chat14, 14, 'prof', keyAt14, id => (id === 'spk-elena' ? 'Elena' : ''));
+    assert.ok(rec.active.includes('Elena'), 'Long saved story past index 12 must retain scene history');
+    assert.equal(LOOKBACK, 11);
+
+    // 3. Third-party sentences in card bio (sentence > 0) and depart_context do not miscast human/witch/wizard cards
+    const archRules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [
+            {
+                id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+                excludePattern: '\\b(?:human|witch|wizard)\\b',
+                subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.9, vtlMax: 1.0 } }],
+            },
+            {
+                id: 'automaton', label: 'Automaton', nounPattern: 'automaton',
+                excludePattern: '\\b(?:human|detective)\\b',
+                subtypes: [{ id: 'brass', label: 'Brass', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.95, vtlMax: 1.05 } }],
+            },
+            {
+                id: 'starborn', label: 'Starborn', nounPattern: 'starborn',
+                subtypes: [{ id: 'calm', label: 'Calm', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.98, vtlMax: 1.02 } }],
+            },
+            {
+                id: 'dragon', label: 'Dragon', nounPattern: 'dragon',
+                excludePattern: '\\b(?:human|mortal)\\b',
+                subtypes: [{ id: 'deep', label: 'Deep', match: {}, voice: { baseVoice: 'S1', vtlMin: 0.85, vtlMax: 0.95 } }],
+            },
+        ],
+    });
+    assert.equal(matchArchetypeVoice('Clara Vance', { comment: 'Clara Vance', key: ['Clara Vance', 'Clara'], content: 'Clara Vance is a sharp-witted human scholar.', depart_context: 'An elderly goblin warned her about the curse at the harbor.' }, [], null, archRules), null);
+    assert.equal(matchArchetypeVoice('Inspector Reid', { comment: 'Inspector Reid', key: ['Inspector Reid', 'Reid'], content: 'Inspector Reid is a weary human detective. A clockwork automaton guards the evidence room.' }, [], null, archRules), null);
+    assert.equal(archetypeVoice('Pipkin', { comment: 'Pipkin', content: 'Small and earnest. Race: hearth-sprite.' }, [], null, { enabled: true })?.profile, 'sprite-adult-neutral');
+
+    // 4. Case-insensitive role matching in named introductions while preserving capitalized speaker requirement
+    const archIntros = archetypeIntroductions([
+        { dialogue: false, text: "A young Starborn named Kael steps onto the bridge. Old goblin named Grish shuffles out. An old goblin named nobody whispers." },
+    ], archRules);
+    assert.ok(archIntros.has('Kael') && archIntros.has('Grish') && !archIntros.has('nobody'));
+    const spriteIntros = testArchetypeIntroductions([{ dialogue: false, text: 'Old sprite named Pip bows deeply. A sprite named nobody hides.' }]);
+    assert.ok(spriteIntros.has('Pip') && !spriteIntros.has('nobody'));
+
+    // 5. Unicode regex validation rejects invalid escapes instead of silently dropping nounRe/excludeRe
+    const badEsc = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [
+            { id: 'bad-noun', label: 'Bad', nounPattern: 'half\\-orc', subtypes: [{ id: 'd', label: 'D', match: {}, voice: { baseVoice: 'S1' } }] },
+            { id: 'bad-excl', label: 'BadEx', nounPattern: 'sprite', excludePattern: 'half\\-sprite|human', subtypes: [{ id: 'd', label: 'D', match: {}, voice: { baseVoice: 'S1' } }] },
+        ],
+    });
+    assert.equal(badEsc.archetypes.length, 0, 'Invalid unicode-mode escapes must fail validation closed');
+
+    // 6. Reverse compound/lowercase-surname guards + hyphenated/non-final compound aliases + hyphenated epithets
+    assert.equal(archetypeVoice('Sprite-Hunter', { comment: 'Sprite-Hunter', key: ['Sprite-Hunter', 'Hunter'], content: 'He is a sprite hunter.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Sprite Hunter Bram', { comment: 'Sprite Hunter Bram', key: ['Sprite Hunter Bram', 'Hunter', 'Bram'], content: 'Sprite Hunter Bram is a human ranger.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Clara Hunter', { comment: 'Clara Hunter', key: ['Clara Hunter', 'Clara', 'Hunter'], content: 'Clara Hunter is a human detective investigating a sprite hunter.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Elena Ward', { comment: 'Elena Ward', key: ['Elena Ward', 'Elena', 'Ward'], content: 'Elena Ward is a human mage studying an ancient goblin ward.' }, [], null, archRules), null);
+    assert.equal(archetypeVoice('Marcus', { comment: 'Marcus', content: 'Marcus is a sprite-friend. He is human.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Aldric', { comment: 'Aldric', content: 'Aldric is a dragon-touched human paladin.' }, [], null, archRules), null);
+    assert.equal(archetypeVoice('Oren', { comment: 'Oren', content: 'Oren is an ancient sprite-king.' }, [], null, { enabled: true })?.profile, 'sprite-old-neutral');
+});
+
+test('archetype voice regressions (subtypes & titles): hyphen-title suffix, fail-closed subtype cuePattern, role-prefixed safeNames, transitive called & excludeRe, clean-before-test intros, and cached sameSpeaker reactions', async () => {
+    const { withReactions, splitSpeech } = await import('../server/relay/voice/script.mjs');
+    const { archetypeIntroductions } = await import('../server/relay/voice/archetypes.mjs');
+
+    const rules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [
+            {
+                id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+                excludePattern: '\\b(?:human|witch|wizard|detective)\\b',
+                subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1' } }],
+            },
+            {
+                id: 'dragon', label: 'Dragon', nounPattern: 'dragon',
+                excludePattern: '\\b(?:human|mortal)\\b',
+                subtypes: [{ id: 'deep', label: 'Deep', match: {}, voice: { baseVoice: 'S1' } }],
+            },
+            {
+                id: 'half-orc', label: 'Half-Orc', nounPattern: 'half-orc',
+                subtypes: [{ id: 'd', label: 'D', match: {}, voice: { baseVoice: 'S1' } }],
+            },
+            {
+                id: 'fae', label: 'Fae', nounPattern: 'fée',
+                subtypes: [{ id: 'd', label: 'D', match: {}, voice: { baseVoice: 'S1' } }],
+            },
+        ],
+    });
+
+    // 1. Consumed hyphen-title suffix blocks possessives/compounds while keeping age/gender, roles, intros & dialogue attribution
+    assert.equal(archetypeVoice('Clara', { content: "Clara is the sprite-queen's human handmaiden." }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Aldric', { content: "Aldric is the dragon-lord's human knight." }, [], null, rules), null);
+    assert.equal(matchArchetypeVoice('Bram', { content: "Bram is a goblin-king's captive. He is human." }, [], null, rules), null);
+    assert.equal(archetypeVoice('Bram', { content: 'Bram is a sprite-king hunter. He is human.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Nora', { content: 'Nora is a sprite-girl.' }, [], null, { enabled: true })?.profile, 'sprite-young-female');
+    assert.equal(archetypeVoice('Oren', { content: 'Oren is a sprite-elder.' }, [], null, { enabled: true })?.profile, 'sprite-old-neutral');
+    assert.equal(archetypeVoice('Sprite-King', null, [], null, { enabled: true })?.profile, 'sprite-adult-neutral');
+    assert.ok(testArchetypeIntroductions([{ dialogue: false, text: 'An ancient sprite-king named Oren enters.' }]).has('Oren'));
+    assert.ok(archetypeIntroductions([{ dialogue: false, text: 'A young goblin-prince named Grish enters.' }], rules).has('Grish'));
+    assert.equal(splitSpeech('The sprite-king says, "Enter."', { voiceArchetypes: TEST_SPRITE_ARCHETYPES }).find(s => s.dialogue)?.speaker, 'sprite-king');
+
+    // 2. Invalid unicode cuePattern in normalizeSubtype fails closed instead of hijacking default subtype
+    const cueRules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [{
+            id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+            subtypes: [
+                { id: 'cursed-only', match: { cuePattern: 'half\\-dead' }, voice: { baseVoice: 'S1' } },
+                { id: 'default', match: {}, voice: { baseVoice: 'S1' } },
+            ],
+        }],
+    });
+    assert.equal(matchArchetypeVoice('Grish', { content: 'Grish is a cheerful goblin.' }, [], null, cueRules)?.subtype, 'default');
+
+    // 3. Role-prefixed Story Cards keep their proper first-name alias
+    assert.equal(archetypeVoice('Hearth-Sprite Pipkin', { comment: 'Hearth-Sprite Pipkin', key: ['Hearth-Sprite Pipkin', 'Pipkin'], content: 'Pipkin is an elderly hearth-sprite.' }, [], null, { enabled: true })?.profile, 'sprite-old-neutral');
+    assert.ok(matchArchetypeVoice('Goblin Grish', { comment: 'Goblin Grish', key: ['Goblin Grish', 'Grish'], content: 'Grish is an elderly goblin banker.' }, [], null, rules));
+
+    // 4. Transitive "called <Name>" & weak reverse/depart_context respect excludeRe on human cards
+    assert.equal(archetypeVoice('Clara Vance', { key: ['Clara Vance', 'Clara'], content: 'Clara Vance is a kind human witch.', depart_context: 'A hearth-sprite called Clara to the kitchen during the fire.' }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Elena', { key: ['Elena'], content: 'Elena is a human detective.', depart_context: 'The goblin called Elena a liar at the bank.' }, [], null, rules), null);
+    assert.equal(archetypeVoice('Clara Vance', { key: ['Clara Vance', 'Clara'], content: 'Clara Vance is a kind human witch. The hearth-sprite Clara freed still writes to her.' }, [], null, { enabled: true }), null);
+    assert.equal(testArchetypeIntroductions([{ dialogue: false, text: 'A hearth-sprite called Marcus to the door.' }]).size, 0);
+    assert.equal(archetypeIntroductions([{ dialogue: false, text: 'The goblin called Elena a thief.' }], rules).size, 0);
+
+    // 5. archetypeIntroductions normalizes typographic dashes and NFD accents before nounRe pre-check
+    assert.ok(archetypeIntroductions([{ dialogue: false, text: 'A young half–orc named Krag steps out.' }], rules).has('Krag'));
+    assert.ok(archetypeIntroductions([{ dialogue: false, text: 'A young fe\u0301e named Lyra smiles.' }], rules).has('Lyra'));
+
+    // 6. withReactions sameSpeaker comparator suppresses adjacent reactions across multi-word canonical names
+    const cachedSpans = splitSpeech('Elena starts crying. "I can\'t do this," she whispers.');
+    cachedSpans.find(s => s.dialogue).speaker = 'Elena Vance';
+    const out = withReactions(cachedSpans, { sameSpeaker: (a, b) => a === b || (a === 'Elena Vance' && b === 'Elena') });
+    assert.equal(out.some(s => s.reaction), false, 'Cached canonical speaker name must suppress identical adjacent reaction');
+});
+
+test('speaker identity regressions: playerName->PLAYER sameSpeaker parity, self-named bio cards with wizard mentions, and two-word transitive called', async () => {
+    const { passageCast } = await import('../server/relay/voice/playback.mjs');
+    const { createSceneHistory } = await import('../server/relay/voice/script.mjs');
+    const { archetypeIntroductions } = await import('../server/relay/voice/archetypes.mjs');
+
+    // 1. sameSpeaker normalizes playerName & first word to PLAYER on both first play and cached replay
+    const fakeCtx = {
+        history: createSceneHistory(),
+        labels: new Map(),
+        session: { speakerId: s => `spk-${s.toLowerCase()}` },
+    };
+    const chat = [{}, { is_user: false, mes: 'Alex starts crying. "I can\'t do this," Alex whispers.' }];
+    const first = passageCast(fakeCtx, chat, 0, [], [], new Map(), 'Alex Mercer', true, () => '').finalize(true);
+    const second = passageCast(fakeCtx, chat, 0, [], [], new Map(), 'Alex Mercer', true, () => '').finalize(true);
+    assert.equal(first.spans.some(s => s.reaction), false);
+    assert.equal(second.spans.some(s => s.reaction), false, 'Cached player replay must match first play and suppress adjacent reaction');
+    const mixed = passageCast(fakeCtx, [{}, { is_user: false, mes: 'Alex starts crying. "I can\'t do this," you whisper.' }], 0, [], [], new Map(), 'Alex Mercer', true, () => '').finalize(false);
+    assert.equal(mixed.spans.some(s => s.reaction), false);
+
+    // 2. Self-named "<role> named <self>" in bioFields qualifies as directCard even when mentioning humans/wizards
+    const rules = normalizeVoiceArchetypes({
+        enabled: true,
+        archetypes: [{
+            id: 'goblin', label: 'Goblin', nounPattern: 'goblin',
+            excludePattern: '\\b(?:human|witch|wizard|detective)\\b',
+            subtypes: [{ id: 'gruff', label: 'Gruff', match: {}, voice: { baseVoice: 'S1' } }],
+        }],
+    });
+    assert.equal(archetypeVoice('Pipkin', { key: ['Pipkin'], content: 'A young hearth-sprite named Pipkin who serves a human wizard.' }, [], null, { enabled: true })?.profile, 'sprite-young-neutral');
+    assert.equal(archetypeVoice('Pipkin', { key: ['Pipkin'], content: 'He is a young hearth-sprite named Pipkin who serves a human wizard.' }, [], null, { enabled: true })?.profile, 'sprite-young-male');
+    assert.ok(matchArchetypeVoice('Grish', { key: ['Grish'], content: 'A gnarled goblin named Grish who guards the vaults from human thieves.' }, [], null, rules));
+
+    // 3. Two-word transitive "called <First Last> <complement>" stays rejected
+    assert.equal(testArchetypeIntroductions([{ dialogue: false, text: 'A hearth-sprite called Marcus Vance to the door.' }]).size, 0);
+    assert.equal(archetypeIntroductions([{ dialogue: false, text: 'The goblin called Elena Vance a liar.' }], rules).size, 0);
+    assert.equal(archetypeVoice('Marcus', { key: ['Marcus', 'Marcus Vance'], content: 'Marcus is a young scholar.' }, ['A hearth-sprite called Marcus Vance to the door.'], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Elena', { key: ['Elena', 'Elena Vance'], content: 'Elena is a sharp investigator.' }, ['The goblin called Elena Vance a liar.'], null, rules), null);
+
+    // 4. Strict-case surname prefix keeps legitimate "<role> called <Name> <verb> <prep|article>" introductions & blocks transitive/possessive "named"
+    assert.ok(testArchetypeIntroductions([{ dialogue: false, text: 'A hearth-sprite called Pipkin stepped into the room.' }]).has('Pipkin'));
+    assert.equal(archetypeVoice('Pipkin', { key: ['Pipkin'], content: 'A young hearth-sprite called Pipkin serves the manor.' }, [], null, { enabled: true })?.profile, 'sprite-young-neutral');
+    assert.ok(archetypeIntroductions([{ dialogue: false, text: 'An elderly goblin called Grish peered over the counter.' }], rules).has('Grish'));
+    assert.ok(matchArchetypeVoice('Grish', { key: ['Grish'], content: 'A gnarled goblin called Grish guards the vaults.' }, [], null, rules));
+    assert.equal(archetypeVoice('Clara', { key: ['Clara'], content: 'Clara is a human witch. The sprite-king named Clara his champion.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Arthur', { key: ['Arthur'], content: 'Arthur is not a sprite. The sprite-king named Arthur his heir.' }, [], null, { enabled: true }), null);
+    assert.equal(archetypeVoice('Clara', { key: ['Clara'], content: "Clara is a human witch. A hearth-sprite named Clara's father in the testimony." }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Elena', { key: ['Elena'], content: 'Elena is a human detective. The goblin named Elena as a suspect.' }, [], null, rules), null);
+
+    // 5. Single- and two-word possessives ('s / ’s) stay blocked in intros, reverse, and self-named cards
+    assert.equal(testArchetypeIntroductions([{ dialogue: false, text: "A hearth-sprite called Marcus's name. A hearth-sprite called Marcus Vance's name." }]).size, 0);
+    assert.equal(archetypeIntroductions([{ dialogue: false, text: "The goblin called Elena's name. The goblin called Elena Vance’s name." }], rules).size, 0);
+    assert.equal(archetypeVoice('Clara', { key: ['Clara'], content: "Clara is a human witch. A hearth-sprite named Clara Vance's father in the testimony." }, [], null, { enabled: true }), null);
+    assert.equal(matchArchetypeVoice('Elena', { key: ['Elena'], content: "Elena is a human detective. The goblin named Elena Vance's brother in the testimony." }, [], null, rules), null);
+});
+
+test('voice playback: World-Rules-tuned choices win over untuned allChoices so dramatic lines preserve actor identity & cue remaps', async () => {
+    const { planPassage, speakChunk } = await import('../server/relay/voice/playback.mjs');
+    const { createReplayBudget, createVoiceAhead } = await import('../server/relay/voice/cache.mjs');
+    const { StoryVoices } = await import('../server/relay/voice/session.mjs');
+    const { createSceneHistory } = await import('../server/relay/voice/script.mjs');
+
+    const makeWav = (fillByte) => makePcmWav({ frames: 3000, fillByte });
+
+    const baseWav = makeWav(0x11);
+    const cryWav = makeWav(0x22);
+    const whineWav = makeWav(0x33);
+    const rawPresets = [{
+        id: 'P1',
+        defaultFor: 'Pippin',
+        forPlayer: false,
+        pronunciation: '',
+        hash: 'a'.repeat(64),
+        hasPerformance: true,
+        base: {
+            transcript: 'Base actor line.',
+            seed: 331,
+            performance: { temperature: 0.7, top_p: 0.96 },
+            read: () => Buffer.from(baseWav),
+        },
+        rawStyles: {
+            cry: { transcript: 'Cry cue line.', seed: 444, performance: { temperature: 0.8, top_p: 0.96 }, read: () => Buffer.from(cryWav) },
+            sob: { transcript: 'Sob cue line.', seed: 445, performance: { temperature: 0.8, top_p: 0.96 }, read: () => Buffer.from(cryWav) },
+            whine: { transcript: 'Raw whine line.', seed: 555, performance: { temperature: 0.79, top_p: 0.96 }, read: () => Buffer.from(whineWav) },
+        },
+        manifestStyles: {},
+    }];
+
+    const worldRules = {
+        enabled: true,
+        voicePresets: { allowDefaultPresets: true },
+        voicePerformance: {
+            cues: { P1: { whine: 'normal' } },
+        },
+    };
+    const choices = presetsForRules(rawPresets, worldRules);
+    const allChoices = presetsForRules(rawPresets);
+
+    const renderedJobs = [];
+    const fakeWorker = {
+        directTts: false,
+        available: () => true,
+        render: async (job) => {
+            renderedJobs.push({
+                text: job.text,
+                transcript: job.transcript,
+                delivery: job.performance?.delivery,
+                hasIdentity: Buffer.isBuffer(job.identity),
+                identitySample: job.identity ? job.identity[44] : null,
+                audioSample: job.audio ? job.audio[44] : null,
+            });
+            return makeWav(0x44);
+        },
+    };
+
+    const msg = { is_user: false, is_system: false, mes: '"I am so sorry," Pippin sobbed quietly. "It is not fair," Pippin whined.' };
+    const chat = [{ chat_metadata: { integrity: 'vp-1', book: 'Book1' } }, msg];
+    const rows = [{ book: 'Book1', key: 'k1', revision: 'r1', entry: { uid: 0, comment: 'Pippin', depart_type: 'character', key: ['Pippin'] } }];
+    const session = new StoryVoices({ render: async () => makeWav(0x44), card: { read: () => null, publish: () => false } });
+    const ctx = {
+        dirs: { worlds: os.tmpdir() },
+        key: path.join(os.tmpdir(), 'vp-test.jsonl'),
+        meta: chat[0].chat_metadata,
+        books: [],
+        read: () => chat,
+        current: () => true,
+        session,
+        labels: new Map(),
+        plans: new Map(),
+        replay: createReplayBudget().open(),
+        history: createSceneHistory(),
+        lifetime: new AbortController(),
+    };
+    const pippinId = session.speakerId('pippin');
+    const preferred = id => (id === pippinId ? choices[0] : null);
+
+    const planned = await planPassage({
+        ctx, body: { index: 0, mode: 'dialogue', expected: msg.mes },
+        signal: new AbortController().signal, draft: null,
+        deps: {
+            rows, choices, player: null, preferred, live: () => {}, busy: () => false,
+            shareCast: (_k, fn) => fn(), castPassage: async () => null, predict: () => {}, worldRules,
+        },
+    });
+    assert.equal(planned.count, 2);
+
+    const deps = {
+        worker: fakeWorker, ahead: createVoiceAhead(fakeWorker),
+        rows, choices, allChoices, player: null, preferred, options: { recipes: [] },
+        live: () => {}, design: () => async () => ({}), busy: () => false, worldRules, cancelPreseed: null,
+    };
+    const signal = new AbortController().signal;
+    await speakChunk({ ctx, body: { token: planned.token, part: 0 }, signal, draft: null, emit: null, deps });
+    await speakChunk({ ctx, body: { token: planned.token, part: 1 }, signal, draft: null, emit: null, deps });
+
+    assert.equal(renderedJobs.length, 2);
+    // Part 0 ("sobbed" -> sob/cry): MUST keep actor baseWav as `identity` and carry delivery metadata!
+    assert.equal(renderedJobs[0].hasIdentity, true, 'Dramatic delivery must pass actor base recording as identity (not zero it out via untuned allChoices)');
+    assert.equal(renderedJobs[0].identitySample, 0x11, 'identity WAV must be the actor base recording');
+    assert.ok(renderedJobs[0].delivery, 'performance.delivery must be preserved from World-Rules-tuned choices');
+    // Part 1 ("whined" -> mapped to normal by worldRules.voicePerformance.cues.P1.whine): MUST use baseWav, NOT raw whineWav!
+    assert.equal(renderedJobs[1].delivery, 'whine');
+    assert.equal(renderedJobs[1].transcript, 'Base actor line.', 'World-Rules cue remap whine->normal must win over untuned allChoices');
+    assert.equal(renderedJobs[1].audioSample, 0x11, 'Remapped whine->normal cue must read base actor WAV');
+    assert.equal(renderedJobs[1].identitySample, 0x11, 'Identity must remain the base actor WAV');
+
+    // previousConversation must honor custom worldRules archetype nounPattern role tags
+    const archRules = {
+        enabled: true,
+        voiceArchetypes: { enabled: true, archetypes: [{ id: 'sprite', nounPattern: 'frost sprite', thirdPersonSpeech: true }] },
+    };
+    const roleChat = [{}, { is_user: false, mes: '"Wait for me," the frost sprite whispered.' }, { is_user: false, mes: 'Silence.' }];
+    assert.match(previousConversation(roleChat, 1, null, 3, archRules), /^frost sprite: Wait for me/);
+    assert.equal(previousConversation(roleChat, 1, null, 3, null).includes('frost sprite:'), false);
+});
+
+test('voice attribution: same-paragraph pronoun continuation recovers vocative-rejected 2nd quote without misattributing speaker switches', async () => {
+    const { parsePassage, startAttribution } = await import('../server/relay/voice/script.mjs');
+
+    const rows = [
+        { book: 'B', key: 'k1', revision: 'r1', entry: { uid: 0, comment: 'Bram', depart_type: 'character', key: ['Bram'] } },
+        { book: 'B', key: 'k2', revision: 'r2', entry: { uid: 1, comment: 'Mira', depart_type: 'character', key: ['Mira'] } },
+        { book: 'B', key: 'k3', revision: 'r3', entry: { uid: 2, comment: 'Orin', depart_type: 'character', key: ['Orin'] } },
+    ];
+
+    // 1. Positive case: Quote 1 resolves to Bram; 2-sentence pronoun beat mentions Orin and ends with speech verb + comma;
+    // Quote 2 addresses Mira and the caster hallucinates "Mira" -> MUST recover to Bram (not Narrator!).
+    const text1 = [
+        'Bram wipes his hands on his apron and steps toward the hall.',
+        '"Yes, right away!" He scoops Orin gently onto his shoulder. He raises his voice toward the kitchen, "Mira, bring the lantern now!"',
+    ].join('\n\n');
+    const t1 = startAttribution(parsePassage(text1), {
+        rows, defaults: ['Bram', 'Mira'], player: true, scene: { prior: new Map() },
+    });
+    await t1.finish(async () => ({ 1: 'Bram', 2: 'Mira' }), '');
+    const q1 = t1.spans.filter(s => s.dialogue);
+    assert.equal(q1.length, 2);
+    assert.equal(q1[0].speaker, 'Bram');
+    assert.equal(q1[1].speaker, 'Bram', 'Same-paragraph pronoun beat ending in speech verb must carry Bram across vocative rejection');
+
+    // 2. Negative case: coordinated clause with another character ("and Mira calls out") MUST NOT be hijacked by Bram!
+    const text2 = [
+        'Bram checks his satchel.',
+        '"Stay put." He turns and Mira calls out, "Bram, behind you!"',
+    ].join('\n\n');
+    const t2 = startAttribution(parsePassage(text2), {
+        rows, defaults: ['Bram', 'Mira'], player: true, scene: { prior: new Map() },
+    });
+    await t2.finish(async () => ({ 1: 'Bram', 2: 'Bram' }), '');
+    const q2 = t2.spans.filter(s => s.dialogue);
+    assert.equal(q2[0].speaker, 'Bram');
+    assert.notEqual(q2[1].speaker, 'Bram', 'Quote addressing Bram after "and Mira calls out" must never be attributed to Bram');
+
+    // 3. Negative case: pronoun mismatch against established speaker pronoun ("Mira ... her ..." then "He shakes his head,") MUST NOT carry Mira!
+    const text3 = [
+        'Mira wipes her brow and steps back.',
+        '"Hold on." He shakes his head, "Orin, wait!"',
+    ].join('\n\n');
+    const t3 = startAttribution(parsePassage(text3), {
+        rows, defaults: ['Bram', 'Mira', 'Orin'], player: true, scene: { prior: new Map() },
+    });
+    await t3.finish(async () => ({ 1: 'Mira', 2: 'Orin' }), '');
+    const q3 = t3.spans.filter(s => s.dialogue);
+    assert.equal(q3[0].speaker, 'Mira');
+    assert.equal(q3[1].speaker, '', 'Conflicting pronoun against prior paragraph must stay unresolved rather than carry Mira');
+});
+
+test('voice worker & image quant regressions: 8bit quant parsing, progressive PCM worker isolation, and 8/24-bit WAV normalizer', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { scanImageCategory } = await import('../server/relay/image_models.mjs');
+    const { createSpeechWorker } = await import('../server/relay/voice/worker.mjs');
+    const { normalizeAudioTo24kWav, silentRefWav } = await import('../server/relay/voice/presets.mjs');
+
+    // 1. image_models.mjs: underscore-delimited *_8bit must report '8-bit', not '4-bit'
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-p110-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const mDir = path.join(tmp, 'standard', 'flux2_klein_8bit');
+    fs.mkdirSync(mDir, { recursive: true });
+    fs.writeFileSync(path.join(mDir, 'model_index.json'), '{}');
+    const scanned = scanImageCategory(tmp, 'standard');
+    assert.equal(scanned.length, 1);
+    assert.equal(scanned[0].quant, '8-bit', 'underscore *_8bit model folder must parse as 8-bit');
+
+    // 2. Throwing inside active.piece(pcm) (client disconnect) must NOT SIGKILL the shared MLX worker!
+    let spawns = 0;
+    let kills = 0;
+    const validWav = silentRefWav();
+    const fakeLaunch = () => {
+        spawns++;
+        const proc = new EventEmitter();
+        proc.stdout = new PassThrough();
+        proc.stdin = new PassThrough();
+        proc.pid = 99990 + spawns;
+        proc.kill = () => { kills++; };
+        proc.stdin.on('data', (chunk) => {
+            const lines = chunk.toString('utf8').trim().split('\n').filter(Boolean);
+            for (const _line of lines) {
+                setImmediate(() => {
+                    proc.stdout.write(`pcm ${Buffer.alloc(480).toString('base64')}\n`);
+                    proc.stdout.write(`pcm ${Buffer.alloc(480).toString('base64')}\n`);
+                    proc.stdout.write(`${validWav.toString('base64')}\n`);
+                });
+            }
+        });
+        setImmediate(() => proc.stdout.write('imported\n'));
+        return proc;
+    };
+    const worker = createSpeechWorker(() => false, { backend: 'mlx', available: () => true, launch: fakeLaunch });
+    t.after(() => worker.close());
+
+    let pieceCalls = 0;
+    const wav1 = await worker.render({ text: 'First sentence', seed: 1 }, undefined, () => {
+        pieceCalls++;
+        throw new Error('Client disconnected mid-stream');
+    });
+    assert.ok(Buffer.isBuffer(wav1), 'worker job must still resolve cleanly after piece() throws');
+    assert.equal(pieceCalls, 1, 'throwing piece() callback must be detached immediately');
+    assert.equal(kills, 0, 'throwing piece() callback must NEVER SIGKILL the shared MLX worker');
+    const wav2 = await worker.render({ text: 'Second sentence', seed: 2 });
+    assert.ok(Buffer.isBuffer(wav2));
+    assert.equal(spawns, 1, 'second request must reuse the exact same warm MLX worker process');
+
+    // 4. P2: WAV normalizer handles 8-bit and 24-bit PCM cleanly and rejects sampleRate === 0
+    const mkCustomWav = (bits, sampleRate, dataBuf) => {
+        const hdr = Buffer.alloc(44);
+        hdr.write('RIFF', 0);
+        hdr.writeUInt32LE(36 + dataBuf.length, 4);
+        hdr.write('WAVEfmt ', 8);
+        hdr.writeUInt32LE(16, 16);
+        hdr.writeUInt16LE(1, 20); // PCM
+        hdr.writeUInt16LE(1, 22); // mono
+        hdr.writeUInt32LE(sampleRate, 24);
+        hdr.writeUInt32LE(sampleRate * (bits / 8), 28);
+        hdr.writeUInt16LE(bits / 8, 32);
+        hdr.writeUInt16LE(bits, 34);
+        hdr.write('data', 36);
+        hdr.writeUInt32LE(dataBuf.length, 40);
+        return Buffer.concat([hdr, dataBuf]);
+    };
+    const norm8 = normalizeAudioTo24kWav(mkCustomWav(8, 24000, Buffer.from([128, 255, 0, 128])));
+    assert.equal(norm8.readUInt32LE(24), 24000);
+    assert.equal(norm8.readUInt16LE(34), 16);
+    const norm24 = normalizeAudioTo24kWav(mkCustomWav(24, 24000, Buffer.from([0x00, 0x00, 0x40, 0x00, 0x00, 0xc0])));
+    assert.equal(norm24.readUInt32LE(24), 24000);
+    assert.throws(() => normalizeAudioTo24kWav(mkCustomWav(16, 0, Buffer.alloc(8))), { code: 'worker_audio' });
+});
+
+test('Spec-driven painter.py: profile compilation, HF/XDG cache, pose/edit literals, loaded_model() ref drop, and unified batch planning', async (t) => {
+    const { execFileSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const painterDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'relay');
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-painter-py-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const fakeHf = path.join(tmp, 'custom-hf');
+    const fakeXdg = path.join(tmp, 'custom-xdg');
+    fs.mkdirSync(path.join(fakeHf, 'hub', 'models--Qwen--Qwen-Image-2.1-Turbo', 'snapshots', 'rev1', 'transformer'), { recursive: true });
+    const campPainterJson = JSON.stringify(normalizeWorldRules({ ...SAMPLE_CAMPAIGN, enabled: true }).painter);
+
+    const result = JSON.parse(execFileSync(py, ['-B', '-c', `
+import json, os, sys, weakref
+sys.path.insert(0, ${JSON.stringify(painterDir)})
+import painter
+
+# 0. Generic isolation, campaign profile compilation, pose stripPattern/alt_ref_key, literal {} braces, and HF/XDG cache env vars
+generic = painter.compile_painter_profile({})
+camp = painter.compile_painter_profile(json.loads(${JSON.stringify(campPainterJson)}))
+pol_item = painter.prepare_item({"id": "p1", "prompt": "Senator Vance is a guildmaster."}, [], True, generic)
+pose_prof = painter.compile_painter_profile({
+    "subjectNoun": "sprite",
+    "poseStates": [
+        {"id": "wings", "trigger": "wings flared", "stripPattern": "wings\\\\s+up", "editPrompt": "Raise {who} wings in {dramatic} light.", "editRepeats": 1},
+        {"id": "down", "trigger": "wings folded", "altRefKey": "ref_scared", "editPrompt": "Fold {who} wings.", "editRepeats": 1},
+    ],
+})
+pose_id, plain = painter.detect_pose_state("A sprite with wings up, wings flared", [{"name": "Pip"}], pose_prof)
+pose_passes = painter.edit_passes({"_pose_id": pose_id, "_chars": 1, "prompt": "A sprite", "_refs": []}, pose_prof)
+os.environ["HF_HOME"] = ${JSON.stringify(fakeHf)}; os.environ["HF_HUB_CACHE"] = ""
+hf_hub = painter._hf_hub_cache(); qwen_avail = painter.qwen21_available()
+os.environ["HF_HOME"] = ""; os.environ["XDG_CACHE_HOME"] = ${JSON.stringify(fakeXdg)}
+xdg_hub = painter._hf_hub_cache()
+
+# 1. Every spec in image-model-specs.json has a declarative loader entry
+specs_match = set(painter._MODEL_LOADERS.keys()) == set(painter.IMAGE_MODEL_SPECS.keys())
+
+# 2. loaded_model() guarantees model refcount hits 0 BEFORE release_metal_cache() even while handle stays bound
+events = []
+class FakeModel:
+    def __init__(self, tag):
+        self.tag = tag
+    def generate_image(self, **kw):
+        events.append(("gen", self.tag, kw))
+        return type("Pic", (), {"image": None})()
+
+orig_load = painter.load_custom_model
+orig_release = painter.release_metal_cache
+refs = []
+alive_at_release = []
+
+def fake_load(spec, loras=()):
+    if spec.get("fail"):
+        raise RuntimeError("boom")
+    m = FakeModel(spec.get("name") or spec.get("kind"))
+    refs.append(weakref.ref(m))
+    return m
+
+def fake_release():
+    alive_at_release.append([r() is not None for r in refs])
+
+painter.load_custom_model = fake_load
+painter.release_metal_cache = fake_release
+
+# Normal exit
+with painter.loaded_model({"kind": "z-image-turbo", "name": "Z1"}) as handle:
+    alive_inside = refs[-1]() is not None
+    painter.generate_with_custom(handle, handle.spec, {"seed": 7, "width": 896, "height": 1152}, "hello")
+handle_after_alive = refs[-1]() is not None  # handle is STILL in local scope!
+try:
+    handle.generate_image(prompt="after")
+    post_use_raised = False
+except RuntimeError:
+    post_use_raised = True
+
+# Exception exit + fallback spec
+exc_caught = False
+try:
+    with painter.loaded_model({"kind": "qwen-image-2.1-turbo", "fail": True}, fallback_spec={"kind": "z-image-turbo", "name": "FallbackZ"}) as fb:
+        fb_name = fb.spec["name"]
+        raise ValueError("inside")
+except ValueError:
+    exc_caught = True
+
+# 3. Unified batch planning routes custom, auto Qwen (with Z-Image fallback), auto Z-Image, and auto Klein
+batches, klein_items, klein_spec = painter.plan_batches({
+    "model": "/tmp/zimage",
+    "items": [
+        {"id": "c1", "prompt": "A brass lantern", "seed": 1, "width": 896, "height": 1152,
+         "image_model": {"kind": "flux2-klein-4b", "path": "/tmp/k4", "name": "Custom Klein"}},
+        {"id": "q1", "prompt": "A misty pier at dawn", "seed": 2, "width": 896, "height": 1152},
+    ],
+}, [], True, True, painter._DEFAULT_PROFILE)
+
+# 4. Qwen dimMultiple=32 clamping + fixed_steps=8 + seed_offset
+painter.generate_with_custom(FakeModel("Q"), {"kind": "qwen-image-2.1-turbo", "fixed_steps": 8}, {"seed": 10, "width": 880, "height": 1136, "steps": 15}, "pier", seed_offset=101)
+
+painter.load_custom_model = orig_load
+painter.release_metal_cache = orig_release
+
+bad_re = ['(a+)+', '((a+))+', '((a*b)+)+', '(a|aa)+', '((a|b))+', '(a+){2,}', '((a){3}){3}', '(a)\\\\1']
+good_re = [r'\\b(?:man|woman|boy|girl)s?\\b', r'\\bin an? ((?:(?:dirty|stained|old|tattered),?\\s+){0,4})work-?smock\\b(?!\\s+(?:tunic|worn|as\\b|that\\b))']
+qwen_call = events[-1][2]
+print(json.dumps({
+    "specs_match": specs_match,
+    "alive_inside": alive_inside,
+    "alive_at_release": alive_at_release,
+    "handle_after_alive": handle_after_alive,
+    "post_use_raised": post_use_raised,
+    "fb_name": fb_name,
+    "exc_caught": exc_caught,
+    "batch_kinds": [b["spec"]["kind"] for b in batches],
+    "qwen_has_fallback": batches[1]["fallback_spec"]["kind"] == "z-image-turbo",
+    "klein_count": len(klein_items),
+    "klein_spec_kind": klein_spec["kind"],
+    "qwen_call": qwen_call,
+    "generic_others": painter.others_in("Senator Vance is a guildmaster.", generic),
+    "generic_loras": painter.lora_rules("/tmp/nonexistent/zimage", generic),
+    "generic_edits": painter.edit_passes(pol_item, generic),
+    "camp_others": painter.others_in("Clara is a guildmaster.", camp),
+    "bad_all_none": all(painter._safe_regex(p) is None for p in bad_re),
+    "good_all_ok": all(painter._safe_regex(p) is not None for p in good_re),
+    "pose_id": pose_id,
+    "plain": plain,
+    "pose_edit": pose_passes[0][0] if pose_passes else "",
+    "alt_ref": next(p["alt_ref_key"] for p in pose_prof["poses"] if p["id"] == "down"),
+    "hf_hub": hf_hub,
+    "qwen_avail": qwen_avail,
+    "xdg_hub": xdg_hub,
+}))`], { encoding: 'utf8' }).trim());
+
+    assert.equal(result.generic_others, false);
+    assert.deepEqual(result.generic_loras, []);
+    assert.deepEqual(result.generic_edits, []);
+    assert.equal(result.camp_others, true);
+    assert.equal(result.bad_all_none, true, 'Python _safe_regex must reject ReDoS patterns');
+    assert.equal(result.good_all_ok, true, 'Python _safe_regex must accept bounded World Rules regexes');
+    assert.equal(result.pose_id, 'wings');
+    assert.equal(result.plain, 'A sprite with');
+    assert.equal(result.pose_edit, "Raise the sprite's wings in {dramatic} light.", 'editPrompt with literal {} braces must not crash');
+    assert.equal(result.alt_ref, 'ref_scared');
+    assert.equal(result.hf_hub, path.join(fakeHf, 'hub'));
+    assert.equal(result.qwen_avail, true);
+    assert.equal(result.xdg_hub, path.join(fakeXdg, 'huggingface', 'hub'));
+    assert.equal(result.specs_match, true, 'All image-model-specs.json kinds must exist in _MODEL_LOADERS');
+    assert.equal(result.alive_inside, true);
+    assert.deepEqual(result.alive_at_release, [[false], [false, false]], 'Model refcount must drop to 0 BEFORE release_metal_cache() on both normal and exception exit');
+    assert.equal(result.handle_after_alive, false, 'Retaining handle in caller scope must not keep MLX model alive');
+    assert.equal(result.post_use_raised, true);
+    assert.equal(result.fb_name, 'FallbackZ');
+    assert.equal(result.exc_caught, true);
+    assert.deepEqual(result.batch_kinds, ['flux2-klein-4b', 'qwen-image-2.1-turbo']);
+    assert.equal(result.qwen_has_fallback, true);
+    assert.equal(result.klein_count, 0);
+    assert.equal(result.klein_spec_kind, 'flux2-klein-4b');
+    assert.equal(result.qwen_call.num_inference_steps, 8);
+    assert.equal(result.qwen_call.width, 864);
+    assert.equal(result.qwen_call.height, 1120);
+    assert.equal(result.qwen_call.seed, 111);
+});
+
+test('Binary-framed progressive voice PCM16: zero-copy framing, 1-byte split parsing, zero-tail, error frames, NDJSON fallback & createVoiceAudio integration', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const { readVoiceResponse, createVoiceAudio } = await import('../web/js/voice-audio.js');
+    const { installFakeAudioEnv } = await import('./lib/fixtures.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-bin-voice-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: path.join(tmp, 'worlds') };
+    fs.mkdirSync(path.join(dirs.chats, 'Narrator'), { recursive: true });
+    fs.mkdirSync(dirs.worlds, { recursive: true });
+
+    // Build a deterministic 24kHz PCM16 WAV with distinct non-zero samples
+    const totalFrames = 4800;
+    const pcmAll = Buffer.alloc(totalFrames * 2);
+    for (let i = 0; i < totalFrames; i++) {
+        pcmAll.writeInt16LE(((i * 137) % 24000) - 12000, i * 2);
+    }
+    const fullWav = Buffer.concat([makePcmWav({ frames: totalFrames, fillByte: 0 }).subarray(0, 44), pcmAll]);
+    const chunk1Bytes = pcmAll.subarray(0, 3200);
+    const chunk2Bytes = pcmAll.subarray(3200, 6400);
+    const tailBytesExpected = pcmAll.subarray(6400);
+
+    let mode = 'normal'; // 'normal' | 'zero-tail' | 'mid-error'
+    const fakeWorker = {
+        available: () => true,
+        idleForPreview: () => true,
+        pause: () => {},
+        close: () => {},
+        async render(job, _sig, piece) {
+            if (!job.audio) return makePcmWav({ frames: 3000, fillByte: 0x22 });
+            if (piece) {
+                if (mode === 'zero-tail') {
+                    const copy = Buffer.from(pcmAll);
+                    piece(copy);
+                    copy.fill(0); // Simulate worker.mjs zeroing buffer synchronously right after piece()!
+                } else {
+                    const c1 = Buffer.from(chunk1Bytes);
+                    piece(c1);
+                    c1.fill(0); // Must NOT corrupt bytes already written to binary stream!
+                    if (mode === 'mid-error') {
+                        const { SpeechError } = await import('../server/relay/voice/presets.mjs');
+                        throw new SpeechError('worker_audio');
+                    }
+                    const c2 = Buffer.from(chunk2Bytes);
+                    piece(c2);
+                    c2.fill(0);
+                }
+            }
+            return Buffer.from(fullWav);
+        },
+    };
+
+    const memory = createMemoryStore();
+    const relay = createVoiceRelay({
+        memory,
+        userKey: () => 'u-bin',
+        worker: fakeWorker,
+        catalog: () => [],
+        infer: async () => null,
+        cast: async () => null,
+        replayFree: () => 2 * 1024 ** 3,
+    });
+    t.after(() => relay.close());
+
+    const tryStory = memory.create('u-bin', {
+        file: 'Depart Try bin-pcm',
+        avatar: 'Narrator.png',
+        book: 'Chat Book Depart Try bin-pcm',
+        isolated: true,
+    });
+    const integrity = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const mes = 'The harbour fog rolls over the wet stone quay while distant bells ring out.';
+    memory.saveChat('u-bin', tryStory, [
+        { chat_metadata: { integrity, book: tryStory.book, depart: { tryId: tryStory.id, isolate: true } } },
+        { is_user: false, is_system: false, mes },
+    ]);
+    memory.putBook('u-bin', tryStory, tryStory.book, { entries: {} });
+
+    const invokeHandle = async (body) => {
+        const headers = new Map();
+        const written = [];
+        let statusCode = 200;
+        const res = Object.assign(new EventEmitter(), {
+            headersSent: false,
+            writableFinished: false,
+            set(k, v) {
+                if (typeof k === 'object') {
+                    for (const [hk, hv] of Object.entries(k)) headers.set(hk.toLowerCase(), hv);
+                } else {
+                    headers.set(String(k).toLowerCase(), v);
+                }
+            },
+            status(code) { statusCode = code; return this; },
+            write(chunk, cb) {
+                this.headersSent = true;
+                // Copy chunk snapshot at write time to mimic socket flush after synchronous return
+                written.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(String(chunk), 'utf8'));
+                if (typeof cb === 'function') setImmediate(cb);
+                return true;
+            },
+            end(chunk) {
+                this.headersSent = true;
+                if (chunk !== undefined) written.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(String(chunk), 'utf8'));
+                this.writableFinished = true;
+                this.emit('finish');
+            },
+            json(obj) {
+                headers.set('content-type', 'application/json');
+                this.end(JSON.stringify(obj));
+            },
+        });
+        const req = {
+            user: { directories: dirs },
+            body: { avatar: 'Narrator.png', file: tryStory.file, tryId: tryStory.id, integrity, ...body },
+        };
+        await relay.handle(req, res);
+        return { statusCode, headers, body: Buffer.concat(written) };
+    };
+
+    const mkChunkedResponse = (rawBytes, contentType, chunkSizes = [1, 2, 1, 3, 7, 13, 64]) => {
+        let pos = 0, idx = 0;
+        return new Response(new ReadableStream({
+            pull(ctrl) {
+                if (pos >= rawBytes.length) { ctrl.close(); return; }
+                const step = chunkSizes[idx++ % chunkSizes.length];
+                ctrl.enqueue(new Uint8Array(rawBytes.subarray(pos, Math.min(rawBytes.length, pos + step))));
+                pos += step;
+            },
+        }), { status: 200, headers: { 'Content-Type': contentType } });
+    };
+
+    // 1. Binary progressive stream with adversarial 1-byte / 3-byte frame header splits
+    const planRes = await invokeHandle({ action: 'plan', mode: 'full', index: 0, expected: mes });
+    const plan = JSON.parse(planRes.body.toString('utf8'));
+    const binRes = await invokeHandle({ action: 'speak', token: plan.token, part: 0, progressive: 'binary' });
+    assert.equal(binRes.statusCode, 200);
+    assert.equal(binRes.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(binRes.headers.get('x-depart-voice-format'), 'pcm16-framed-v1');
+    assert.ok(binRes.body.length < pcmAll.length + 128, 'Binary stream must avoid ~33% Base64 overhead');
+
+    const pushed = [];
+    const parsedBin = await readVoiceResponse(mkChunkedResponse(binRes.body, 'application/octet-stream'), async (chunk) => {
+        assert.ok(chunk instanceof Uint8Array);
+        pushed.push(Buffer.from(chunk));
+    });
+    assert.equal(pushed.length, 2);
+    assert.deepEqual(pushed[0], chunk1Bytes, 'Chunk 1 PCM must survive worker.mjs synchronous pcm.fill(0)');
+    assert.deepEqual(pushed[1], chunk2Bytes, 'Chunk 2 PCM must match bit-for-bit');
+    assert.ok(parsedBin.tail instanceof Uint8Array);
+    assert.deepEqual(Buffer.from(parsedBin.tail), tailBytesExpected, 'Raw binary tail must match exact remaining WAV bytes');
+
+    // 2. Cache hit with progressive: 'binary' returns standard JSON WAV
+    const hitRes = await invokeHandle({ action: 'speak', token: plan.token, part: 0, progressive: 'binary' });
+    assert.equal(hitRes.headers.get('content-type'), 'application/json');
+    const hitJson = JSON.parse(hitRes.body.toString('utf8'));
+    assert.equal(hitJson.cached, true);
+    assert.ok(typeof hitJson.wav === 'string' && hitJson.wav.length > 0);
+
+    // 3. Zero-tail binary stream (wav.length === 44 + sent) resolves cleanly with empty Uint8Array tail
+    mode = 'zero-tail';
+    const mes2 = 'Another storm front gathers swiftly across the northern breakwater tonight.';
+    memory.saveChat('u-bin', tryStory, [
+        { chat_metadata: { integrity, book: tryStory.book, depart: { tryId: tryStory.id, isolate: true } } },
+        { is_user: false, is_system: false, mes: mes2 },
+    ]);
+    const plan2 = JSON.parse((await invokeHandle({ action: 'plan', mode: 'full', index: 0, expected: mes2 })).body.toString('utf8'));
+    const zeroTailRes = await invokeHandle({ action: 'speak', token: plan2.token, part: 0, progressive: 'binary' });
+    const zeroPushed = [];
+    const parsedZero = await readVoiceResponse(mkChunkedResponse(zeroTailRes.body, 'application/octet-stream', [2, 5, 19]), async (c) => {
+        zeroPushed.push(Buffer.from(c));
+    });
+    assert.equal(zeroPushed.length, 1);
+    assert.deepEqual(zeroPushed[0], pcmAll);
+    assert.ok(parsedZero.tail instanceof Uint8Array && parsedZero.tail.byteLength === 0);
+
+    // 4. Mid-stream error frame (0x04) after headersSent throws voiceFailure(code)
+    mode = 'mid-error';
+    const mes3 = 'Thunder cracks across the granite harbour wall as rain sweeps down.';
+    memory.saveChat('u-bin', tryStory, [
+        { chat_metadata: { integrity, book: tryStory.book, depart: { tryId: tryStory.id, isolate: true } } },
+        { is_user: false, is_system: false, mes: mes3 },
+    ]);
+    const plan3 = JSON.parse((await invokeHandle({ action: 'plan', mode: 'full', index: 0, expected: mes3 })).body.toString('utf8'));
+    const errRes = await invokeHandle({ action: 'speak', token: plan3.token, part: 0, progressive: 'binary' });
+    await assert.rejects(
+        () => readVoiceResponse(mkChunkedResponse(errRes.body, 'application/octet-stream'), async () => {}),
+        (e) => e?.reason === 'worker_audio',
+    );
+
+    // 5. createVoiceAudio requests progressive: 'binary', decodes Uint8Array PCM + zero-tail cleanly
+    const audioEnv = installFakeAudioEnv({ initialState: 'running', autoEndMs: 10, withAudioSession: false });
+    try {
+        let seenProgressive = null;
+        const owner = { avatar: 'Narrator.png', file: 'S', tryId: '', integrity: 'i' };
+        const audio = createVoiceAudio({
+            current: () => owner,
+            same: o => o === owner,
+            message: () => ({ mes: 'Test progressive binary.' }),
+            request: async (_o, fields, _sig, push) => {
+                if (fields.action === 'plan') {
+                    return { token: 't1', count: 1, hasPlayer: false, joins: [], parts: [{ kind: 'narrator', label: 'Narrator' }] };
+                }
+                seenProgressive = fields.progressive;
+                await push(new Uint8Array(chunk1Bytes));
+                return { tail: new Uint8Array(0) };
+            },
+        });
+        await audio.read(0, true);
+        assert.equal(seenProgressive, 'binary', 'createVoiceAudio must negotiate progressive: "binary"');
+        assert.equal(audioEnv.playedBuffers.length, 1);
+        assert.ok(audioEnv.playedBuffers[0].peak > 0.2, 'Uint8Array PCM16 must decode non-zero AudioBuffer samples');
+    } finally {
+        audioEnv.restore();
+    }
+});
+
+test('Cooperative voice worker cancellation: Skip/Stop cancels between frames without SIGKILL or 1.7B model reload, plus worker.py cancel logic', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { execFileSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const { createSpeechWorker } = await import('../server/relay/voice/worker.mjs');
+    const { silentRefWav } = await import('../server/relay/voice/presets.mjs');
+
+    const validWav = silentRefWav();
+    let spawns = 0, kills = 0;
+    const seenCmds = [];
+    let workerBehavior = 'cooperative'; // 'cooperative' | 'race-finish' | 'hung'
+
+    const fakeLaunch = () => {
+        spawns++;
+        const proc = new EventEmitter();
+        proc.stdout = new PassThrough();
+        proc.stdin = new PassThrough();
+        proc.pid = 88000 + spawns;
+        proc.exitCode = null;
+        proc.kill = () => { kills++; proc.exitCode = -9; };
+        let pendingTimer = null;
+        let currentJobId = null;
+        let buf = '';
+        proc.stdin.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+                const raw = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!raw) continue;
+                const msg = JSON.parse(raw);
+                seenCmds.push(msg);
+                if (msg.cmd === 'cancel') {
+                    if (workerBehavior === 'cooperative' && currentJobId === msg.job_id) {
+                        clearTimeout(pendingTimer);
+                        currentJobId = null;
+                        setTimeout(() => proc.stdout.write(`cancelled ${msg.job_id}\n`), 10);
+                    } else if (workerBehavior === 'race-finish' && currentJobId === msg.job_id) {
+                        clearTimeout(pendingTimer);
+                        currentJobId = null;
+                        setTimeout(() => proc.stdout.write(`${validWav.toString('base64')}\n`), 10);
+                    }
+                    // 'hung' intentionally ignores cancel
+                    continue;
+                }
+                currentJobId = msg.job_id;
+                if (msg.prepare === 'base') {
+                    pendingTimer = setTimeout(() => {
+                        currentJobId = null;
+                        proc.stdout.write('ready\n');
+                    }, 500);
+                    continue;
+                }
+                if (msg.slow) {
+                    proc.stdout.write(`pcm ${Buffer.alloc(480, 0x11).toString('base64')}\n`);
+                    pendingTimer = setTimeout(() => {
+                        currentJobId = null;
+                        proc.stdout.write(`${validWav.toString('base64')}\n`);
+                    }, 500);
+                } else {
+                    setImmediate(() => {
+                        currentJobId = null;
+                        proc.stdout.write(`${validWav.toString('base64')}\n`);
+                    });
+                }
+            }
+        });
+        setImmediate(() => proc.stdout.write('imported\n'));
+        return proc;
+    };
+
+    const worker = createSpeechWorker(() => false, {
+        backend: 'mlx', available: () => true, launch: fakeLaunch, cancelTimeoutMs: 80,
+    });
+    t.after(() => worker.close());
+
+    // 1. Cooperative cancel on Skip/Stop rejects immediately and reuses the EXACT same warm worker (0 SIGKILLs!)
+    const ac1 = new AbortController();
+    let gotFirstPcm = false;
+    const p1 = worker.render({ text: 'Long clip 1', seed: 1, slow: true, audio: validWav }, ac1.signal, () => {
+        gotFirstPcm = true;
+        ac1.abort(Object.assign(new Error('Skip'), { name: 'AbortError' }));
+    });
+    await assert.rejects(() => p1, { name: 'AbortError' });
+    assert.equal(gotFirstPcm, true);
+    assert.equal(kills, 0, 'Cooperative cancel must NOT SIGKILL warm MLX worker');
+    assert.ok(seenCmds.some(c => c.cmd === 'cancel' && c.job_id === 1), 'Must send structured cancel command with job_id');
+
+    const w2 = await worker.render({ text: 'Next line after skip', seed: 2 });
+    assert.ok(Buffer.isBuffer(w2));
+    assert.equal(spawns, 1, 'Next line must reuse the same warm MLX worker process');
+    assert.equal(kills, 0);
+
+    // 2. Race where job completes right after cancel was sent still drains cleanly without desyncing next job
+    workerBehavior = 'race-finish';
+    const ac3 = new AbortController();
+    const p3 = worker.render({ text: 'Race clip', seed: 3, slow: true, audio: validWav }, ac3.signal, () => {
+        ac3.abort(Object.assign(new Error('Skip'), { name: 'AbortError' }));
+    });
+    await assert.rejects(() => p3, { name: 'AbortError' });
+    const w4 = await worker.render({ text: 'Post-race clip', seed: 4 });
+    assert.ok(Buffer.isBuffer(w4));
+    assert.equal(spawns, 1);
+    assert.equal(kills, 0);
+
+    // 3. Unresponsive worker falls back to SIGKILL after cancelTimeoutMs and recovers on next job
+    workerBehavior = 'hung';
+    const ac5 = new AbortController();
+    const p5 = worker.render({ text: 'Hung clip', seed: 5, slow: true, audio: validWav }, ac5.signal, () => {
+        ac5.abort(Object.assign(new Error('Stop'), { name: 'AbortError' }));
+    });
+    await assert.rejects(() => p5, { name: 'AbortError' });
+    workerBehavior = 'cooperative';
+    const w6 = await worker.render({ text: 'Recovered clip', seed: 6 });
+    assert.ok(Buffer.isBuffer(w6));
+    assert.equal(kills, 1, 'Unresponsive worker must escalate to SIGKILL after cancelTimeoutMs');
+    assert.equal(spawns, 2, 'Queued job after SIGKILL fallback must spawn fresh worker');
+
+    // 4. Aborting prepare:'base' warmup still unloads immediately to free VRAM for story generation
+    const acPrep = new AbortController();
+    const pPrep = worker.render({ prepare: 'base' }, acPrep.signal);
+    await new Promise(r => setTimeout(r, 10));
+    acPrep.abort(Object.assign(new Error('BeforeGen'), { name: 'AbortError' }));
+    await assert.rejects(() => pPrep, { name: 'AbortError' });
+    assert.equal(kills, 2, 'prepare:base abort must immediately SIGKILL to free VRAM');
+
+    // 5. Real Python verification of worker.py stdin_reader + job_id cancel isolation + CancelledError unwinding
+    const workerPyPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'relay', 'voice', 'worker.py');
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    const pyCheck = JSON.parse(execFileSync(py, ['-B', '-c', `
+import importlib.util, json, sys, types
+
+# Stub heavy MLX/soundfile deps so we can test worker.py's exact cancel state machine & stream_audio unwinding
+fake_mx = types.SimpleNamespace(clear_cache=lambda: None, eval=lambda *a: None, zeros=lambda *a: None,
+    transpose=lambda x, *a: x, concatenate=lambda *a, **k: a[0], tile=lambda *a: None, array=lambda x: x,
+    random=types.SimpleNamespace(seed=lambda s: None))
+sys.modules["mlx"] = types.SimpleNamespace(core=fake_mx)
+sys.modules["mlx.core"] = fake_mx
+sys.modules["soundfile"] = types.SimpleNamespace()
+sys.modules["numpy"] = types.SimpleNamespace(empty=lambda *a, **k: [], array=lambda x: x)
+sys.modules["mlx_audio"] = types.SimpleNamespace()
+sys.modules["mlx_audio.tts"] = types.SimpleNamespace()
+sys.modules["mlx_audio.tts.utils"] = types.SimpleNamespace(load_model=lambda p: None)
+sys.modules["mlx_audio.tts.models"] = types.SimpleNamespace(qwen3_tts=types.SimpleNamespace())
+sys.modules["transformers"] = types.SimpleNamespace(AutoTokenizer=object)
+
+spec = importlib.util.spec_from_file_location("voice_worker", ${JSON.stringify(workerPyPath)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Test A: active job cancel sets event; late cancel for finished job does NOT bleed onto next job
+mod._active_job_id = 5
+mod._last_started_id = 5
+mod._cancel_event.clear()
+mod._handle_control({"cmd": "cancel", "job_id": 5})
+active_cancelled = mod._cancel_event.is_set()
+
+mod._active_job_id = 6
+mod._last_started_id = 6
+mod._cancel_event.clear()
+mod._handle_control({"cmd": "cancel", "job_id": 5})  # stale cancel for job 5!
+late_bled = mod._cancel_event.is_set()
+
+# Test B: cancel arriving for queued future job 8 gets recorded in _cancelled_ids
+mod._handle_control({"cmd": "cancel", "job_id": 8})
+future_queued = 8 in mod._cancelled_ids
+
+# Test C: stream_audio checks _cancel_event between frames and restores decoder + _generate_icl cleanly
+reset_calls = [0]
+class FakeDecoder:
+    def reset_streaming_state(self):
+        reset_calls[0] += 1
+    def streaming_step(self, x):
+        raise AssertionError("flush() must not run streaming_step when cancelled")
+
+orig_decoder = FakeDecoder()
+class FakeModule(dict):
+    def __getattr__(self, key):
+        try:
+            return dict.__getitem__(self, key)
+        except KeyError:
+            raise AttributeError(key)
+    def __setattr__(self, key, val):
+        dict.__setitem__(self, key, val)
+    def __delattr__(self, key):
+        try:
+            dict.__delitem__(self, key)
+        except KeyError:
+            raise AttributeError(key)
+
+class FakeTokenizer(FakeModule):
+    def decode(self, codes):
+        return codes
+
+class FakeModel(FakeModule):
+    def _generate_icl(self, **kw): pass
+    def generate(self, **kw):
+        yield "frame1"
+        mod._cancel_event.set()
+        yield "frame2"
+
+fake_tok = FakeTokenizer()
+fake_tok.decoder = orig_decoder
+mod.model = FakeModel()
+mod.model.speech_tokenizer = fake_tok
+mod._cancel_event.clear()
+pushed = []
+class FakeOpening:
+    def push(self, f): pushed.append(f)
+
+caught_cancel = False
+try:
+    mod.stream_audio(FakeOpening(), text="hi")
+except mod.CancelledError:
+    caught_cancel = True
+
+print(json.dumps({
+    "active_cancelled": active_cancelled,
+    "late_bled": late_bled,
+    "future_queued": future_queued,
+    "caught_cancel": caught_cancel,
+    "pushed": pushed,
+    "decoder_restored": mod.model.speech_tokenizer.decoder is orig_decoder,
+    "icl_restored": not dict.__contains__(mod.model, "_generate_icl"),
+    "reset_calls": reset_calls[0],
+}), file=mod.pipe)`], { encoding: 'utf8' }).trim());
+
+    assert.equal(pyCheck.active_cancelled, true);
+    assert.equal(pyCheck.late_bled, false, 'Late cancel for job 5 must NEVER bleed onto active job 6');
+    assert.equal(pyCheck.future_queued, true);
+    assert.equal(pyCheck.caught_cancel, true);
+    assert.deepEqual(pyCheck.pushed, ['frame1']);
+    assert.equal(pyCheck.decoder_restored, true, 'stream_audio must restore decoder on CancelledError');
+    assert.equal(pyCheck.icl_restored, true, 'stream_audio must restore _generate_icl on CancelledError');
+    assert.ok(pyCheck.reset_calls >= 1);
+});
+
+test('voice edge cases & LLM cast seam: speechContext blank lines, World Rules archetype role parser, apple extraTones hardening, and cast.mjs fallback', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { speechContext } = await import('../server/relay/voice/playback.mjs');
+    const { parsePassage, startAttribution } = await import('../server/relay/voice/script.mjs');
+    const { toneJobs, createToneClassifier } = await import('../server/relay/voice/apple.mjs');
+
+    // 1. speechContext skips blank/whitespace-only lines & CRLF cleanly
+    const messyJsonl = [
+        '',
+        JSON.stringify({ chat_metadata: { integrity: 'i-blank' } }),
+        '   ',
+        JSON.stringify({ is_user: false, mes: 'First passage.' }),
+        '\t',
+        JSON.stringify({ is_user: false, mes: 'Second passage.' }),
+        '',
+    ].join('\r\n');
+    const allLines = speechContext(messyJsonl);
+    assert.equal(allLines.length, 3);
+    assert.equal(allLines[1].mes, 'First passage.');
+    const slice = speechContext(messyJsonl, 1);
+    assert.equal(slice[2].mes, 'Second passage.');
+    assert.deepEqual(speechContext('   \n\n  '), []);
+
+    // 2. script.mjs role parser honors active World Rules archetypes (including capturing groups!) in continueSpeaker & linkSpeech
+    const spriteRules = {
+        enabled: true,
+        voiceArchetypes: {
+            enabled: true,
+            archetypes: [{ id: 'frost-sprite', nounPattern: '(frost )?sprite', thirdPersonSpeech: false }],
+        },
+    };
+    const passageText = '"Wait by the lantern," the frost sprite whispered. "Do not step on the ice."';
+    const parts = parsePassage(passageText, spriteRules);
+    const attr = startAttribution(parts, {
+        rows: [], defaults: [], player: false, scene: { prior: new Map() }, worldRules: spriteRules,
+    });
+    const quotes = attr.spans.filter(s => s.dialogue);
+    assert.equal(quotes.length, 2);
+    assert.equal(quotes[0].speaker, 'frost sprite');
+    assert.equal(quotes[1].speaker, 'frost sprite', 'continueSpeaker/linkSpeech must use active World Rules role parser, not hardcoded defaults');
+    // Without World Rules, frost sprite must stay unrecognized
+    const plainAttr = startAttribution(parsePassage(passageText, null), {
+        rows: [], defaults: [], player: false, scene: { prior: new Map() }, worldRules: null,
+    });
+    assert.equal(plainAttr.spans.filter(s => s.dialogue)[1].speaker, '');
+
+    // 3. apple.mjs sanitizes extraTones & never SIGKILLs voice-tone on unexpected tone labels
+    const chat = [
+        { chat_metadata: {} },
+        { is_user: false, mes: 'Elena laughs softly. "You cannot be serious."' },
+        { is_user: false, mes: '"Watch me," Elena replies. "Try again," Elena adds.' },
+    ];
+    const spans = [
+        { dialogue: true, speaker: 'spk-elena', text: 'Watch me,' },
+        { dialogue: true, speaker: 'spk-elena', text: 'Try again,' },
+    ];
+    const chunks = [
+        { text: 'Watch me,', speaker: 'spk-elena' },
+        { text: 'Try again,', speaker: 'spk-elena' },
+    ];
+    const expressive = new Map([['spk-elena', 'Elena']]);
+    const jobs = toneJobs(chat, 1, spans, chunks, spans, expressive, null, {
+        presetRoles: { Elena: 'Elena' },
+        directors: {
+            Elena: {
+                instructions: '  Keep tone sharp.  ',
+                extraTones: [' Playful ', 'sarcastic', 42, '', 'FLIRTY', 'playful'],
+            },
+        },
+    });
+    assert.equal(jobs.length, 2);
+    assert.deepEqual(jobs[0].extraTones, ['playful', 'flirty'], 'toneJobs must strip unknown/invalid extraTones and normalize valid styles');
+
+    let toneKills = 0;
+    let sentPayload = null;
+    const toneLifetime = new AbortController();
+    t.after(() => toneLifetime.abort());
+    const classify = createToneClassifier(toneLifetime.signal, '/fake/tts', {
+        platform: 'darwin',
+        exists: () => true,
+        launch: () => {
+            const proc = new EventEmitter();
+            proc.stdout = new PassThrough();
+            proc.stdin = new PassThrough();
+            proc.pid = 77701;
+            proc.exitCode = null;
+            proc.kill = () => { toneKills++; proc.exitCode = -9; };
+            proc.stdin.on('data', (d) => {
+                sentPayload = JSON.parse(d.toString('utf8').trim());
+                // Emit an unexpected benign label on line 1 and a valid label on line 2!
+                setImmediate(() => proc.stdout.write('sarcastic\nplayful\n'));
+            });
+            return proc;
+        },
+    });
+    const accepted = [];
+    await new Promise((resolve) => {
+        classify(
+            [
+                { part: 0, speaker: 'Elena', context: 'Elena grins.', words: 'Watch me.', extraTones: ['sarcastic', 'PLAYFUL'] },
+                { part: 1, speaker: 'Elena', context: 'Elena grins.', words: 'Try again.', extraTones: ['playful'] },
+            ],
+            (part, val) => {
+                accepted.push([part, val]);
+                if (accepted.length === 2) resolve();
+            },
+            new AbortController().signal,
+        );
+    });
+    assert.deepEqual(sentPayload[0].extraTones, ['playful'], 'createToneClassifier must filter unexpected extraTones before writing stdin');
+    assert.deepEqual(accepted, [[0, 'normal'], [1, 'playful']], 'Unexpected single-word output must degrade to normal without killing voice-tone');
+    assert.equal(toneKills, 0, 'voice-tone must NOT be SIGKILLed on unexpected tone label');
+
+    // 4. voice/index.mjs wires cast.mjs LLM fallback when Apple voice-cast is absent, while keeping Tries 100% isolated
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-cast-seam-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'BookCast.json'), JSON.stringify({
+        entries: {
+            0: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'], content: 'Navigator.' },
+            1: { uid: 1, comment: 'Marcus', depart_type: 'character', key: ['Marcus'], content: 'Watchman.' },
+        },
+    }));
+    const savedMes = 'Elena and Marcus stand on the pier.\n\n"Did you hear that?"\n\n"Only the tide."';
+    const savedFile = path.join(chatsDir, 'CastStory.jsonl');
+    fs.writeFileSync(savedFile, [
+        { chat_metadata: { integrity: 'int-cast-1', book: 'BookCast', depart: { title: 'CastStory' } } },
+        { is_user: false, is_system: false, mes: savedMes },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    let engineCalls = 0;
+    const fakeEngine = {
+        backend: 'koboldcpp',
+        busy: false,
+        modelName: async () => 'Qwen3-32B',
+        modelProps: async () => ({ chat_template: '<|im_start|>{{content}}<|im_end|>' }),
+        async complete({ body }) {
+            engineCalls++;
+            assert.ok(typeof body.grammar === 'string' && body.grammar.includes('Elena'), 'cast.mjs must send dynamic candidates GBNF grammar');
+            return new Response(JSON.stringify({ choices: [{ text: '{"1":"Elena","2":"Marcus"}' }] }), { status: 200 });
+        },
+    };
+    const memory = createMemoryStore();
+    const relay = createVoiceRelay({
+        memory,
+        userKey: () => 'u-cast',
+        engine: fakeEngine,
+        tts: { root: path.join(tmp, 'no-apple-binary') },
+        worker: { available: () => true, idleForPreview: () => true, render: async () => makePcmWav({ frames: 2400 }), pause() {}, close() {} },
+        catalog: () => [],
+    });
+    t.after(() => relay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const st = await relay.dispatch({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'CastStory', tryId: '', integrity: 'int-cast-1', action: 'settings' },
+    });
+    assert.equal(st.capabilities.cast, 'llm', 'When Apple voice-cast is absent and engine.complete exists, cast capability reports llm');
+
+    const planned = await relay.dispatch({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'CastStory', tryId: '', integrity: 'int-cast-1', action: 'plan', mode: 'dialogue', index: 0, expected: savedMes },
+    });
+    assert.equal(engineCalls, 1, 'Saved story unresolved quotes should invoke LLM fallback caster once');
+    assert.deepEqual(planned.parts.map(p => p.label), ['Elena', 'Marcus']);
+
+    // Try MUST NEVER invoke LLM caster even when Apple voice-cast is absent
+    const tryStory = memory.create('u-cast', {
+        file: 'Depart Try cast-iso',
+        avatar: 'Narrator.png',
+        book: 'Chat Book Depart Try cast-iso',
+        isolated: true,
+    });
+    memory.saveChat('u-cast', tryStory, [
+        { chat_metadata: { integrity: 'int-try-cast', book: tryStory.book, depart: { tryId: tryStory.id, isolate: true } } },
+        { is_user: false, is_system: false, mes: savedMes },
+    ]);
+    memory.putBook('u-cast', tryStory, tryStory.book, { entries: {} });
+    await relay.dispatch({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: tryStory.file, tryId: tryStory.id, integrity: 'int-try-cast', action: 'plan', mode: 'dialogue', index: 0, expected: savedMes },
+    });
+    assert.equal(engineCalls, 1, 'Try must NEVER call LLM voice caster');
+});
+
+test('Wave 2 Pillar 5 regressions (voiceHint fingerprint, StoryVoices.listen attached, data-before-fmt WAV, scoped vs Try cancelMatching)', async () => {
+    const { createVoiceAhead } = await import('../server/relay/voice/cache.mjs');
+    const { StoryVoices } = await import('../server/relay/voice/session.mjs');
+    const { normalizeAudioTo24kWav } = await import('../server/relay/voice/presets.mjs');
+    const { createSpeechWorker } = await import('../server/relay/voice/worker.mjs');
+
+    // 1. voiceHint is part of cache fingerprint (different voiceHint misses) and createVoiceAhead forwards tenant tags
+    const seenStaged = [];
+    const sampleAudio = makePcmWav({ frames: 1200 });
+    const ahead = createVoiceAhead({
+        idleForPreview: () => true,
+        render: async (job) => { seenStaged.push(job); return Buffer.from(sampleAudio); },
+    });
+    const owner = { user: 'alice', tryId: 'try-1', key: 'story-a', lifetime: new AbortController() };
+    const turn = { id: 'turn-1', abort: new AbortController() };
+    const baseJob = { audio: sampleAudio, text: 'Look ahead.', seed: 1, transcript: '', performance: null, voiceHint: 'alloy' };
+    ahead.stage(owner, turn, 'st-1', baseJob, false);
+    assert.equal(seenStaged.length, 1);
+    assert.equal(seenStaged[0]._user, 'alice');
+    assert.equal(seenStaged[0]._tryId, 'try-1');
+    assert.equal(seenStaged[0]._ctxKey, 'story-a');
+    const takeSig = new AbortController().signal;
+    assert.equal(await ahead.take(owner, 'turn-1', 'st-1', { ...baseJob, voiceHint: 'onyx' }, takeSig), null, 'different voiceHint must not hit cached look-ahead audio');
+    ahead.stage(owner, turn, 'st-1', baseJob, false);
+    assert.ok(await ahead.take(owner, 'turn-1', 'st-1', baseJob, takeSig), 'matching voiceHint must hit cached look-ahead audio');
+
+    // 2. StoryVoices.listen() marks saved card voices with attached: true
+    const sv = new StoryVoices({
+        render: async () => makePcmWav({ frames: 1200 }),
+        card: {
+            read: () => ({ id: 'card-1', referenceHash: 'abc', recipe: { version: 2, accent: 'neutral' }, audio: makePcmWav({ frames: 1200 }) }),
+            write: () => {},
+            remove: () => {},
+            clear: () => {},
+        },
+    });
+    const listened = sv.listen(sv.speakerId('Lyra'));
+    assert.equal(listened?.attached, true, 'StoryVoices.listen() must return attached: true for saved card voices');
+    let detached = false;
+    const svDet = new StoryVoices({
+        render: async () => makePcmWav({ frames: 1200 }),
+        card: {
+            read: () => (detached ? null : { id: 'card-1', recipe: { version: 2, accent: 'neutral', pronunciation: 'LEE-rah' }, audio: makePcmWav({ frames: 1200 }) }),
+            publish: () => { detached = true; return true; },
+        },
+    });
+    const lyraId = svDet.speakerId('Lyra');
+    const prevSample = await svDet.preview(lyraId, async () => voiceFields(null, ''), 'LEE-rah');
+    svDet.attach(lyraId, prevSample.ticket, { book: 'B', key: 'k1', uid: 0, revision: 'r1' });
+    detached = false;
+    svDet.detach(lyraId, { book: 'B', key: 'k1', uid: 0, revision: 'r1' });
+    assert.equal(svDet.info(lyraId).pronunciation, 'LEE-rah', 'detach retains remembered recipe pronunciation');
+
+    // 3. normalizeAudioTo24kWav handles WAV files where the data chunk precedes fmt
+    const pcmData = Buffer.alloc(4800, 0x01);
+    const dataChunk = Buffer.concat([Buffer.from('data'), Buffer.alloc(4), pcmData]);
+    dataChunk.writeUInt32LE(pcmData.length, 4);
+    const fmtBody = Buffer.alloc(16);
+    fmtBody.writeUInt16LE(1, 0); // PCM
+    fmtBody.writeUInt16LE(1, 2); // mono
+    fmtBody.writeUInt32LE(24000, 4); // sample rate
+    fmtBody.writeUInt32LE(48000, 8); // byte rate
+    fmtBody.writeUInt16LE(2, 12); // block align
+    fmtBody.writeUInt16LE(16, 14); // bits per sample
+    const fmtChunk = Buffer.concat([Buffer.from('fmt '), Buffer.alloc(4), fmtBody]);
+    fmtChunk.writeUInt32LE(fmtBody.length, 4);
+    const riffBody = Buffer.concat([Buffer.from('WAVE'), dataChunk, fmtChunk]);
+    const riffHdr = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4)]);
+    riffHdr.writeUInt32LE(riffBody.length, 4);
+    const reversedWav = Buffer.concat([riffHdr, riffBody]);
+    const normWav = normalizeAudioTo24kWav(reversedWav);
+    assert.equal(normWav.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(normWav.readUInt32LE(24), 24000);
+
+    // 4. Non-Try scoped cancelMatching({ user, ctxKey }) does NOT SIGKILL draining worker, while forceUnload / Try DOES
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    let kills = 0;
+    const w = createSpeechWorker(() => false, {
+        backend: 'mlx',
+        available: () => true,
+        cancelTimeoutMs: 10_000,
+        launch: () => {
+            const c = new EventEmitter();
+            c.stdin = new PassThrough();
+            c.stdout = new PassThrough();
+            c.pid = 77002;
+            c.exitCode = null;
+            c.kill = () => { kills++; c.exitCode = -9; };
+            setImmediate(() => c.stdout.write('imported\n'));
+            return c;
+        },
+    });
+    const ac1 = new AbortController();
+    const p1 = w.render({ text: 'Normal story', audio: makePcmWav({ frames: 1200 }), _user: 'alice', _ctxKey: 'story-1' }, ac1.signal);
+    await new Promise(r => setTimeout(r, 30));
+    ac1.abort();
+    await assert.rejects(() => p1);
+    w.cancelMatching({ user: 'alice', ctxKey: 'story-1' });
+    assert.equal(kills, 0, 'non-Try scoped cancelMatching({ user, ctxKey }) must NOT SIGKILL draining shared worker');
+    w.cancelMatching({ user: 'alice', ctxKey: 'story-1', forceUnload: true });
+    assert.equal(kills, 1, 'forceUnload cancelMatching must immediately unload matching draining worker');
+    w.close();
+});
+
+test('Round 2 Track C server regressions: Voice Studio early worker.available() guard before LLM design() and bare SillyTavern .jsonl rename depart.title', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-r2-voice-chat-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. studio.mjs: preview / recreate / preset throw voice_missing BEFORE calling LLM design() when worker.available() is false
+    const dirs = {
+        root: path.join(tmp, 'u1'),
+        chats: path.join(tmp, 'u1', 'chats'),
+        worlds: path.join(tmp, 'u1', 'worlds'),
+    };
+    fs.mkdirSync(path.join(dirs.chats, 'Narrator'), { recursive: true });
+    fs.mkdirSync(dirs.worlds, { recursive: true });
+    const integrity = '22222222-3333-4444-8555-666666666666';
+    fs.writeFileSync(path.join(dirs.worlds, 'Book1.json'), JSON.stringify({
+        entries: { 0: { uid: 0, comment: 'Clara', depart_type: 'character', key: ['Clara'], content: 'Harbourmaster.' } },
+    }));
+    fs.writeFileSync(
+        path.join(dirs.chats, 'Narrator', 'Saved1.jsonl'),
+        `${JSON.stringify({ chat_metadata: { integrity, book: 'Book1', depart: { title: 'Saved1' } } })}\n${JSON.stringify({ is_user: false, mes: '"Hello," Clara said.' })}\n`,
+    );
+
+    let inferCalls = 0;
+    const presetWav = makePcmWav({ frames: 1200 });
+    const voices = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'default-user',
+        worker: {
+            available: () => false,
+            render: async () => { throw new Error('worker.render must not be reached'); },
+            pause: () => {},
+            close: () => {},
+            idleForPreview: () => true,
+        },
+        catalog: () => [{ id: 'clara-ref', forPlayer: false, pronunciation: 'KLAH-rah', read: () => presetWav }],
+        infer: async () => { inferCalls++; return { accent: 'Scottish' }; },
+        cast: async () => null,
+        classify: () => {},
+    });
+    t.after(() => voices.close());
+
+    const cardRef = { book: 'Book1', uid: 0, name: 'Clara' };
+    const req = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'Saved1', tryId: '', integrity, books: ['Book1'], ...body },
+    });
+    const info = await voices.dispatch(req({ action: 'info', card: cardRef }));
+    assert.equal(info.available, false);
+
+    for (const payload of [
+        { action: 'preview', card: cardRef, directions: 'Warm Scottish harbourmaster' },
+        { action: 'recreate', card: cardRef },
+        { action: 'preset', card: cardRef, preset: 'clara-ref' },
+    ]) {
+        await assert.rejects(
+            () => voices.dispatch(req(payload)),
+            (err) => err?.code === 'voice_missing',
+            `${payload.action} must reject immediately with SpeechError('voice_missing') when worker is unavailable`,
+        );
+    }
+    assert.equal(inferCalls, 0, 'Unconfigured Voice Studio actions must never invoke LLM design() inference');
+
+    // 2. chats-routes.mjs: renaming a bare imported SillyTavern .jsonl (missing chat_metadata.depart) stores punctuated depart.title
+    const dataRoot = path.join(tmp, 'srv-data');
+    const modelsDir = path.join(tmp, 'srv-models');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const srv = await createDepartServer({ port: 0, dataRoot, modelsDir, disableRelay: true, disableTidy: true, log: () => {} });
+    const port = await srv.listen();
+    t.after(() => srv.close());
+    const base = `http://127.0.0.1:${port}`;
+    const postJson = async (p, body) => {
+        const r = await fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: r.status, data: await r.json() };
+    };
+
+    const bareStJsonl = [
+        JSON.stringify({ user_name: 'You', character_name: 'Depart Narrator', chat_metadata: { note_depth: 4 } }),
+        JSON.stringify({ name: 'Depart Narrator', is_user: false, mes: 'Fog rolls across the quay.' }),
+    ].join('\n');
+    const imp = await postJson('/api/import/story', {
+        avatar_url: 'Depart Narrator.png',
+        file_name: 'Harbor Act I & Cove',
+        content: bareStJsonl,
+    });
+    assert.equal(imp.status, 200);
+
+    // Punctuation-only rename keeps the same sanitized disk filename ('Harbor Act I & Cove') while storing displayTitle in chat_metadata.depart.title
+    const ren = await postJson('/api/chats/rename', {
+        avatar_url: 'Depart Narrator.png',
+        original_file: 'Harbor Act I & Cove',
+        renamed_file: 'Harbor: "Act I" & Cove?',
+    });
+    assert.equal(ren.status, 200);
+    assert.equal(ren.data.sanitizedFileName, 'Harbor Act I & Cove');
+
+    const loaded = await postJson('/api/chats/get', { avatar_url: 'Depart Narrator.png', file: 'Harbor Act I & Cove' });
+    assert.equal(loaded.status, 200);
+    assert.equal(loaded.data[0]?.chat_metadata?.depart?.title, 'Harbor: "Act I" & Cove?');
+    assert.equal(loaded.data[0]?.chat_metadata?.note_depth, 4, 'Existing SillyTavern chat_metadata fields must be preserved');
+
+    const stories = await (await fetch(`${base}/api/stories`)).json();
+    const entry = stories.stories.find(s => s.file === 'Harbor Act I & Cove');
+    assert.equal(entry?.title, 'Harbor: "Act I" & Cove?', 'StoryCatalog must index newly initialized depart.title immediately');
+});

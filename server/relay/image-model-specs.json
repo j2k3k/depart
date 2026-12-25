@@ -1,0 +1,125 @@
+{
+  "z-image-turbo": {
+    "label": "Z-Image Turbo",
+    "steps": 9,
+    "quantize": null,
+    "quantLabel": "",
+    "dimMultiple": 16,
+    "supportsLoras": true,
+    "supportsRefs": false
+  },
+  "z-image": {
+    "label": "Z-Image",
+    "steps": 20,
+    "quantize": null,
+    "quantLabel": "",
+    "dimMultiple": 16,
+    "supportsLoras": true,
+    "supportsRefs": false
+  },
+  "qwen-image-2.1-turbo": {
+    "label": "Qwen-Image 2.1",
+    "steps": 8,
+    "quantize": 8,
+    "quantLabel": "8-bit",
+    "dimMultiple": 32,
+    "minSide": 512,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "qwen-image-2.1": {
+    "label": "Qwen-Image 2.1",
+    "steps": 20,
+    "quantize": 8,
+    "quantLabel": "8-bit",
+    "dimMultiple": 32,
+    "minSide": 512,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "flux2-klein-4b": {
+    "label": "FLUX.2 klein 4B",
+    "steps": 4,
+    "quantize": 4,
+    "autoQuantize": 8,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": true
+  },
+  "flux2-klein-9b": {
+    "label": "FLUX.2 klein 9B",
+    "steps": 4,
+    "quantize": 4,
+    "autoQuantize": 8,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": true
+  },
+  "flux-schnell": {
+    "label": "FLUX.1 schnell",
+    "steps": 4,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "flux-dev": {
+    "label": "FLUX.1 dev",
+    "steps": 20,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "anima-turbo": {
+    "label": "Anima Turbo",
+    "steps": 8,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "anima-base": {
+    "label": "Anima",
+    "steps": 20,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "anima-aesthetic": {
+    "label": "Anima Aesthetic",
+    "steps": 20,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "krea-2": {
+    "label": "Krea 2 Turbo",
+    "steps": 8,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "minSide": 512,
+    "supportsLoras": false,
+    "supportsRefs": false
+  },
+  "krea-2-raw": {
+    "label": "Krea 2 Raw",
+    "steps": 24,
+    "quantize": 4,
+    "quantLabel": "4-bit",
+    "dimMultiple": 16,
+    "minSide": 512,
+    "supportsLoras": false,
+    "supportsRefs": false
+  }
+}

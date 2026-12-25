@@ -1,0 +1,104 @@
+{
+  "id": "clockwork-guild",
+  "name": "Clockwork Guild (Example World Pack)",
+  "narrator": {
+    "enabled": true,
+    "accent": "southern English",
+    "age": "middle-aged",
+    "register": "masculine",
+    "pitch": "low",
+    "texture": "clear",
+    "pace": "measured",
+    "tone": "warm",
+    "seed": 9125,
+    "instruct": "British English with a warm southern English accent. A calm, observant Victorian chronicler baritone with crisp diction and unhurried dramatic pacing."
+  },
+  "voicePresets": {
+    "allowDefaultPresets": false
+  },
+  "voicePerformance": {},
+  "voiceArchetypes": {
+    "enabled": true,
+    "defaultAccent": "southern English",
+    "archetypes": [
+      {
+        "id": "automaton",
+        "label": "Clockwork Automaton",
+        "nounPattern": "\\b(?:clockwork[- ]?)?automaton\\b",
+        "excludePattern": "\\b(?:human|not an automaton)\\b",
+        "thirdPersonSpeech": false,
+        "known": {
+          "brasswick": "elderly male precise",
+          "pip": "young neutral cheerful"
+        },
+        "subtypes": [
+          {
+            "id": "automaton-elder",
+            "match": {
+              "age": ["old"],
+              "gender": ["male", "neutral"],
+              "cuePattern": "\\b(?:ancient|rusted|precise|slow|weathered|brasswick)\\b"
+            },
+            "accent": "southern English",
+            "age": "elderly",
+            "register": "masculine",
+            "pitch": "low",
+            "texture": "raspy",
+            "pace": "measured",
+            "tone": "reserved",
+            "instruct": "British English with a crisp southern English accent. A calm, weathered, slightly resonant baritone voice with measured clockwork precision and polite pauses, clean studio recording.",
+            "auditionText": "Good evening, traveler. The gears have been oiled and the observatory shutters are open for your inspection.",
+            "vtlShift": [0.95, 0.99]
+          },
+          {
+            "id": "automaton-default",
+            "match": {},
+            "accent": "southern English",
+            "age": "adult",
+            "register": "androgynous",
+            "pitch": "mid",
+            "texture": "clear",
+            "pace": "conversational",
+            "tone": "earnest",
+            "instruct": "British English with a clear southern English accent. A crisp, earnest, slightly formal voice with even cadence and bright articulation, clean studio recording.",
+            "auditionText": "Everything in the workshop is accounted for. Shall we begin the calibration now?",
+            "vtlShift": [1.0, 1.03]
+          }
+        ]
+      }
+    ]
+  },
+  "voiceTone": {
+    "presetRoles": {},
+    "directors": {}
+  },
+  "painter": {
+    "detailTriggers": [
+      {
+        "pattern": "\\baether[- ]?forge\\b",
+        "hint": "warm amber brasswork and faint blue aether-lantern glow"
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "clockwork-observatory",
+      "title": "The Brass Observatory",
+      "genre": "Steampunk Mystery",
+      "blurb": "An apprentice artificer, a locked celestial vault, and an automaton who remembers too much.",
+      "essentials": "You are {name}, a newly warranted artificer of the Clockwork Guild in the terraced city of Verdigris. Brass automatons keep the city's locks and observatories running, powered by sealed aether coils.",
+      "opening": "Midnight chimes ripple across the copper roofs of Verdigris as you unlock the side door of the High Observatory. You are {name}, and the guildmaster's urgent telegram is still damp in your coat pocket.\n\nBeside the great brass astrolabe stands an elderly clockwork automaton, brass plates tarnished green at the seams, holding an unlit lantern.\n\n\"Good evening,\" Brasswick says quietly, gears ticking in his throat. \"The vault opened from the inside twenty minutes ago. I did not touch the key.\""
+    }
+  ],
+  "starterCards": [
+    {
+      "comment": "Brasswick",
+      "depart_type": "character",
+      "key": ["Brasswick", "caretaker automaton"],
+      "content": "Brasswick is the elderly clockwork automaton caretaker of the High Observatory in Verdigris. Methodical, observant, and fiercely loyal to the Guild's founding charter.",
+      "depart_looks": "Weathered brass-plated automaton in a neat wool waistcoat, tarnished verdigris seams, warm amber glass eyes.",
+      "depart_personality": "Polite, formal, measured, dryly perceptive.",
+      "constant": false
+    }
+  ]
+}
