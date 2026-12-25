@@ -667,6 +667,20 @@ article.dep-passage:nth-last-of-type(n + 31) {
 .dep-branch-divider.is-try::after {
   background: var(--dep-try-edge);
 }
+.dep-missing-reply {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--dep-border-soft);
+  background: var(--dep-tint-2);
+  color: var(--dep-muted);
+  font: 450 13px/1.35 var(--dep-sans);
+}
 @keyframes depPassageFlash {
   0% { background: var(--dep-selected); box-shadow: 0 0 0 6px var(--dep-selected); }
   100% { background: transparent; box-shadow: 0 0 0 0 transparent; }

@@ -294,6 +294,7 @@ export function createChromeController({
 
         const runHistoryStep = (direction) => async () => {
             cancelBackgroundWork();
+            getDeps().turnRunner?.clearPendingUserTurn?.();
             await transactLines(store, persistCurrentStory, () => (direction === 'undo' ? store.undo() : store.redo()), {
                 toast,
                 errorMessage: `Could not save ${direction}`,

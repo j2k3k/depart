@@ -7,8 +7,49 @@
  */
 import { splitReasoning } from '../../shared/lib/text.js';
 import { anySignal, parseSseFrames } from './api.js';
+import { isAppLocked } from './gate-ui.js';
 
 export { splitReasoning };
+
+function isForegroundReady() {
+    return !globalThis.document?.hidden && !isAppLocked();
+}
+
+/**
+ * Passively waits until the tab is visible and unlocked (past #gateCover / Face ID)
+ * without making network calls or consuming reconnect attempts.
+ */
+export function waitForForeground(sig) {
+    if (sig?.aborted || isForegroundReady()) return Promise.resolve();
+    return new Promise((resolve) => {
+        let settled = false;
+        let lockPoll = null;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearInterval(lockPoll);
+            globalThis.document?.removeEventListener?.('visibilitychange', check);
+            globalThis.window?.removeEventListener?.('focus', check);
+            globalThis.window?.removeEventListener?.('pageshow', check);
+            globalThis.window?.removeEventListener?.('online', check);
+            globalThis.window?.removeEventListener?.('depart-foreground-ready', check);
+            sig?.removeEventListener?.('abort', finish);
+            resolve();
+        };
+        const check = () => {
+            if (sig?.aborted || isForegroundReady()) finish();
+        };
+        globalThis.document?.addEventListener?.('visibilitychange', check);
+        globalThis.window?.addEventListener?.('focus', check);
+        globalThis.window?.addEventListener?.('pageshow', check);
+        globalThis.window?.addEventListener?.('online', check);
+        globalThis.window?.addEventListener?.('depart-foreground-ready', check);
+        sig?.addEventListener?.('abort', finish, { once: true });
+        lockPoll = setInterval(check, 250);
+        lockPoll?.unref?.();
+        check();
+    });
+}
 
 export function parseSseChunk(carry, chunkText) {
     const { events, carry: nextCarry } = parseSseFrames(carry, chunkText, { mode: 'line' });
@@ -38,14 +79,16 @@ function waitForReconnectDelay(ms, sig) {
         const onWake = () => {
             clearTimeout(timer);
             globalThis.document?.removeEventListener?.('visibilitychange', onVis);
-            globalThis.window?.removeEventListener?.('online', onWake);
+            globalThis.window?.removeEventListener?.('online', onVis);
+            globalThis.window?.removeEventListener?.('depart-foreground-ready', onVis);
             sig?.removeEventListener?.('abort', onWake);
             resolve();
         };
-        const onVis = () => { if (!globalThis.document?.hidden) onWake(); };
+        const onVis = () => { if (isForegroundReady()) onWake(); };
         const timer = setTimeout(onWake, ms);
         globalThis.document?.addEventListener?.('visibilitychange', onVis);
-        globalThis.window?.addEventListener?.('online', onWake);
+        globalThis.window?.addEventListener?.('online', onVis);
+        globalThis.window?.addEventListener?.('depart-foreground-ready', onVis);
         sig?.addEventListener?.('abort', onWake, { once: true });
     });
 }
@@ -95,9 +138,13 @@ function createRelayReader({ api, getJobId, onToken, signal }) {
     }
 
     function checkStatus(st, initialErr, throwOnMissingWhenEmpty) {
-        if (st.state === 'missing' || st.state === 'aborted') {
+        if (st.state === 'aborted') {
             if (receivedBytes > 0 || !throwOnMissingWhenEmpty) return 'stop';
-            throw initialErr || new Error('Generation interrupted');
+            throw Object.assign(new Error('Generation stopped'), { relayAborted: true });
+        }
+        if (st.state === 'missing') {
+            if (receivedBytes > 0 || !throwOnMissingWhenEmpty) return 'stop';
+            throw Object.assign(initialErr || new Error('Generation interrupted'), { relayMissing: true });
         }
         if (st.state === 'error') {
             throw Object.assign(new Error(st.error || 'Generation error'), { fatalSseError: true, relayBytes: Number(st.bytes) || 0 });
@@ -146,18 +193,35 @@ async function resumeRelayLoop({
     let stoppedCleanly = false;
 
     while (!reader.done && !signal?.aborted) {
+        let wokeFromBackground = false;
+        if (!isForegroundReady()) {
+            await waitForForeground(signal);
+            if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
+            wokeFromBackground = true;
+        }
         if (!immediate) {
             if (++attempt > maxAttempts) break;
             onReconnecting?.(attempt);
-            await waitForReconnectDelay(delayMs(attempt), signal);
-            if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
+            if (!wokeFromBackground) {
+                await waitForReconnectDelay(delayMs(attempt), signal);
+                if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
+                if (!isForegroundReady()) {
+                    attempt--;
+                    continue;
+                }
+            }
         }
         immediate = false;
 
         let st;
         try { st = await api.statusTurn(getJobId(), signal); }
         catch (err) {
-            if (err?.code === 'account-changed' || signal?.aborted || attempt >= maxAttempts) throw err;
+            if (err?.code === 'account-changed' || signal?.aborted) throw err;
+            if (!isForegroundReady()) {
+                if (attempt > 0) attempt--;
+                continue;
+            }
+            if (attempt >= maxAttempts) throw err;
             continue;
         }
 
@@ -167,6 +231,10 @@ async function resumeRelayLoop({
         if (action === 'stop') { stoppedCleanly = true; break; }
         if (action === 'queued') {
             if (!notifiedQueued) { notifiedQueued = true; onQueued?.(); }
+            if (!isForegroundReady()) {
+                immediate = true;
+                continue;
+            }
             if (++queuedPolls > 600) throw new Error('Turn waited in queue too long');
             await waitForReconnectDelay(queuedDelayMs(queuedPolls), signal);
             if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
@@ -181,7 +249,12 @@ async function resumeRelayLoop({
             if (st.state === 'done' && reader.receivedBytes >= (st.bytes || 0)) reader.done = true;
         } catch (err) {
             if (err?.fatalSseError) { await reader.retireErroredJob(err.relayBytes); throw err; }
-            if (err?.code === 'account-changed' || err?.alreadyDelivered || signal?.aborted || attempt >= maxAttempts) throw err;
+            if (err?.code === 'account-changed' || err?.alreadyDelivered || signal?.aborted) throw err;
+            if (!isForegroundReady()) {
+                if (attempt > 0) attempt--;
+                continue;
+            }
+            if (attempt >= maxAttempts) throw err;
         }
     }
     if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
@@ -207,7 +280,7 @@ export async function streamRelayTurn({
     let wakeProbe = null;
     let bytesAtWake = 0;
     const onWake = () => {
-        if (globalThis.document?.hidden || reader.done || reader.queued) return;
+        if (!isForegroundReady() || reader.done || reader.queued) return;
         clearTimeout(wakeProbe);
         bytesAtWake = reader.receivedBytes;
         wakeProbe = setTimeout(() => {
@@ -217,6 +290,7 @@ export async function streamRelayTurn({
         }, 2500);
     };
     globalThis.document?.addEventListener?.('visibilitychange', onWake);
+    globalThis.window?.addEventListener?.('depart-foreground-ready', onWake);
 
     let initialErr = null;
     try {
@@ -240,6 +314,7 @@ export async function streamRelayTurn({
     } finally {
         clearTimeout(wakeProbe);
         globalThis.document?.removeEventListener?.('visibilitychange', onWake);
+        globalThis.window?.removeEventListener?.('depart-foreground-ready', onWake);
     }
 
     if (!reader.done && !signal?.aborted) {

@@ -28,6 +28,7 @@ export function createRenderer({
     onFlipImage,
     onDeleteImage,
     onOpenLightbox,
+    onGetReply = null,
 }) {
     let liveEl = null;
     let liveReveal = null;
@@ -36,6 +37,7 @@ export function createRenderer({
     let lastLatestHidden = null;
     let speakingPassageIdx = null;
     let branchDividerEl = null;
+    let missingReplyEl = null;
     let editorMountedIdx = null;
     let editorInitialText = '';
     let editorCountRaf = 0;
@@ -205,6 +207,14 @@ export function createRenderer({
 
     // Single delegated click listener on listEl — zero per-passage listener allocations
     listEl?.addEventListener('click', (e) => {
+        const resumeBtn = e.target.closest?.('[data-act="resume-reply"]');
+        if (resumeBtn) {
+            e.stopPropagation();
+            if (!store.state.generating.active && !store.state.generating.submitting) {
+                onGetReply?.();
+            }
+            return;
+        }
         const art = e.target.closest?.('article.dep-passage');
         if (!art) return;
         const idx = Number(art.dataset.index);
@@ -390,6 +400,8 @@ export function createRenderer({
             stopLiveReveal();
             if (editorEl && !editorEl.hidden) closeEditor();
             lastRenderedGen = -1;
+            branchDividerEl = null;
+            missingReplyEl = null;
             listEl.innerHTML = '';
             return;
         }
@@ -400,6 +412,7 @@ export function createRenderer({
             if (editorEl && !editorEl.hidden) closeEditor();
             speakingPassageIdx = null;
             branchDividerEl = null;
+            missingReplyEl = null;
             listEl.innerHTML = '';
             lastRenderedGen = session.generation;
         }
@@ -427,8 +440,10 @@ export function createRenderer({
 
         let visiblePos = 0;
         let placedDivider = false;
+        let lastNonSystemMsg = null;
         messages.forEach((m, idx) => {
             if (!m || m.is_system) return;
+            lastNonSystemMsg = m;
             const kind = classifyMessage(m);
             const selected = session.selectedPassage === idx;
             const inlineEditing = !editorEl && session.editingPassage === idx;
@@ -597,6 +612,30 @@ export function createRenderer({
         if (!placedDivider && branchDividerEl) {
             branchDividerEl.remove();
             branchDividerEl = null;
+        }
+        const showMissingReply = Boolean(
+            !generating.active
+            && !generating.submitting
+            && session.editingPassage === null
+            && lastNonSystemMsg?.is_user
+            && String(lastNonSystemMsg.mes || '').trim(),
+        );
+        if (showMissingReply) {
+            if (!missingReplyEl) {
+                missingReplyEl = document.createElement('div');
+                missingReplyEl.className = 'dep-missing-reply';
+                missingReplyEl.setAttribute('role', 'status');
+                missingReplyEl.innerHTML = `
+                    <span>No reply yet for your last turn.</span>
+                    <button type="button" class="dep-chip dep-chip-accent" data-act="resume-reply">Get reply</button>`;
+            }
+            if (listEl.children[visiblePos] !== missingReplyEl) {
+                listEl.insertBefore(missingReplyEl, listEl.children[visiblePos] || null);
+            }
+            visiblePos++;
+        } else if (missingReplyEl) {
+            missingReplyEl.remove();
+            missingReplyEl = null;
         }
         for (const stale of existing.values()) stale.remove();
         while (listEl.children.length > visiblePos) listEl.lastElementChild.remove();

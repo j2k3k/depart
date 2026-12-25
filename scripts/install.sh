@@ -497,7 +497,7 @@ create_desktop_shortcut() {
   <key>CFBundleIdentifier</key>
   <string>com.cantosai.depart.launcher</string>
   <key>CFBundleVersion</key>
-  <string>0.1.1</string>
+  <string>0.1.2</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>

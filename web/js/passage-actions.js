@@ -229,6 +229,7 @@ export function createPassageActions({
     async function deletePassage(idx) {
         if (!confirm('Delete this passage? (You can Undo.)')) return;
         cancelBackgroundWork?.();
+        getDeps().turnRunner?.clearPendingUserTurn?.();
         const { continuity, renderAll } = getDeps();
         await transactLines(store, persistCurrentStory, (session) => {
             session.lines.splice(idx + 1, 1);

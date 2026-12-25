@@ -231,6 +231,7 @@ const renderer = createRenderer({
     onFlipImage: (idx, delta) => painter.flipPassageImage(idx, delta),
     onDeleteImage: (idx, mediaIdx) => painter.deletePassageImage(idx, mediaIdx),
     onOpenLightbox: (items, startIdx) => painter.openLightbox(items, startIdx),
+    onGetReply: () => turnRunner.runGeneration({ type: 'normal' }),
 });
 
 const composer = createComposer({

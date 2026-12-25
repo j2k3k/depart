@@ -24,15 +24,30 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
     let recoveringGen = -1;
     let savedParentHistory = null;
 
-    async function recoverPendingTurn() {
+    async function recoverPendingTurn({ booksReady = null } = {}) {
         const { session } = store.state;
         const gen = session.generation;
-        if (recoveringGen === gen || !session.avatar || !session.file || store.state.generating.active) return;
+        if (recoveringGen === gen || !session.avatar || !session.file) return;
         recoveringGen = gen;
         const { renderer, turnRunner } = deps();
         try {
+            if (store.state.generating.active) {
+                const inflight = store.state.generating.done;
+                if (!inflight) return;
+                await inflight.catch(() => {});
+                if (!store.isCurrent(gen) || store.state.generating.active) return;
+            }
             const pending = await api.pendingTurn(session.avatar, session.file, session.controller.signal).catch(() => null);
-            if (!store.isCurrent(gen) || store.state.generating.active || !pending?.id || !['queued', 'running', 'done'].includes(pending.state)) return;
+            if (!store.isCurrent(gen) || store.state.generating.active) return;
+            if (!pending?.id || !['queued', 'running', 'done'].includes(pending.state)) {
+                if (booksReady) await booksReady.catch(() => {});
+                if (!store.isCurrent(gen) || store.state.generating.active) return;
+                if (turnRunner?.consumeMatchingPendingUserTurn?.()) {
+                    toast('Resuming your interrupted turn…', 'info');
+                    void turnRunner.runGeneration({ type: 'normal' });
+                }
+                return;
+            }
 
             const isSwipe = pending.type === 'swipe';
             const isExtend = pending.type === 'continue';
@@ -80,6 +95,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                     }
                     const revealDone = renderer.finishLiveReveal(full);
                     await persistCurrentStory().catch(() => {});
+                    turnRunner?.clearPendingUserTurn?.();
                     await revealDone;
                 } else {
                     rollbackTurnSlot(session, slot);
@@ -211,7 +227,8 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                     renderHeader();
                 });
             const extraTask = loadExtraBooks ? loadExtraBooks(session.generation) : Promise.resolve();
-            const recoverTask = recoverPendingTurn();
+            const booksReady = Promise.all([bookTask, extraTask]);
+            const recoverTask = recoverPendingTurn({ booksReady });
 
             await Promise.all([bookTask, extraTask, triesTask, recoverTask]);
             if (!store.isCurrent(session.generation)) return false;
@@ -481,6 +498,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
         syncTryActionButtons();
         try {
             if (isActive) {
+                deps().turnRunner?.clearPendingUserTurn?.();
                 cleanupTransientStudios({ clearVoiceSession: true });
                 if (store.state.generating.active) await deps().turnRunner.stopGeneration();
             }

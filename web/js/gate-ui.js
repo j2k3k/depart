@@ -68,6 +68,12 @@ export function createGateUiController({
         coverRecoveryTimer?.unref?.();
     }
 
+    function notifyForegroundReady() {
+        if (typeof globalThis.Event === 'function' && typeof globalThis.window?.dispatchEvent === 'function') {
+            globalThis.window.dispatchEvent(new Event('depart-foreground-ready'));
+        }
+    }
+
     function setGateCoverVisible(show) {
         gateCoverEl.hidden = !show;
         if (show) {
@@ -76,7 +82,10 @@ export function createGateUiController({
             else clearCoverRecoveryTimer();
         } else {
             clearCoverRecoveryTimer();
-            if (!lockInProgress) appEl.inert = false;
+            if (!lockInProgress) {
+                appEl.inert = false;
+                if (!document.hidden) notifyForegroundReady();
+            }
         }
     }
 
@@ -184,6 +193,7 @@ export function createGateUiController({
                 clearCoverRecoveryTimer();
                 gateCoverEl.hidden = true;
                 appEl.inert = false;
+                notifyForegroundReady();
                 extras?.startEvents?.();
             }
             return true;

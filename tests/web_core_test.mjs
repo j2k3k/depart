@@ -3817,3 +3817,430 @@ test('Round 2 Track A invariants: Try draft isolation, submitting save-window lo
     assert.ok(overflowRightBlock && !/padding-right\s*:\s*18px/.test(overflowRightBlock), '.has-overflow-right must not oscillate padding-right');
     assert.match(cssSrc, /body\.dep-help-member\s+:is\(\[data-jump-step\],\s*\.dep-admin-only\)/, 'Member /help CSS must hide .dep-admin-only');
 });
+
+test('background-switch turn recovery: foreground wait without burning retries, build-prompt/relay dedup recovery, reload recovery, Try privacy, and missing-reply banner', async () => {
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createRenderer } = await import('../web/js/render.js');
+
+    // Helper for a controllable foreground/background mock document + window
+    function makeVisGlobals(sessionStorage = makeMemoryStorage()) {
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const gateCoverEl = { hidden: true };
+        const appEl = { inert: false };
+        const add = (map, ev, fn) => { (map.get(ev) || map.set(ev, []).get(ev)).push(fn); };
+        const remove = (map, ev, fn) => {
+            const list = map.get(ev);
+            if (!list) return;
+            const i = list.indexOf(fn);
+            if (i >= 0) list.splice(i, 1);
+        };
+        const fire = (map, ev) => { for (const fn of [...(map.get(ev) || [])]) fn({ type: ev }); };
+        const doc = {
+            hidden: false,
+            getElementById: (id) => (id === 'gateCover' ? gateCoverEl : (id === 'app' ? appEl : null)),
+            addEventListener: (ev, fn) => add(docListeners, ev, fn),
+            removeEventListener: (ev, fn) => remove(docListeners, ev, fn),
+        };
+        const win = {
+            addEventListener: (ev, fn) => add(winListeners, ev, fn),
+            removeEventListener: (ev, fn) => remove(winListeners, ev, fn),
+            dispatchEvent: (e) => { fire(winListeners, e?.type || String(e)); return true; },
+        };
+        return {
+            doc, win, gateCoverEl, appEl, sessionStorage,
+            goBackground() { doc.hidden = true; gateCoverEl.hidden = false; appEl.inert = true; fire(docListeners, 'visibilitychange'); },
+            returnLocked() { doc.hidden = false; fire(docListeners, 'visibilitychange'); },
+            unlockForeground() { doc.hidden = false; gateCoverEl.hidden = true; appEl.inert = false; fire(docListeners, 'visibilitychange'); fire(winListeners, 'depart-foreground-ready'); },
+        };
+    }
+
+    // 1. streamRelayTurn pauses passively while hidden or behind #gateCover without burning reconnect attempts
+    {
+        const env = makeVisGlobals();
+        const sseDone = new TextEncoder().encode('data: {"choices":[{"text":"Recovered after unlock."}]}\n\ndata: [DONE]\n\n');
+        let statusCalls = 0;
+        const reconnectAttempts = [];
+        await withMockGlobals({ document: env.doc, window: env.win, sessionStorage: env.sessionStorage }, async () => {
+            env.goBackground();
+            const streamP = streamRelayTurn({
+                api: {
+                    async startTurn() { throw new TypeError('Load failed'); },
+                    async statusTurn() {
+                        statusCalls++;
+                        return { state: 'done', bytes: sseDone.length };
+                    },
+                    async streamTurn() { return makeSseResponse(sseDone); },
+                    async ackTurn() {},
+                },
+                id: 'bg-stream-1',
+                avatar: 'Narrator.png',
+                chat: 'Story1',
+                params: {},
+                delayMs: () => 5,
+                onReconnecting: (a) => reconnectAttempts.push(a),
+            });
+
+            // Even after waiting well past delayMs while backgrounded and behind Gate lock, 0 retries are burned!
+            await new Promise((r) => setTimeout(r, 35));
+            assert.equal(statusCalls, 0, 'resumeRelayLoop must not poll statusTurn while hidden');
+            assert.equal(reconnectAttempts.length, 0, 'resumeRelayLoop must not burn attempts while hidden');
+
+            env.returnLocked();
+            await new Promise((r) => setTimeout(r, 35));
+            assert.equal(statusCalls, 0, 'resumeRelayLoop must wait past #gateCover Face ID lock');
+
+            env.unlockForeground();
+            const out = await streamP;
+            assert.equal(out.text, 'Recovered after unlock.');
+            assert.equal(statusCalls, 1, 'Resumes immediately on foreground unlock in 1 attempt');
+            assert.deepEqual(reconnectAttempts, [1]);
+        });
+    }
+
+    // 2. turn-runner.js: build-prompt killed in background recovers cleanly on foreground return (Branch A: no server job -> retry)
+    {
+        const env = makeVisGlobals();
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'DobbyStory',
+            stamp: 'st-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'Dobby' } } },
+                { is_user: false, mes: 'Thistle keeps hacking at the earth.' },
+            ],
+        });
+        let buildCalls = 0;
+        let pendingCalls = 0;
+        let startCalls = 0;
+        const toasts = [];
+        const sseReply = new TextEncoder().encode('data: {"choices":[{"text":"Dobby clenches his fists, trembling with fury."}]}\n\ndata: [DONE]\n\n');
+
+        await withMockGlobals({ document: env.doc, window: env.win, sessionStorage: env.sessionStorage }, async () => {
+            const runner = createTurnRunner(makeTurnRunnerOptions({
+                store,
+                toast: (m, k) => toasts.push({ m, k }),
+                persistCurrentStory: async () => ({ stamp: 'st-2' }),
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    async buildPrompt() {
+                        buildCalls++;
+                        if (buildCalls === 1) {
+                            env.goBackground();
+                            throw new TypeError('Load failed');
+                        }
+                        return { params: { prompt: 'P' }, promptToken: 'tok-1' };
+                    },
+                    async pendingTurn() { pendingCalls++; return {}; },
+                    async startTurn() { startCalls++; return makeSseResponse(sseReply); },
+                    async ackTurn() {},
+                    async abortTurn() {},
+                },
+            }));
+
+            const turnP = runner.submitPlayerTurn({ mode: 'direct', text: 'dobby is angry and hurt' });
+            await new Promise((r) => setTimeout(r, 25));
+            assert.equal(buildCalls, 1, 'Must pause in foreground wait before retrying buildPrompt');
+            assert.equal(store.state.generating.active, true, 'Must stay active instead of rolling back while backgrounded');
+            assert.equal(toasts.length, 0, 'Must not flash hidden error toast behind gateCover');
+
+            env.unlockForeground();
+            await turnP;
+            assert.equal(buildCalls, 2, 'Retries buildPrompt once back in foreground');
+            assert.equal(pendingCalls, 1, 'Checks /api/relay/pending before retrying');
+            assert.equal(startCalls, 1);
+            assert.equal(store.getMessages().at(-1).is_user, false);
+            assert.equal(store.getMessages().at(-1).mes, 'Dobby clenches his fists, trembling with fury.');
+            assert.equal(env.sessionStorage.map.size, 0, 'Clears pending-turn sessionStorage marker after reply saves');
+        });
+    }
+
+    // 3. turn-runner.js dedup (Branch B): if /api/relay/start already landed on server, attaches to pending job without duplicate startTurn
+    {
+        const env = makeVisGlobals();
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'DedupStory',
+            stamp: 'st-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'Dedup' } } },
+                { is_user: true, send_date: '2026-12-25T17:12:00.000Z', mes: '[Direction: dobby is angry and hurt]' },
+            ],
+        });
+        let startCalls = 0;
+        let streamedJobId = '';
+        const sseServerJob = new TextEncoder().encode('data: {"choices":[{"text":"Server job finished cleanly."}]}\n\ndata: [DONE]\n\n');
+
+        await withMockGlobals({ document: env.doc, window: env.win, sessionStorage: env.sessionStorage }, async () => {
+            const runner = createTurnRunner(makeTurnRunnerOptions({
+                store,
+                persistCurrentStory: async () => ({ stamp: 'st-2' }),
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    async buildPrompt() { return { params: { prompt: 'P' } }; },
+                    async startTurn() {
+                        startCalls++;
+                        env.goBackground();
+                        throw new TypeError('Load failed');
+                    },
+                    async statusTurn(jid) {
+                        if (jid === 'server-job-99') return { state: 'done', bytes: sseServerJob.length };
+                        return { state: 'missing', bytes: 0 };
+                    },
+                    async pendingTurn() {
+                        return { id: 'server-job-99', state: 'done', type: 'normal', bytes: sseServerJob.length };
+                    },
+                    async streamTurn(jid) {
+                        streamedJobId = jid;
+                        return makeSseResponse(sseServerJob);
+                    },
+                    async ackTurn() {},
+                    async abortTurn() {},
+                },
+            }));
+
+            const genP = runner.runGeneration({ type: 'normal' });
+            await new Promise((r) => setTimeout(r, 25));
+            env.unlockForeground();
+            await genP;
+            assert.equal(startCalls, 1, 'Must NOT call startTurn a second time when server already has pending job');
+            assert.equal(streamedJobId, 'server-job-99', 'Must attach and stream existing server pending job');
+            assert.equal(store.getMessages().at(-1).mes, 'Server job finished cleanly.');
+        });
+    }
+
+    // 4. session-flow.js: full PWA reload recovery via sessionStorage (after book loads) + Try privacy invariant + in-flight race wait
+    {
+        const sharedSessionStorage = makeMemoryStorage();
+        const env = makeVisGlobals(sharedSessionStorage);
+        await withMockGlobals({ document: env.doc, window: env.win, sessionStorage: sharedSessionStorage }, async () => {
+            // 4a. Try privacy: submitting a player turn inside a Try NEVER writes to sessionStorage
+            const tryStore = createStore({ storage: makeMemoryStorage() });
+            tryStore.beginSession({
+                avatar: 'Narrator.png',
+                file: 'Depart Try priv-1',
+                tryId: 'priv-1',
+                lines: [{ chat_metadata: { depart: { title: 'Try' } } }, { is_user: false, mes: 'Opening.' }],
+            });
+            const tryRunner = createTurnRunner(makeTurnRunnerOptions({
+                store: tryStore,
+                persistCurrentStory: async () => ({ stamp: 'mem:1' }),
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    async buildPrompt() { throw Object.assign(new Error('503'), { status: 503 }); },
+                },
+            }));
+            await tryRunner.submitPlayerTurn({ mode: 'do', text: 'open the secret box' });
+            assert.equal(sharedSessionStorage.map.size, 0, 'Try pending-turn intent must NEVER touch sessionStorage');
+
+            // 4b. Normal story saved turn -> tab reloaded before /relay/start -> openStory waits for book then auto-resumes!
+            const savedDate = '2026-12-25T17:12:00.000Z';
+            sharedSessionStorage.setItem('depart_pending_turn_v1:default-user', JSON.stringify({
+                avatar: 'Narrator.png',
+                file: 'ReloadStory',
+                mesIndex: 1,
+                sendDate: savedDate,
+                at: Date.now(),
+            }));
+            const events = [];
+            let resolveBook;
+            const reloadedStore = createStore({ storage: makeMemoryStorage() });
+            const sseResumed = new TextEncoder().encode('data: {"choices":[{"text":"Auto-resumed after reload."}]}\n\ndata: [DONE]\n\n');
+            const deps = {};
+            const reloadedRunner = createTurnRunner(makeTurnRunnerOptions({
+                store: reloadedStore,
+                persistCurrentStory: async () => ({ stamp: 'st-3' }),
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    async buildPrompt() {
+                        events.push(`build:cards=${Object.keys(reloadedStore.state.session.bookData?.entries || {}).length}`);
+                        return { params: { prompt: 'P' } };
+                    },
+                    async startTurn() { return makeSseResponse(sseResumed); },
+                    async ackTurn() {},
+                    async abortTurn() {},
+                },
+            }));
+            deps.turnRunner = reloadedRunner;
+            deps.renderer = { render() {}, scrollToBottom() {}, updateLiveText() {}, finishLiveReveal: async () => {}, stopLiveReveal() {} };
+            deps.tools = { render() {} };
+            const flow = createSessionFlow({
+                ...makeSessionFlowOptions({
+                    store: reloadedStore,
+                    api: {
+                        async loadStory() {
+                            return {
+                                stamp: 'st-2',
+                                lines: [
+                                    { chat_metadata: { book: 'Chat Book ReloadStory', depart: { title: 'Reload' } } },
+                                    { is_user: false, mes: 'Earlier passage.' },
+                                    { is_user: true, send_date: savedDate, mes: '[Direction: dobby is angry and hurt]' },
+                                ],
+                            };
+                        },
+                        async loadBook() {
+                            await new Promise((r) => { resolveBook = r; });
+                            events.push('book-loaded');
+                            return { data: { entries: { 0: { uid: 0, comment: 'Dobby' } } }, stamp: 'b1' };
+                        },
+                        async listTries() { return []; },
+                        async pendingTurn() { return {}; },
+                    },
+                }),
+                getDeps: () => deps,
+            });
+            const openP = flow.openStory('Narrator.png', 'ReloadStory');
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(events.length, 0, 'Reload recovery must wait for bookTask before calling buildPrompt');
+            resolveBook();
+            await openP;
+            await reloadedStore.state.generating.done;
+            assert.deepEqual(events, ['book-loaded', 'build:cards=1'], 'Reload recovery runs buildPrompt with loaded Story Cards');
+            assert.equal(reloadedStore.getMessages().at(-1).mes, 'Auto-resumed after reload.');
+            assert.equal(sharedSessionStorage.map.size, 0, 'Consumes sessionStorage pending-turn marker on reload recovery');
+
+            // 4c. recoverPendingTurn race: if generating.active is true, awaits generating.done and then recovers server job
+            let releaseInflight;
+            const inflightDone = new Promise((r) => { releaseInflight = r; });
+            reloadedStore.state.generating = { active: true, submitting: false, jobId: 'old', done: inflightDone };
+            let recoveredJob = false;
+            const raceSse = new TextEncoder().encode('data: {"choices":[{"text":"Caught after inflight settled."}]}\n\ndata: [DONE]\n\n');
+            const raceFlow = createSessionFlow({
+                ...makeSessionFlowOptions({
+                    store: reloadedStore,
+                    persistCurrentStory: async () => ({ stamp: 'st-4' }),
+                    api: {
+                        async pendingTurn() {
+                            recoveredJob = true;
+                            return { id: 'race-job-1', state: 'done', type: 'normal', bytes: raceSse.length };
+                        },
+                        async statusTurn() { return { state: 'done', bytes: raceSse.length }; },
+                        async streamTurn() { return makeSseResponse(raceSse); },
+                        async ackTurn() {},
+                    },
+                }),
+                getDeps: () => deps,
+            });
+            const recP = raceFlow.recoverPendingTurn();
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(recoveredJob, false, 'Must wait for in-flight generating.done before checking pendingTurn');
+            reloadedStore.state.generating = { active: false, submitting: false, jobId: '' };
+            releaseInflight();
+            await recP;
+            assert.equal(recoveredJob, true, 'Must check and recover pendingTurn once in-flight generation settles');
+            assert.equal(reloadedStore.getMessages().at(-1).mes, 'Caught after inflight settled.');
+        });
+    }
+
+    // 5. render.js: Tier-2 unanswered trailing player turn banner renders, triggers onGetReply, and hides when generating or answered
+    {
+        const makeTreeNode = (tag) => {
+            const kids = [];
+            const listeners = new Map();
+            const classes = new Set();
+            const attrs = new Map();
+            const node = {
+                tagName: String(tag).toUpperCase(),
+                children: kids,
+                dataset: {},
+                className: '',
+                innerHTML: '',
+                textContent: '',
+                hidden: false,
+                parentNode: null,
+                get lastElementChild() { return kids.at(-1) || null; },
+                classList: {
+                    add: (...c) => c.forEach((x) => classes.add(x)),
+                    remove: (...c) => c.forEach((x) => classes.delete(x)),
+                    toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                    contains: (c) => classes.has(c),
+                },
+                setAttribute: (k, v) => attrs.set(k, String(v)),
+                getAttribute: (k) => attrs.get(k) ?? null,
+                insertBefore(child, ref) {
+                    const prev = kids.indexOf(child);
+                    if (prev >= 0) kids.splice(prev, 1);
+                    const at = ref ? kids.indexOf(ref) : -1;
+                    if (at >= 0) kids.splice(at, 0, child);
+                    else kids.push(child);
+                    child.parentNode = node;
+                    return child;
+                },
+                appendChild(child) { return node.insertBefore(child, null); },
+                remove() {
+                    if (!node.parentNode) return;
+                    const idx = node.parentNode.children.indexOf(node);
+                    if (idx >= 0) node.parentNode.children.splice(idx, 1);
+                    node.parentNode = null;
+                },
+                addEventListener: (ev, fn) => { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+                dispatch(ev, payload = {}) {
+                    for (const fn of listeners.get(ev) || []) fn({ target: node, preventDefault() {}, stopPropagation() {}, ...payload });
+                },
+                querySelector: () => null,
+                closest: () => null,
+            };
+            return node;
+        };
+
+        const listEl = makeTreeNode('div');
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'BannerStory',
+            lines: [
+                { chat_metadata: { depart: { title: 'Banner' } } },
+                { is_user: false, mes: 'The lantern flickers.' },
+                { is_user: true, mes: '[Direction: dobby is angry and hurt]' },
+            ],
+        });
+        let getReplyCalls = 0;
+        await withMockGlobals({
+            document: {
+                hidden: false,
+                createElement: (tag) => makeTreeNode(tag),
+                getElementById: () => null,
+            },
+            window: { addEventListener() {}, removeEventListener() {} },
+        }, () => {
+            const renderer = createRenderer({
+                listEl,
+                scrollEl: null,
+                emptyEl: { hidden: false, closest: () => null },
+                latestBtn: null,
+                store,
+                onGetReply: () => { getReplyCalls++; },
+            });
+            renderer.render();
+            const articles = listEl.children.filter((c) => c.tagName === 'ARTICLE');
+            const banner = listEl.children.find((c) => c.className === 'dep-missing-reply');
+            assert.equal(articles.length, 2, 'Missing-reply banner must not change <article> passage count');
+            assert.ok(banner, 'Must render .dep-missing-reply when trailing passage is an unanswered user turn');
+            assert.equal(banner.getAttribute('role'), 'status');
+            assert.match(banner.innerHTML, /data-act="resume-reply"/);
+
+            // Clicking Get reply triggers onGetReply
+            listEl.dispatch('click', {
+                target: { closest: (sel) => (sel === '[data-act="resume-reply"]' ? { dataset: { act: 'resume-reply' } } : null) },
+            });
+            assert.equal(getReplyCalls, 1, 'Clicking Get reply must invoke onGetReply');
+
+            // Hides cleanly while generating
+            store.state.generating.active = true;
+            renderer.render();
+            assert.equal(listEl.children.some((c) => c.className === 'dep-missing-reply'), false, 'Must hide banner while generating');
+
+            // Stays hidden once narrator reply arrives
+            store.state.generating.active = false;
+            store.state.session.lines.push({ is_user: false, mes: 'Dobby glares at Thistle.' });
+            renderer.render();
+            assert.equal(listEl.children.some((c) => c.className === 'dep-missing-reply'), false, 'Must not show banner once narrator replied');
+        });
+    }
+});
