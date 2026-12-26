@@ -45,6 +45,8 @@ KLEIN_Q = int((IMAGE_MODEL_SPECS.get("flux2-klein-4b") or {}).get("autoQuantize"
 
 
 _MAX_USER_REGEX_LEN = 400
+_MAX_OTHERS_REGEX_LEN = 2400
+_MAX_STRIP_REGEX_LEN = 1000
 _BRACE_QUANT_RE = re.compile(r"\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}")
 
 
@@ -67,14 +69,14 @@ def _parse_quantifier_at(pattern, index):
             nxt = m.end()
             if nxt < len(pattern) and pattern[nxt] in ("?", "+"):
                 nxt += 1
-            return True, max_n > 1, max_n > 6, nxt
+            return True, max_n > 1, max_n > 8, nxt
     return False, False, False, index
 
 
 def _is_unsafe_regex_pattern(pattern):
-    stack = []
+    stack = [{"has_quant": False, "has_alt": False, "has_rep_group": False, "branch_opts": 0, "max_branch_opts": 0}]
     in_class = False
-    total_quants = 0
+    rep_quants = 0
     prev_was_quant = False
     i = 0
     n = len(pattern)
@@ -100,9 +102,9 @@ def _is_unsafe_regex_pattern(pattern):
             i += 1
             continue
         if ch == "(":
-            if len(stack) >= 8:
+            if len(stack) >= 9:
                 return True
-            stack.append({"has_quant": False, "has_alt": False, "has_rep_group": False})
+            stack.append({"has_quant": False, "has_alt": False, "has_rep_group": False, "branch_opts": 0, "max_branch_opts": 0})
             prev_was_quant = False
             if i + 1 < n and pattern[i + 1] == "?":
                 if i + 2 < n and pattern[i + 2] == "P":
@@ -130,20 +132,30 @@ def _is_unsafe_regex_pattern(pattern):
             i += 1
             continue
         if ch == "|":
-            if stack:
-                stack[-1]["has_alt"] = True
+            top = stack[-1]
+            top["has_alt"] = True
+            if top["branch_opts"] > top["max_branch_opts"]:
+                top["max_branch_opts"] = top["branch_opts"]
+            top["branch_opts"] = 0
             prev_was_quant = False
             i += 1
             continue
         if ch == ")":
-            if not stack:
+            if len(stack) <= 1:
                 return True
             group = stack.pop()
+            parent = stack[-1]
+            group_opts = max(group["max_branch_opts"], group["branch_opts"])
             is_q, rep_multi, unbounded_or_large, nxt = _parse_quantifier_at(pattern, i + 1)
             if is_q:
-                total_quants += 1
-                if total_quants > 16:
-                    return True
+                if rep_multi:
+                    rep_quants += 1
+                    if rep_quants > 16:
+                        return True
+                else:
+                    parent["branch_opts"] += group_opts + 1
+                    if parent["branch_opts"] > 12:
+                        return True
                 if unbounded_or_large and (group["has_quant"] or group["has_alt"]):
                     return True
                 if rep_multi and group["has_rep_group"]:
@@ -151,31 +163,38 @@ def _is_unsafe_regex_pattern(pattern):
                 i = nxt
                 prev_was_quant = True
             else:
+                parent["branch_opts"] += group_opts
+                if parent["branch_opts"] > 12:
+                    return True
                 i += 1
                 prev_was_quant = False
-            if stack:
-                if group["has_quant"] or is_q:
-                    stack[-1]["has_quant"] = True
-                if group["has_alt"]:
-                    stack[-1]["has_alt"] = True
-                if group["has_rep_group"] or rep_multi:
-                    stack[-1]["has_rep_group"] = True
+            if group["has_quant"] or is_q:
+                parent["has_quant"] = True
+            if group["has_alt"]:
+                parent["has_alt"] = True
+            if group["has_rep_group"] or rep_multi:
+                parent["has_rep_group"] = True
             continue
-        is_q, _rep_multi, _unbounded, nxt = _parse_quantifier_at(pattern, i)
+        is_q, rep_multi, _unbounded, nxt = _parse_quantifier_at(pattern, i)
         if is_q:
             if prev_was_quant:
                 return True
-            total_quants += 1
-            if total_quants > 16:
-                return True
-            if stack:
-                stack[-1]["has_quant"] = True
+            top = stack[-1]
+            if rep_multi:
+                rep_quants += 1
+                if rep_quants > 16:
+                    return True
+            else:
+                top["branch_opts"] += 1
+                if top["branch_opts"] > 12:
+                    return True
+            top["has_quant"] = True
             i = nxt
             prev_was_quant = True
             continue
         prev_was_quant = False
         i += 1
-    return in_class or bool(stack)
+    return in_class or len(stack) != 1
 
 
 def _safe_regex(pattern, flags=re.I, max_len=_MAX_USER_REGEX_LEN):
@@ -211,7 +230,7 @@ def _compile_pose_states(raw):
         out.append({
             "id": sid,
             "trigger": trigger,
-            "strip": _safe_regex(entry.get("stripPattern")) if entry.get("stripPattern") else None,
+            "strip": _safe_regex(entry.get("stripPattern"), max_len=_MAX_STRIP_REGEX_LEN) if entry.get("stripPattern") else None,
             "alt_ref_key": str(entry.get("altRefKey") or "").strip(),
             "ref_line_single": str(entry.get("refLineSingle") or "").strip(),
             "ref_line_plural": str(entry.get("refLinePlural") or "").strip(),
@@ -237,9 +256,9 @@ def compile_painter_profile(cfg=None):
         "subject_noun": str(raw.get("subjectNoun") or "character"),
         "same_features": str(raw.get("defaultSameFeatures") or DEFAULT_SAME_FEATURES),
         "poses": poses,
-        "others": _safe_regex(others_pat) or re.compile(DEFAULT_HUMAN_PAT, re.I),
+        "others": _safe_regex(others_pat, max_len=_MAX_OTHERS_REGEX_LEN) or re.compile(DEFAULT_HUMAN_PAT, re.I),
         "generic_look_strip": _safe_regex(gen_pat) if gen_pat else None,
-        "generic_look_strip_comma": _safe_regex(r",?\s*" + gen_pat) if gen_pat else None,
+        "generic_look_strip_comma": _safe_regex(r",?\s*" + gen_pat, max_len=_MAX_USER_REGEX_LEN + 8) if gen_pat else None,
     }
 
 
@@ -411,7 +430,8 @@ def klein_refs(item, rules, can_edit, profile=None):
             dict(r, ref=r[alt_key], _alt_pose=pose["id"]) if r.get(alt_key) and os.path.exists(str(r[alt_key])) else r
             for r in chars
         ]
-    people = list(item.get("_people") or [])
+    char_names = {str(r.get("name") or "").strip().lower() for r in chars if r.get("name")}
+    people = [p for p in (item.get("_people") or []) if str(p.get("name") or "").strip().lower() not in char_names]
     if not chars and not people:
         return []
     if any(r.get("addon_first") for r in characters_in(prompt, rules)):
@@ -460,13 +480,13 @@ def klein_prompt(prompt, refs, rules=(), profile=None):
         if r.get("person"):
             lines.append(f"{r['name']} looks exactly like the one in image {n}: {DEFAULT_SAME_FEATURES}.")
         elif r.get("name") and re.search(r"\b" + re.escape(str(r["name"]).lower()) + r"\b", lowered):
-            lines.append(f"{r['name']} looks exactly like the {noun} in image {n}: {r.get('same') or same_default}.")
+            lines.append(f"{r['name']} looks exactly like the {noun} in image {n}: {r.get('same') or r.get('looks') or same_default}.")
         elif r.get("ref_only"):
             tpl = str(r.get("line") or "{Who} look exactly like the creature in image {n}.")
             lines.append(tpl.replace("{n}", str(n)).replace("{Who}", str(r.get("who") or "It").capitalize()))
         else:
             who = str(r.get("who") or f"the {noun}") if len(chars) > 1 else f"the {noun}"
-            lines.append(f"{who[0].upper() + who[1:]} looks exactly like the {noun} in image {n}: {r.get('same') or same_default}.")
+            lines.append(f"{who[0].upper() + who[1:]} looks exactly like the {noun} in image {n}: {r.get('same') or r.get('looks') or same_default}.")
     active_pose = _find_pose(prompt, prof)
     if active_pose:
         extra_line = active_pose["ref_line_plural"] if (len(chars) > 1 and active_pose["ref_line_plural"]) else active_pose["ref_line_single"]
@@ -483,7 +503,7 @@ def plan_loras(item, rules, profile=None):
         return ()
     if str(item.get("id", "")).startswith("card-"):
         return loras_for(prompt, rules)
-    gentle = others_in(prompt, profile)
+    gentle = others_in(prompt, profile) or bool(item.get("_other_people"))
     return tuple(sorted(
         (r["path"], float(r.get("scene_scale", SCENE_SCALE)) if gentle else float(r.get("scale", 1.0)))
         for r in named
@@ -535,7 +555,11 @@ def prepare_item(raw, rules, can_edit, profile=None):
     protected = any(r.get("addon_first") for r in characters_in(prompt, rules))
     no_refs = (raw.get("refs") is False) or protected
     allow_edit = can_edit and not no_refs
-    item = dict(raw, prompt=prompt, refs=not no_refs, _people=[] if no_refs else tagged_people(raw))
+    matched_chars = characters_in(prompt, rules)
+    char_names = {str(r.get("name") or "").strip().lower() for r in matched_chars if r.get("name")}
+    raw_ref_names = [n.strip().lower() for n, _ in REF_TAG.findall(str(raw.get("prompt", ""))) if n.strip()]
+    other_people = any(n not in char_names for n in raw_ref_names)
+    item = dict(raw, prompt=prompt, refs=not no_refs, _people=[] if no_refs else tagged_people(raw), _other_people=other_people)
     spec_kind = str((item.get("image_model") or {}).get("kind") or "")
     if protected and not (IMAGE_MODEL_SPECS.get(spec_kind) or {}).get("supportsLoras"):
         item.pop("image_model", None)

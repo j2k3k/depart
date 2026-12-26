@@ -6,12 +6,13 @@ import { VOICE_TRAITS as TRAITS } from '../../shared/lib/voice-traits.js';
 import {
     PERF_CUES,
     PERF_ROUTES,
+    PAINTER_REGEX_LIMITS,
     DEFAULT_REGIONAL_ANCHORS,
     DEFAULT_AUDITION_TEXT,
     createEmptyWorldRules,
 } from '../../shared/lib/world-rules.js';
 
-export { PERF_CUES, PERF_ROUTES, DEFAULT_REGIONAL_ANCHORS };
+export { PERF_CUES, PERF_ROUTES, PAINTER_REGEX_LIMITS, DEFAULT_REGIONAL_ANCHORS };
 
 export function slugify(text, fallback = 'custom') {
     return slugifyId(text, { fallback, maxLen: 48 });
@@ -24,9 +25,9 @@ export function clamp(val, lo, hi, fallback) {
     return Math.round(Math.min(hi, Math.max(lo, n)) * 1000) / 1000;
 }
 
-export function isValidRegex(pat) {
+export function isValidRegex(pat, { maxLen = 400, flags = 'iu' } = {}) {
     if (!pat) return true;
-    return compileSafeUserRegex(pat, 'iu', 400) !== null;
+    return compileSafeUserRegex(pat, flags, maxLen) !== null;
 }
 
 export function defaultSubtype(id = 'default') {

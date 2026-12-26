@@ -6,7 +6,7 @@
  */
 import { html, raw, setHtml } from './html.js';
 import {
-    PERF_CUES, PERF_ROUTES, slugify, clamp, isValidRegex, parseKnownMap,
+    PERF_CUES, PERF_ROUTES, PAINTER_REGEX_LIMITS, slugify, clamp, isValidRegex, parseKnownMap,
     defaultSubtype, formatKnownMap, selectOptions, renderTraitGrid, readTraitGrid,
 } from './world-rules-model.js';
 
@@ -96,14 +96,14 @@ function syncFields(bodyRef, blocks, target, ctx, { lenient = false } = {}) {
         const v = readEl(bodyRef, f);
         vals[f.id] = v;
         if (lenient) continue;
-        if (f.regex && v && !isValidRegex(v)) { ctx.toast(f.regex, 'error'); return false; }
+        if (f.regex && v && !isValidRegex(v, { maxLen: f.regexMaxLen || 400, flags: f.regexFlags || 'iu' })) { ctx.toast(f.regex, 'error'); return false; }
         if (f.validate && !f.validate(v, ctx)) return false;
     }
     for (const f of fields) {
         if (f.kind === 'traits') { readTraitGrid(bodyRef, f.prefix, target); continue; }
         const v = vals[f.id];
         if (v === undefined) continue;
-        if (lenient && ((f.regex && v && !isValidRegex(v)) || (f.validate && !f.validate(v, { ...ctx, toast: () => {} })))) continue;
+        if (lenient && ((f.regex && v && !isValidRegex(v, { maxLen: f.regexMaxLen || 400, flags: f.regexFlags || 'iu' })) || (f.validate && !f.validate(v, { ...ctx, toast: () => {} })))) continue;
         if (f.set) { if (f.set(target, v, vals, ctx) === false && !lenient) return false; }
         else if (f.key) {
             if (f.opt) { if (v) target[f.key] = v; else delete target[f.key]; }
@@ -544,7 +544,7 @@ const SCHEMAS = {
                         ctx.toast('Each visual detail trigger needs both a match regex and a visual hint.', 'info');
                         return false;
                     }
-                    if (!isValidRegex(r.pattern)) { ctx.toast(`Invalid detail trigger regex: ${r.pattern}`, 'error'); return false; }
+                    if (!isValidRegex(r.pattern, { maxLen: PAINTER_REGEX_LIMITS.detailTrigger, flags: 'i' })) { ctx.toast(`Invalid detail trigger regex: ${r.pattern}`, 'error'); return false; }
                     return { pattern: r.pattern, hint: r.hint };
                 },
             }),
@@ -568,7 +568,8 @@ const SCHEMAS = {
                         ctx.toast('Each prompt rewrite needs both a match regex and a replacement.', 'info');
                         return false;
                     }
-                    if (!isValidRegex(r.pattern) || (r.contextPattern && !isValidRegex(r.contextPattern))) {
+                    if (!isValidRegex(r.pattern, { maxLen: PAINTER_REGEX_LIMITS.promptRewritePattern, flags: 'i' })
+                        || (r.contextPattern && !isValidRegex(r.contextPattern, { maxLen: PAINTER_REGEX_LIMITS.promptRewriteContext, flags: 'i' }))) {
                         ctx.toast(`Invalid prompt rewrite regex: ${r.pattern || r.contextPattern}`, 'error');
                         return false;
                     }
@@ -624,7 +625,7 @@ const SCHEMAS = {
                         return false;
                     }
                     seen.add(id);
-                    if (r.stripPattern && !isValidRegex(r.stripPattern)) { ctx.toast(`Invalid pose stripPattern on "${id}"`, 'error'); return false; }
+                    if (r.stripPattern && !isValidRegex(r.stripPattern, { maxLen: PAINTER_REGEX_LIMITS.poseStripPattern, flags: 'i' })) { ctx.toast(`Invalid pose stripPattern on "${id}"`, 'error'); return false; }
                     const existing = (p.poseStates || []).find(x => x.id === id);
                     const editRepeats = Math.max(1, Math.min(4, Number(r.editRepeats) || 1));
                     return {
@@ -642,9 +643,9 @@ const SCHEMAS = {
         tailFields: [{
             details: 'Advanced Scene Patterns',
             fields: [
-                { id: 'wrPaintGenStrip', label: 'Generic look strip regex', mono: 1, key: 'genericLookStripPattern', opt: 1, regex: 'Painter regex "genericLookStripPattern" is invalid' },
-                { id: 'wrPaintHuman', kind: 'textarea', rows: 2, mono: 1, label: 'Human detection regex', key: 'humanPattern', opt: 1, regex: 'Painter regex "humanPattern" is invalid' },
-                { id: 'wrPaintOthers', kind: 'textarea', rows: 2, mono: 1, label: 'Other-characters detection regex', key: 'othersPattern', opt: 1, regex: 'Painter regex "othersPattern" is invalid' },
+                { id: 'wrPaintGenStrip', label: 'Generic look strip regex', mono: 1, key: 'genericLookStripPattern', opt: 1, regex: 'Painter regex "genericLookStripPattern" is invalid', regexMaxLen: PAINTER_REGEX_LIMITS.genericLookStripPattern, regexFlags: 'i' },
+                { id: 'wrPaintHuman', kind: 'textarea', rows: 2, mono: 1, label: 'Human detection regex', key: 'humanPattern', opt: 1, regex: 'Painter regex "humanPattern" is invalid', regexMaxLen: PAINTER_REGEX_LIMITS.humanPattern, regexFlags: 'i' },
+                { id: 'wrPaintOthers', kind: 'textarea', rows: 2, mono: 1, label: 'Other-characters detection regex', key: 'othersPattern', opt: 1, regex: 'Painter regex "othersPattern" is invalid', regexMaxLen: PAINTER_REGEX_LIMITS.othersPattern, regexFlags: 'i' },
             ],
         }],
     },

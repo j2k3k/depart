@@ -52,6 +52,16 @@ export function createEmptyWorldRules(overrides = {}) {
     };
 }
 
+export const PAINTER_REGEX_LIMITS = Object.freeze({
+    genericLookStripPattern: 400,
+    humanPattern: 1600,
+    othersPattern: 2400,
+    detailTrigger: 800,
+    promptRewritePattern: 800,
+    promptRewriteContext: 400,
+    poseStripPattern: 1000,
+});
+
 const MAX_ARCHETYPES = 32;
 const MAX_SUBTYPES = 24;
 const MAX_KNOWN = 128;
@@ -215,34 +225,34 @@ function normalizePainterRules(raw) {
     for (const [k, max, isRegex] of [
         ['subjectNoun', 80, false],
         ['defaultSameFeatures', 300, false],
-        ['genericLookStripPattern', 400, true],
-        ['humanPattern', 1600, true],
-        ['othersPattern', 2400, true],
+        ['genericLookStripPattern', PAINTER_REGEX_LIMITS.genericLookStripPattern, true],
+        ['humanPattern', PAINTER_REGEX_LIMITS.humanPattern, true],
+        ['othersPattern', PAINTER_REGEX_LIMITS.othersPattern, true],
     ]) {
         if (typeof raw[k] === 'string' && raw[k].trim()) {
             const val = raw[k].trim().slice(0, max);
-            if (!isRegex || isValidRegex(val)) out[k] = val;
+            if (!isRegex || isValidRegex(val, 'i', max)) out[k] = val;
         }
     }
     if (Array.isArray(raw.detailTriggers)) {
         const list = raw.detailTriggers.slice(0, 32).flatMap((t) => {
             if (!t || typeof t !== 'object') return [];
-            const pattern = typeof t.pattern === 'string' ? t.pattern.trim().slice(0, 800) : '';
+            const pattern = typeof t.pattern === 'string' ? t.pattern.trim().slice(0, PAINTER_REGEX_LIMITS.detailTrigger) : '';
             const hint = typeof t.hint === 'string' ? t.hint.trim().slice(0, 300) : '';
-            return (pattern && hint && isValidRegex(pattern)) ? [{ pattern, hint }] : [];
+            return (pattern && hint && isValidRegex(pattern, 'i', PAINTER_REGEX_LIMITS.detailTrigger)) ? [{ pattern, hint }] : [];
         });
         if (list.length) out.detailTriggers = list;
     }
     if (Array.isArray(raw.promptRewrites)) {
         const list = raw.promptRewrites.slice(0, 24).flatMap((r) => {
             if (!r || typeof r !== 'object') return [];
-            const pattern = typeof r.pattern === 'string' ? r.pattern.trim().slice(0, 800) : '';
+            const pattern = typeof r.pattern === 'string' ? r.pattern.trim().slice(0, PAINTER_REGEX_LIMITS.promptRewritePattern) : '';
             const replacement = typeof r.replacement === 'string' ? r.replacement.trim().slice(0, 400) : '';
-            if (!pattern || !replacement || !isValidRegex(pattern)) return [];
+            if (!pattern || !replacement || !isValidRegex(pattern, 'i', PAINTER_REGEX_LIMITS.promptRewritePattern)) return [];
             const contextPattern = typeof r.contextPattern === 'string' && r.contextPattern.trim()
-                ? r.contextPattern.trim().slice(0, 400)
+                ? r.contextPattern.trim().slice(0, PAINTER_REGEX_LIMITS.promptRewriteContext)
                 : '';
-            if (contextPattern && !isValidRegex(contextPattern)) return [];
+            if (contextPattern && !isValidRegex(contextPattern, 'i', PAINTER_REGEX_LIMITS.promptRewriteContext)) return [];
             return [{ pattern, ...(contextPattern ? { contextPattern } : {}), replacement }];
         });
         if (list.length) out.promptRewrites = list;
@@ -254,8 +264,9 @@ function normalizePainterRules(raw) {
             const trigger = typeof p.trigger === 'string' ? p.trigger.trim().slice(0, 300) : '';
             if (!id || !trigger) return [];
             const entry = { id, trigger };
-            if (typeof p.stripPattern === 'string' && p.stripPattern.trim() && isValidRegex(p.stripPattern.trim())) {
-                entry.stripPattern = p.stripPattern.trim().slice(0, 1000);
+            const strip = typeof p.stripPattern === 'string' ? p.stripPattern.trim().slice(0, PAINTER_REGEX_LIMITS.poseStripPattern) : '';
+            if (strip && isValidRegex(strip, 'i', PAINTER_REGEX_LIMITS.poseStripPattern)) {
+                entry.stripPattern = strip;
             }
             if (typeof p.altRefKey === 'string' && p.altRefKey.trim()) entry.altRefKey = p.altRefKey.trim().slice(0, 64);
             if (typeof p.refLineSingle === 'string' && p.refLineSingle.trim()) entry.refLineSingle = p.refLineSingle.trim().slice(0, 400);

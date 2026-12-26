@@ -36,7 +36,7 @@ export function applyPromptRewrites(prompt, painterRules = null) {
         try {
             const ctxRe = rw.contextPattern ? compileSafeUserRegex(rw.contextPattern, 'i', 400) : null;
             if (rw.contextPattern && !ctxRe) continue;
-            const pat = compileSafeUserRegex(rw.pattern, 'gi', 400);
+            const pat = compileSafeUserRegex(rw.pattern, 'gi', 800);
             if (!pat) continue;
             const src = text;
             text = text.replace(pat, (...args) => {
@@ -80,6 +80,34 @@ export function matchPictureCards(cards, text, namedText = text) {
     return [...out.filter(k => k.named), ...out.filter(k => !k.named)].map(({ line, hint, name, named, keys }) => ({ line, hint, name, named, keys }));
 }
 
+/**
+ * Matches enabled Picture Cards whose subject actually appears in the composed visual description.
+ * `members` maps a non-named species/kind card name (e.g. "Puffling") to character names known to belong
+ * to that kind from Story Cards (e.g. ["Pip", "Milo"]), so species notes attach even when only the
+ * member's name appears in the description, while absent cards never leak into unrelated scenes.
+ */
+export function shownPictureCards(cards, description, { members = {} } = {}) {
+    const norm = (value) => String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
+    const text = norm(description);
+    if (!text) return [];
+    const out = [];
+    for (const card of Array.isArray(cards) ? cards : []) {
+        const looks = String(card?.looks || '').trim();
+        if (!card || card.off || !looks) continue;
+        const name = String(card.name || card.keys?.[0] || '').trim();
+        const baseKeys = Array.isArray(card.keys) ? card.keys : [];
+        const candidates = (card.named
+            ? [name, ...baseKeys]
+            : [...baseKeys, ...(Array.isArray(members?.[name]) ? members[name] : [])])
+            .map(k => norm(k).trim())
+            .filter(k => k.length >= 2);
+        if (candidates.length && wordBoundaryRegex(candidates, 'u').test(text)) {
+            out.push({ line: `${name}: ${looks}`, hint: String(card.note || '').trim(), named: !!card.named, name, keys: baseKeys.map(k => String(k)) });
+        }
+    }
+    return [...out.filter(k => k.named), ...out.filter(k => !k.named)];
+}
+
 export function pictureCardApplies(card, here) {
     const scope = card?.scope;
     if (!scope || scope.kind === 'all') return true;
@@ -108,10 +136,38 @@ export function refTags(description, people, max = Infinity) {
         let where = at(p.name);
         let name = where >= 0 ? p.name : '';
         if (!name && first.length >= 3 && first !== p.name && (where = at(first)) >= 0) name = first;
-        // The player ({ first: true }) first, then in the order the description brings them in: the painter takes four
-        if (name) found.push({ tag: `[ref: ${name} = ${p.url}]`, where: p.first ? -1 : where });
+        // Player ({ first: true }) first, then Story-Card-only characters, then deferred named Picture Card entries
+        if (name) found.push({ tag: `[ref: ${name} = ${p.url}]`, tier: p.first ? -1 : (p.deferred ? 1 : 0), where });
     }
-    return found.sort((a, b) => a.where - b.where).slice(0, Math.max(0, max)).map(f => f.tag);
+    return found
+        .sort((a, b) => a.tier - b.tier || a.where - b.where)
+        .slice(0, Math.max(0, max))
+        .map(f => f.tag);
+}
+
+/**
+ * Joins style prefix, scene body, painter hints (LoRA triggers / species notes / pose cues), and `[ref: ...]` tags
+ * while guaranteeing hints and `[ref: ...]` tags are never truncated in half — trimming only `body` if needed.
+ */
+export function assemblePaintPrompt({ stylePrefix = '', body = '', hints = [], refs = [], maxLen = 2900 } = {}) {
+    const clean = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+    const prefix = clean(stylePrefix);
+    const tailHints = [...new Set((hints || []).map(clean).filter(Boolean))];
+    const tailRefs = [...new Set((refs || []).map(clean).filter(Boolean))];
+    const tail = [...tailHints, ...tailRefs];
+    const fixedParts = [prefix, ...tail].filter(Boolean);
+    const fixedLen = fixedParts.join(', ').length;
+    let scene = clean(body);
+    if (scene) {
+        const overhead = (prefix ? 2 : 0) + (tail.length ? 2 : 0);
+        const budget = Math.max(120, maxLen - fixedLen - overhead);
+        if (scene.length > budget) {
+            const cut = scene.slice(0, budget);
+            const sentEnd = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+            scene = (sentEnd >= Math.floor(budget * 0.55) ? cut.slice(0, sentEnd + 1) : cut.replace(/[,;]?\s+\S*$/, '')).trim();
+        }
+    }
+    return [prefix, scene, ...tail].filter(Boolean).join(', ').slice(0, maxLen);
 }
 
 export function withoutAbsent(description) {

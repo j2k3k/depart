@@ -2055,17 +2055,23 @@ test('Security hardening (Credentials, ReDoS & Gate): painter creds, structural 
 
     // 1. Structural ReDoS guard (JS + Python parity)
     const { compileSafeUserRegex } = await import('../shared/lib/text.js');
-    const badRegexes = ['(a+)+', '((a+))+', '((a*b)+)+', '(a|aa)+', '((a|b))+', '(a+){2,}', '((a){3}){3}', '(a)\\1'];
+    const badRegexes = [
+        '(a+)+', '((a+))+', '((a*b)+)+', '(a|aa)+', '((a|b))+', '(a+){2,}', '((a){3}){3}', '(a)\\1',
+        '(a?)+', 'a?'.repeat(15), '(a?)'.repeat(15), '(?:\\s+(?:and|or|the))*',
+    ];
     for (const pat of badRegexes) {
         assert.equal(compileSafeUserRegex(pat, 'i'), null, `JS compileSafeUserRegex must reject ${pat}`);
     }
     assert.equal(compileSafeUserRegex('a'.repeat(500), 'i', 400), null, 'overlong user regex must be rejected');
+    const longAlternation = '\\b(?:' + Array.from({ length: 30 }, (_, i) => `creature${i}s?`).join('|') + ')\\b';
     const goodRegexes = [
-        '\\b(?:man|woman|boy|girl)s?\\b',
-        '\\bin an? ((?:(?:dirty|stained|old|tattered),?\\s+){0,4})work-?smock\\b(?!\\s+(?:tunic|worn|as\\b|that\\b))',
+        ['\\b(?:man|woman|boy|girl)s?\\b', 400],
+        ['\\bin an? ((?:(?:dirty|stained|old|tattered),?\\s+){0,4})work-?smock\\b(?!\\s+(?:tunic|worn|as\\b|that\\b))', 800],
+        [longAlternation, 2400],
+        ['\\b(ears?)\\b[^,.;]{0,60}?\\b(?:perked?|droop(?:s|ed|ing)?)\\b(?:\\s+(?:and|flat|down|against|the|sides?|of|his|head)){0,8}', 1000],
     ];
-    for (const pat of goodRegexes) {
-        assert.ok(compileSafeUserRegex(pat, 'i') instanceof RegExp, `JS compileSafeUserRegex must allow ${pat}`);
+    for (const [pat, maxLen] of goodRegexes) {
+        assert.ok(compileSafeUserRegex(pat, 'i', maxLen) instanceof RegExp, `JS compileSafeUserRegex must allow ${pat}`);
     }
 
     // 2. HTTP painter on a separate port MUST NOT receive KoboldCpp's bearer secret, and Try painter errors MUST be scrubbed

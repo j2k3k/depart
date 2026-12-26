@@ -138,7 +138,7 @@ function parseQuantifierAt(pattern, index) {
             const max = hasComma ? (m[2] === '' ? Infinity : Number(m[2])) : min;
             let next = index + m[0].length;
             if (pattern[next] === '?') next++;
-            return { isQuantifier: true, repeatsMoreThanOnce: max > 1, unboundedOrLarge: max > 6, nextIndex: next };
+            return { isQuantifier: true, repeatsMoreThanOnce: max > 1, unboundedOrLarge: max > 8, nextIndex: next };
         }
     }
     return { isQuantifier: false, repeatsMoreThanOnce: false, unboundedOrLarge: false, nextIndex: index };
@@ -146,14 +146,15 @@ function parseQuantifierAt(pattern, index) {
 
 /**
  * Structural ReDoS screen for user/pack regex patterns.
- * Rejects backreferences, excessive nesting/quantifiers, nested quantified groups at any depth
- * (e.g. `(a+)+`, `((a+))+`, `((a){3}){3}`), and unbounded/large quantified alternations (e.g. `(a|aa)+`),
- * while permitting small bounded practical clauses like `(?:(?:dirty|old),?\s+){0,4}`.
+ * Rejects backreferences, excessive nesting/repeating quantifiers, excessive sequential optional chains
+ * within a single branch, nested quantified groups at any depth (e.g. `(a+)+`, `((a+))+`, `((a){3}){3}`),
+ * and unbounded/large quantified alternations (e.g. `(a|aa)+`), while permitting flat noun alternations
+ * with plural `s?` suffixes and small bounded clauses like `(?:(?:dirty|old),?\s+){0,4}`.
  */
 export function isUnsafeRegexPattern(pattern) {
-    const stack = [];
+    const stack = [{ hasQuantifier: false, hasAlternation: false, hasRepeatedGroup: false, branchOptQuants: 0, maxBranchOptQuants: 0 }];
     let inClass = false;
-    let totalQuants = 0;
+    let repQuants = 0;
     let prevWasQuant = false;
     for (let i = 0; i < pattern.length; i++) {
         const ch = pattern[i];
@@ -175,8 +176,8 @@ export function isUnsafeRegexPattern(pattern) {
             continue;
         }
         if (ch === '(') {
-            if (stack.length >= 8) return true;
-            stack.push({ hasQuantifier: false, hasAlternation: false, hasRepeatedGroup: false });
+            if (stack.length >= 9) return true;
+            stack.push({ hasQuantifier: false, hasAlternation: false, hasRepeatedGroup: false, branchOptQuants: 0, maxBranchOptQuants: 0 });
             prevWasQuant = false;
             if (pattern[i + 1] === '?') {
                 if (pattern[i + 2] === ':' || pattern[i + 2] === '=' || pattern[i + 2] === '!') {
@@ -192,45 +193,60 @@ export function isUnsafeRegexPattern(pattern) {
             continue;
         }
         if (ch === '|') {
-            if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+            const top = stack[stack.length - 1];
+            top.hasAlternation = true;
+            if (top.branchOptQuants > top.maxBranchOptQuants) top.maxBranchOptQuants = top.branchOptQuants;
+            top.branchOptQuants = 0;
             prevWasQuant = false;
             continue;
         }
         if (ch === ')') {
-            if (!stack.length) return true;
+            if (stack.length <= 1) return true;
             const group = stack.pop();
+            const parent = stack[stack.length - 1];
+            const groupOpts = Math.max(group.maxBranchOptQuants, group.branchOptQuants);
             const q = parseQuantifierAt(pattern, i + 1);
             if (q.isQuantifier) {
-                totalQuants++;
-                if (totalQuants > 16) return true;
+                if (q.repeatsMoreThanOnce) {
+                    repQuants++;
+                    if (repQuants > 16) return true;
+                } else {
+                    parent.branchOptQuants += groupOpts + 1;
+                    if (parent.branchOptQuants > 12) return true;
+                }
                 if (q.unboundedOrLarge && (group.hasQuantifier || group.hasAlternation)) return true;
                 if (q.repeatsMoreThanOnce && group.hasRepeatedGroup) return true;
                 i = q.nextIndex - 1;
                 prevWasQuant = true;
             } else {
+                parent.branchOptQuants += groupOpts;
+                if (parent.branchOptQuants > 12) return true;
                 prevWasQuant = false;
             }
-            if (stack.length > 0) {
-                const parent = stack[stack.length - 1];
-                if (group.hasQuantifier || q.isQuantifier) parent.hasQuantifier = true;
-                if (group.hasAlternation) parent.hasAlternation = true;
-                if (group.hasRepeatedGroup || q.repeatsMoreThanOnce) parent.hasRepeatedGroup = true;
-            }
+            if (group.hasQuantifier || q.isQuantifier) parent.hasQuantifier = true;
+            if (group.hasAlternation) parent.hasAlternation = true;
+            if (group.hasRepeatedGroup || q.repeatsMoreThanOnce) parent.hasRepeatedGroup = true;
             continue;
         }
         const q = parseQuantifierAt(pattern, i);
         if (q.isQuantifier) {
             if (prevWasQuant) return true;
-            totalQuants++;
-            if (totalQuants > 16) return true;
-            if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+            const top = stack[stack.length - 1];
+            if (q.repeatsMoreThanOnce) {
+                repQuants++;
+                if (repQuants > 16) return true;
+            } else {
+                top.branchOptQuants++;
+                if (top.branchOptQuants > 12) return true;
+            }
+            top.hasQuantifier = true;
             i = q.nextIndex - 1;
             prevWasQuant = true;
             continue;
         }
         prevWasQuant = false;
     }
-    return inClass || stack.length > 0;
+    return inClass || stack.length !== 1;
 }
 
 /**

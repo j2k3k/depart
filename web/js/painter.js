@@ -11,13 +11,16 @@
 import { MEMORY_PICTURE_PREFIX } from '../../shared/lib/constants.js';
 import {
     matchPictureCards,
+    shownPictureCards,
     refTags,
     withoutAbsent,
     matchDetailTriggers,
     narratorDeclined,
     isPaintedPicture,
     buildDirectPrompt,
+    assemblePaintPrompt,
 } from '../../shared/lib/pictures.js';
+import { escapeRegex, wordBoundaryRegex } from '../../shared/lib/text.js';
 import { transactBookEntry, transactMeta, transactPassage } from './persistence.js';
 import { anySignal } from './api.js';
 import { createLightboxController } from './lightbox.js';
@@ -135,42 +138,84 @@ export function createPainterController({
         return null;
     }
 
-    function collectCharacterLooksAndRefs(sceneText) {
+    function collectCharacterLooksAndRefs(sceneText, { namedCardNames = new Set(), primaryText = sceneText } = {}) {
         const { session } = store.state;
         const meta = session.lines.length ? store.getMeta() : {};
         const entries = (typeof store.getAllBookEntries === 'function'
             ? store.getAllBookEntries().map(r => r.entry)
             : Object.values(session.bookData?.entries || {})).filter(e => e && !e.disable);
-        const looks = [];
+        const charLooks = [];
+        const placeLooks = [];
+        const matchedEntries = [];
         const people = [];
-        const lower = String(sceneText || '').toLowerCase();
+        const text = String(sceneText || '');
+        const primary = String(primaryText || sceneText || '');
 
         const playerName = String(meta.playerName || store.activeSettings().userName || 'You').trim();
-        if (meta.playerLooks?.trim()) {
-            looks.push(`${playerName}: ${meta.playerLooks.trim()}`);
+        const playerFirst = playerName.split(/\s+/)[0];
+        const playerTerms = [playerName, ...(playerFirst.length >= 2 && playerFirst !== playerName ? [playerFirst] : []), 'you', 'your', 'yourself'];
+        if (meta.playerLooks?.trim() && (!primary.trim() || wordBoundaryRegex(playerTerms, 'iu').test(primary))) {
+            charLooks.push({ name: playerName, line: `${playerName}: ${meta.playerLooks.trim()}`, primary: true });
         }
         const playerPort = getPlayerPortrait();
         if (playerPort?.url) {
             people.push({ name: playerName, url: String(playerPort.url).replace(/^\/+/, ''), first: true });
         }
 
+        const seenNames = new Set();
         for (const e of entries) {
             const name = String(e.comment || '').trim();
             if (!name) continue;
-            const keys = [name, ...(e.key || [])].map(k => String(k || '').trim().toLowerCase()).filter(k => k.length >= 2);
-            const mentioned = keys.some(k => lower.includes(k));
-            if (mentioned && e.depart_looks?.trim()) {
-                looks.push(`${name}: ${e.depart_looks.trim()}`);
+            const keys = [name, ...(e.key || [])].map(k => String(k || '').trim()).filter(k => k.length >= 2);
+            const isLocation = e.depart_type === 'location';
+            const mentionedPrimary = keys.length > 0 && wordBoundaryRegex(keys, 'iu').test(primary);
+            // Characters must be present in the current scene (primaryText); only locations fall back to prior passages.
+            const mentioned = mentionedPrimary || (isLocation && keys.length > 0 && wordBoundaryRegex(keys, 'iu').test(text));
+            if (mentioned) {
+                matchedEntries.push({ entry: e, name, primary: mentionedPrimary });
+                const looksText = String(e.depart_looks || '').trim();
+                const nameKey = name.toLowerCase();
+                if (looksText && !seenNames.has(nameKey)) {
+                    seenNames.add(nameKey);
+                    const rec = { name, line: `${name}: ${looksText}`, primary: mentionedPrimary };
+                    if (isLocation) placeLooks.push(rec);
+                    else charLooks.push(rec);
+                }
             }
             const port = getCardPortrait(e);
             if (port?.url) {
+                const url = String(port.url).replace(/^\/+/, '');
                 const isPlayer = name.toLowerCase() === playerName.toLowerCase();
-                if (!people.some(p => p.url === String(port.url).replace(/^\/+/, ''))) {
-                    people.push({ name, url: String(port.url).replace(/^\/+/, ''), first: isPlayer });
+                const deferred = !isPlayer && namedCardNames.has(name.toLowerCase());
+                if (!people.some(p => p.url === url || p.name.toLowerCase() === name.toLowerCase())) {
+                    people.push({ name, url, first: isPlayer, deferred });
                 }
             }
         }
-        return { looks, people };
+        charLooks.sort((a, b) => Number(!!b.primary) - Number(!!a.primary));
+        return { charLooks, placeLooks, matchedEntries, people };
+    }
+
+    function buildKindMembers(picCards, entries) {
+        const members = {};
+        const norm = (v) => String(v || '').toLowerCase().replace(/[-\s]+/g, ' ');
+        for (const card of Array.isArray(picCards) ? picCards : []) {
+            if (!card || card.off || card.named) continue;
+            const cardName = String(card.name || card.keys?.[0] || '').trim();
+            const keys = (Array.isArray(card.keys) ? card.keys : []).map(k => norm(k).trim()).filter(k => k.length >= 2);
+            if (!cardName || !keys.length) continue;
+            const re = wordBoundaryRegex(keys, 'u');
+            const names = [];
+            for (const item of entries || []) {
+                const e = item?.entry || item;
+                const ename = String(e?.comment || '').trim();
+                if (!ename || e?.depart_type === 'location') continue;
+                const hay = norm([e.depart_looks, e.content].filter(Boolean).join('\n'));
+                if (hay && re.test(hay)) names.push(ename);
+            }
+            if (names.length) members[cardName] = [...new Set(names)];
+        }
+        return members;
     }
 
     /* -------------------------------------------------------------- */
@@ -209,48 +254,82 @@ export function createPainterController({
     async function composeVisualPrompt({ passageText, seeText = '', mature = false, signal = null }) {
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
-        const recent = store.getMessages()
-            .slice(-4)
-            .filter(m => m && !m.is_system && !m.is_user)
+        const picCards = applicablePictureCards();
+        const namedCardNames = new Set(
+            picCards.filter(c => c && !c.off && c.named).map(c => String(c.name || '').trim().toLowerCase()).filter(Boolean),
+        );
+        const targetTrim = String(passageText || '').trim();
+        const priorNarration = store.getMessages()
+            .filter(m => m && !m.is_system && !m.is_user && String(m.mes || '').trim() !== targetTrim)
+            .slice(-3)
             .map(m => String(m.mes || '').trim())
             .join('\n\n')
-            .slice(-1800);
-        const contextText = [seeText, passageText, recent].filter(Boolean).join('\n');
-        const matchedPicCards = matchPictureCards(applicablePictureCards(), contextText, [seeText, passageText].filter(Boolean).join('\n'));
-        const { looks: cardLooks, people } = collectCharacterLooksAndRefs(contextText);
-
-        const allLooks = [...matchedPicCards.map(c => c.line), ...cardLooks];
-        const hints = matchedPicCards.map(c => c.hint).filter(Boolean);
+            .slice(-3600);
+        const sceneOnly = [seeText, passageText].filter(Boolean).join('\n');
+        const contextText = [seeText, passageText, priorNarration].filter(Boolean).join('\n');
+        const { charLooks, placeLooks, matchedEntries, people } = collectCharacterLooksAndRefs(contextText, {
+            namedCardNames,
+            primaryText: sceneOnly || contextText,
+        });
+        // Feed matched Story Cards' text into non-named Picture Card matching so species cards (e.g. Puffling, Hearth-sprite)
+        // trigger automatically whenever a member character (e.g. Milo, Pipkin) appears in the scene.
+        const matchedCardText = matchedEntries
+            .filter(m => m.entry?.depart_type !== 'location')
+            .map(m => [m.entry?.depart_looks, m.entry?.content].filter(Boolean).join(' '))
+            .join('\n');
+        const matchedPicCards = matchPictureCards(
+            picCards,
+            [contextText, matchedCardText].filter(Boolean).join('\n'),
+            sceneOnly,
+        );
         const triggers = resolvePainterDetailTriggers();
-        for (const h of matchDetailTriggers([seeText, passageText].join(' '), triggers)) {
-            hints.push(h);
+
+        // Deduplicate looks while keeping player, named characters, species/kind cards, and Story Card characters ahead of locations.
+        const allLooks = [];
+        const seenLookNames = new Set();
+        const pushLook = (name, line) => {
+            const key = String(name || line).trim().toLowerCase();
+            if (!line || seenLookNames.has(key)) return;
+            seenLookNames.add(key);
+            allLooks.push(line);
+        };
+        const playerName = String(store.getMeta().playerName || s.userName || 'the player').trim();
+        for (const c of charLooks) {
+            if (c.name.toLowerCase() === playerName.toLowerCase()) pushLook(c.name, c.line);
         }
+        for (const c of matchedPicCards) pushLook(c.name, c.line);
+        for (const c of charLooks) pushLook(c.name, c.line);
+        for (const l of placeLooks) pushLook(l.name, l.line);
 
         if (mature) {
+            const members = buildKindMembers(picCards, matchedEntries);
+            const activeCards = shownPictureCards(picCards, seeText || passageText, { members });
+            const matureHints = [
+                ...(activeCards.length ? activeCards : matchedPicCards).map(c => c.hint).filter(Boolean),
+                ...matchDetailTriggers([seeText, passageText].filter(Boolean).join(' '), triggers),
+            ];
             const direct = buildDirectPrompt({
                 stylePrefix: style.prefix,
                 seeText,
                 passage: passageText,
                 looks: allLooks,
-                hints,
+                hints: matureHints,
             });
             if (!direct) throw new Error('Describe what you want to see first.');
             return { prompt: direct, slot: 'mature', refs: false };
         }
 
         // Standard mode: ask the faithful local LLM to distill a concrete visual scene description
-        const player = store.getMeta().playerName || s.userName || 'the player';
-        const sys = 'You write vivid, concrete single-paragraph image prompts for a local illustrator. Describe only what is visible in the frame: subjects, clothing, expressions, poses, setting, lighting, composition. No preamble, no markdown, no refusal lecturing.';
+        const sys = 'You write vivid, concrete single-paragraph image prompts for a local illustrator. Describe only what is visible in the frame: subjects, physical appearances, clothing, expressions, poses, setting, lighting, composition. The illustrator has no memory of the story and does not know what any character or creature looks like by name alone, so always include each visible subject’s defining physical traits (age, hair colour and style, face, species, size, fur or ears, clothing) directly in the paragraph. No preamble, no markdown, no refusal lecturing.';
         const promptParts = [
-            `Write one concise visual scene description (60–110 words) illustrating this moment. In the story, "you" is ${player}.`,
+            `Write one concrete visual scene description (90–150 words) illustrating this moment. In the story, "you" is ${playerName}.`,
             seeText && `Focus specifically on: ${seeText}`,
-            passageText && `Scene passage:\n${passageText.slice(-1800)}`,
-            allLooks.length && `Established visual appearances (follow accurately):\n${allLooks.slice(0, 6).join('\n')}`,
-            hints.length && `Visual details: ${hints.join('; ')}`,
+            passageText && `Scene passage:\n${passageText.slice(-2000)}`,
+            allLooks.length && `Established visual appearances (weave these physical traits directly into the description for every subject shown):\n${allLooks.slice(0, 10).join('\n')}`,
             'Reply with ONLY the visual description paragraph.',
         ].filter(Boolean).join('\n\n');
 
-        const raw = await runFaithfulHelper({ systemPrompt: sys, prompt: promptParts, responseLength: 260, signal });
+        const raw = await runFaithfulHelper({ systemPrompt: sys, prompt: promptParts, responseLength: 360, signal });
         const declined = narratorDeclined(raw);
         if (declined) {
             throw Object.assign(new Error('The narrator declined to describe this scene. Switch on the NSFW chip in See mode to paint directly.'), { declined: true });
@@ -258,9 +337,27 @@ export function createPainterController({
         let body = withoutAbsent(raw || seeText || passageText.slice(0, 600)).replace(/\s+/g, ' ').trim();
         if (!body) body = String(seeText || passageText).slice(0, 500).trim();
 
+        // Post-LLM Picture Card & detail trigger matching against the actual composed visual description (`body`):
+        // guarantees species/character notes & LoRA triggers attach when shown (even via member names) and never leak when absent.
+        const allEntries = (typeof store.getAllBookEntries === 'function'
+            ? store.getAllBookEntries().map(r => r.entry)
+            : Object.values(store.state.session.bookData?.entries || {})).filter(e => e && !e.disable);
+        const members = buildKindMembers(picCards, allEntries);
+        const shownCards = shownPictureCards(picCards, body, { members });
+        const finalHints = [...new Set([
+            ...shownCards.map(c => c.hint).filter(Boolean),
+            ...matchDetailTriggers([seeText, passageText, body].filter(Boolean).join(' '), triggers),
+        ])];
+
         // Attach character portrait reference tags on saved stories when characters appear in the description
-        const refs = !store.state.session.tryId && people.length ? refTags(body, people, 4) : [];
-        const combined = [style.prefix, body, ...hints, ...refs].filter(Boolean).join(', ').slice(0, 1980);
+        const refs = !store.state.session.tryId && people.length ? refTags(body, people, 6) : [];
+        const combined = assemblePaintPrompt({
+            stylePrefix: style.prefix,
+            body,
+            hints: finalHints,
+            refs,
+            maxLen: 2950,
+        });
         return { prompt: combined, slot: 'standard', refs: !store.state.session.tryId };
     }
 
@@ -684,7 +781,7 @@ export function createPainterController({
         }
     }
 
-    async function runPortraitPaint({ kind, idPrefix, name, looks, emptyMessage, onUpdated, savePortrait }) {
+    async function runPortraitPaint({ kind, idPrefix, name, looks, hints = [], emptyMessage, onUpdated, savePortrait }) {
         if (!looks) return toast(emptyMessage, 'info');
         const { session } = store.state;
         if (!session.avatar || !session.file) return;
@@ -693,7 +790,8 @@ export function createPainterController({
         if (!(await checkPaintReady(gen))) return;
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
-        const prompt = `${style.prefix}, clear head-and-shoulders character portrait of ${name}, ${looks}, neutral uncluttered background, sharp focus on face`.slice(0, 1980);
+        const body = `clear head-and-shoulders character portrait of ${name}, ${looks}, neutral uncluttered background, sharp focus on face`;
+        const prompt = assemblePaintPrompt({ stylePrefix: style.prefix, body, hints, maxLen: 2950 });
         const steps = Number(s.paintSteps) > 0 ? Number(s.paintSteps) : undefined;
 
         await runPaintBatch({
@@ -739,11 +837,26 @@ export function createPainterController({
         const targetBookData = typeof store.getBookData === 'function' ? store.getBookData(bookName) : session.bookData;
         const entry = targetBookData?.entries?.[cardUid];
         if (!entry) return;
+        const name = String(entry.comment || 'Character').trim();
+        const cardLooks = String(entry.depart_looks || '').replace(/\s+/g, ' ').trim();
+        const matchedPic = matchPictureCards(
+            applicablePictureCards(),
+            [name, cardLooks, entry.content].filter(Boolean).join('\n'),
+            name,
+        );
+        const picLookText = matchedPic
+            .map(c => c.line.replace(new RegExp(`^${escapeRegex(name)}:\\s*`, 'i'), '').trim())
+            .filter(Boolean)
+            .join('; ');
+        const combinedLooks = [cardLooks, picLookText].filter(Boolean).join('; ')
+            || String(entry.content || '').replace(/\s+/g, ' ').trim();
+        const portraitHints = matchedPic.map(c => c.hint).filter(Boolean);
         await runPortraitPaint({
             kind: 'portrait',
             idPrefix: `portrait-${cardUid}`,
-            name: String(entry.comment || 'Character').trim(),
-            looks: String(entry.depart_looks || entry.content || '').replace(/\s+/g, ' ').trim(),
+            name,
+            looks: combinedLooks,
+            hints: portraitHints,
             emptyMessage: 'Add an Appearance or description before painting a portrait.',
             onUpdated,
             savePortrait: (rec, setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {

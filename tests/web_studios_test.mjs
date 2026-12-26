@@ -2034,3 +2034,155 @@ test('Round 2 Track B: continuity tail-delete fact survival, inspectJsonText/no-
         assert.equal(catchBtn.textContent, 'Catch up memories (2)');
     });
 });
+
+test('Modular painter pipeline: species Picture Cards via member Story Cards, post-LLM shownPictureCards, ref ordering, portrait cards, assemblePaintPrompt & long World Rules regexes', async () => {
+    const { shownPictureCards, assemblePaintPrompt, refTags } = await import('../shared/lib/pictures.js');
+    const { normalizeWorldRules, PAINTER_REGEX_LIMITS } = await import('../shared/lib/world-rules.js');
+    const { isValidRegex } = await import('../web/js/world-rules-model.js');
+
+    // 1. normalizeWorldRules & UI isValidRegex preserve realistic long painter regexes (>400 chars, >20 plural ?)
+    const longOthers = '\\b(?:' + Array.from({ length: 30 }, (_, i) => `species${i}s?`).join('|') + ')\\b';
+    const boundedStrip = '\\b(ears?)\\b[^,.;]{0,60}?\\b(?:perked?|droop(?:s|ed|ing)?)\\b(?:\\s+(?:and|flat|down|against|the|sides?|of|his|head)){0,8}';
+    const richPack = normalizeWorldRules({
+        enabled: true,
+        name: 'Lantern Realms',
+        painter: {
+            lorasFile: 'loras.json',
+            subjectNoun: 'hearth-sprite',
+            othersPattern: longOthers,
+            detailTriggers: [
+                {
+                    pattern: '\\bears?\\b[^.;]{0,80}?\\b(?:stand(?:s|ing)?|perk(?:s|ed|ing)?|rais(?:e|ed|es|ing))\\b[^.;]{0,30}?\\bup(?:ward|right)?\\b|\\b(?:perked(?:[- ]up)?|upright|raised)\\s+(?:(?:big|large|wide|pointed),?\\s+){0,2}ears\\b',
+                    hint: 'with ears standing straight up',
+                },
+            ],
+            poseStates: [
+                { id: 'up', trigger: 'with ears standing straight up', stripPattern: boundedStrip, editPrompt: 'Lift {who} ears.' },
+            ],
+        },
+    });
+    assert.equal(richPack.painter.othersPattern, longOthers, 'normalizeWorldRules must preserve long othersPattern up to 2400 chars');
+    assert.equal(richPack.painter.detailTriggers?.length, 1, 'detailTriggers with plural ? suffixes must not be stripped');
+    assert.equal(richPack.painter.poseStates?.[0]?.stripPattern, boundedStrip, 'bounded poseState stripPattern must be preserved');
+    assert.equal(isValidRegex(longOthers, { maxLen: PAINTER_REGEX_LIMITS.othersPattern, flags: 'i' }), true);
+    assert.equal(isValidRegex(boundedStrip, { maxLen: PAINTER_REGEX_LIMITS.poseStripPattern, flags: 'i' }), true);
+
+    // 2. assemblePaintPrompt trims ONLY body, never chopping hints or [ref: ...] tags
+    const longBody = 'A busy lantern courtyard fills with rain. '.repeat(90);
+    const assembled = assemblePaintPrompt({
+        stylePrefix: 'Cinematic film still',
+        body: longBody,
+        hints: ['sprA, Pipkin the sprite', 'the puffling is a tiny fluffy creature'],
+        refs: ['[ref: Alex = user/images/N/alex.jpg]', '[ref: Milo = user/images/N/milo.jpg]'],
+        maxLen: 600,
+    });
+    assert.ok(assembled.length <= 600);
+    assert.ok(assembled.includes('sprA, Pipkin the sprite'), 'hints must never be truncated');
+    assert.ok(assembled.includes('[ref: Alex = user/images/N/alex.jpg]'), 'first ref tag must survive intact');
+    assert.ok(assembled.includes('[ref: Milo = user/images/N/milo.jpg]'), 'last ref tag must survive intact');
+
+    // 3. shownPictureCards matches member names & prevents unrelated cards from leaking
+    const picCards = [
+        { id: 'puffling', name: 'Puffling', keys: ['puffling', 'pufflings'], looks: 'tiny round fluffy creature with a pug nose', note: 'the puffling is a tiny fluffy guinea-pig-like creature' },
+        { id: 'pipkin', name: 'Pipkin', keys: ['pipkin'], named: true, looks: 'small bald hearth-sprite with huge ears', note: 'sprA, Pipkin the hearth-sprite' },
+        { id: 'dragon', name: 'Drake', keys: ['drake'], looks: 'scaled winged wyrm', note: 'drake scale note' },
+    ];
+    const shown = shownPictureCards(picCards, 'Alex smiles as Pipkin pats Milo by the stove.', { members: { Puffling: ['Milo'] } });
+    assert.deepEqual(shown.map(c => c.name), ['Pipkin', 'Puffling'], 'member name Milo must activate Puffling card while absent Drake stays out');
+
+    // 4. refTags orders player first, Story-Card-only portraits next, and deferred named Picture Card portraits last
+    const orderedRefs = refTags('Pipkin waves at Alex and Milo.', [
+        { name: 'Pipkin', url: 'user/images/N/pipkin.jpg', deferred: true },
+        { name: 'Milo', url: 'user/images/N/milo.jpg', deferred: false },
+        { name: 'Alex', url: 'user/images/N/alex.jpg', first: true },
+    ], 4);
+    assert.deepEqual(orderedRefs, [
+        '[ref: Alex = user/images/N/alex.jpg]',
+        '[ref: Milo = user/images/N/milo.jpg]',
+        '[ref: Pipkin = user/images/N/pipkin.jpg]',
+    ]);
+
+    // 5. End-to-end paintPassage & paintPortrait: member Story Cards trigger species Picture Card for BOTH LLM & final prompt,
+    //    short Story Card keys ("rat") don't substring-match ("grateful"), and playerLooks stays prioritized
+    const store = createStore({ storage: null });
+    store.state.rawSettings = { pictureCards: picCards, userName: 'Alex' };
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Courtyard',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Courtyard',
+        bookData: {
+            entries: {
+                0: { uid: 0, comment: 'Milo', key: ['Milo', 'rat'], depart_type: 'character', depart_looks: 'mahogany puffling with amber eyes', content: 'Milo is a mahogany puffling.', depart_portrait: { url: 'user/images/Narrator/milo.jpg' } },
+                1: { uid: 1, comment: 'Pipkin', key: ['Pipkin'], depart_type: 'character', depart_looks: '', content: 'Pipkin is a loyal hearth-sprite with long biography history.', depart_portrait: { url: 'user/images/Narrator/pipkin.jpg' } },
+                2: { uid: 2, comment: 'Kitchen', key: ['kitchen'], depart_type: 'location', depart_looks: 'stone hearth and copper pots', content: 'The manor kitchen.' },
+                3: { uid: 3, comment: 'Stray Rodent', key: ['rat'], depart_type: 'character', depart_looks: 'grey cellar rodent', content: 'A cellar rodent.' },
+                4: { uid: 4, comment: 'Warden', key: ['Warden'], depart_type: 'character', depart_looks: 'tall cloaked watchman outside', content: 'The gate watchman.' },
+            },
+        },
+        lines: [
+            {
+                chat_metadata: {
+                    depart: {
+                        playerName: 'Alex',
+                        playerLooks: 'young adult with neat platinum-blonde hair and dark coat',
+                        portraits: { player: { url: 'user/images/Narrator/alex.jpg' } },
+                        worldRules: richPack,
+                    },
+                },
+            },
+            { is_user: false, mes: 'Earlier outside the gate, the Warden waved a lantern in the fog.' },
+            { is_user: false, mes: 'You step gratefully into the warm kitchen. Pipkin bows with ears standing straight up, while Milo nudges your boots.' },
+        ],
+    });
+    const helperCalls = [];
+    const paintCalls = [];
+    const painter = createPainterController({
+        store,
+        api: {
+            paintPing: async () => ({ available: true }),
+            paintStart: async (body) => { paintCalls.push(body); return { job: 'j-mod-1' }; },
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'r1', url: 'user/images/Narrator/depart-mod-1.jpg', seed: 11 }] }),
+            paintCancel: async () => ({}),
+            deleteImage: async () => ({}),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async (req) => {
+            helperCalls.push(req);
+            return 'In the warm stone kitchen, Alex, a young adult with neat platinum-blonde hair in a dark coat, smiles down at Pipkin while Milo, a mahogany puffling, nudges his boots.';
+        },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+
+    await painter.paintPassage(1);
+    assert.equal(helperCalls.length, 1);
+    assert.ok(helperCalls[0].prompt.includes('neat platinum-blonde hair'), 'LLM prompt must include playerLooks');
+    assert.ok(helperCalls[0].prompt.includes('Puffling: tiny round fluffy creature'), 'LLM prompt must include species Picture Card triggered via Milo Story Card');
+    assert.equal(helperCalls[0].prompt.includes('Stray Rodent'), false, 'whole-word matching must NOT trigger "rat" on "gratefully"');
+    assert.equal(helperCalls[0].prompt.includes('Warden:'), false, 'absent character from earlier passage must not leak into current scene looks');
+    assert.equal(helperCalls[0].prompt.includes('sprA'), false, 'raw LoRA trigger notes should not clutter LLM prompt');
+
+    assert.equal(paintCalls.length, 1);
+    const sentPrompt = paintCalls[0].items[0].prompt;
+    assert.ok(sentPrompt.includes('sprA, Pipkin the hearth-sprite'), 'final painter prompt must include named Picture Card hint');
+    assert.ok(sentPrompt.includes('the puffling is a tiny fluffy guinea-pig-like creature'), 'final painter prompt must include species Picture Card note via shownPictureCards');
+    assert.ok(sentPrompt.includes('with ears standing straight up'), 'final painter prompt must include matched detailTrigger hint');
+    assert.ok(sentPrompt.indexOf('[ref: Alex =') < sentPrompt.indexOf('[ref: Milo ='), 'player ref must precede Story Card ref');
+    assert.ok(sentPrompt.indexOf('[ref: Milo =') < sentPrompt.indexOf('[ref: Pipkin ='), 'Story-Card-only ref must precede deferred named Picture Card ref');
+
+    // paintPortrait on Pipkin (empty depart_looks) must use Pipkin Picture Card looks + note instead of raw biography
+    await painter.paintPortrait(1, () => {});
+    assert.equal(paintCalls.length, 2);
+    const portPrompt = paintCalls[1].items[0].prompt;
+    assert.ok(portPrompt.includes('small bald hearth-sprite with huge ears'), 'paintPortrait must pull matched Picture Card looks');
+    assert.ok(portPrompt.includes('sprA, Pipkin the hearth-sprite'), 'paintPortrait must include matched Picture Card hint');
+    assert.equal(portPrompt.includes('long biography history'), false, 'paintPortrait must not dump raw biography when Picture Card exists');
+});

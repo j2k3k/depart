@@ -10,7 +10,7 @@ import { assertSafeExistingPath, tryResolveChatPath, safeErrMsg } from '../story
 import { MEMORY_PICTURE_PREFIX } from './memory.mjs';
 import { readHeader } from './cleanup.mjs';
 import { sanitizePaintItem } from './painter.mjs';
-import { tenantContext } from './tenant.mjs';
+import { TENANT_LIMITS, tenantContext } from './tenant.mjs';
 import { resolveStoryWorldRules } from '../../shared/lib/world-rules.js';
 import { REF_TAG_RE } from '../../shared/lib/pictures.js';
 
@@ -43,7 +43,7 @@ export function registerPaintRoutes(router, { painter, engine, memory, userKey, 
         return Promise.all(items.map(async (item) => {
             const refs = {};
             for (const [, url] of String(item?.prompt || '').matchAll(REF_TAG_RE)) {
-                if (refs[url] || Object.keys(refs).length >= 4) continue;
+                if (refs[url] || Object.keys(refs).length >= TENANT_LIMITS.paintMaxRefs) continue;
                 const bytes = await referencePicture(url, dirs, user, owner);
                 if (bytes) refs[url] = bytes.toString('base64');
             }

@@ -1446,8 +1446,50 @@ painter.generate_with_custom(FakeModel("Q"), {"kind": "qwen-image-2.1-turbo", "f
 painter.load_custom_model = orig_load
 painter.release_metal_cache = orig_release
 
-bad_re = ['(a+)+', '((a+))+', '((a*b)+)+', '(a|aa)+', '((a|b))+', '(a+){2,}', '((a){3}){3}', '(a)\\\\1']
-good_re = [r'\\b(?:man|woman|boy|girl)s?\\b', r'\\bin an? ((?:(?:dirty|stained|old|tattered),?\\s+){0,4})work-?smock\\b(?!\\s+(?:tunic|worn|as\\b|that\\b))']
+bad_re = [
+    '(a+)+', '((a+))+', '((a*b)+)+', '(a|aa)+', '((a|b))+', '(a+){2,}', '((a){3}){3}', '(a)\\\\1',
+    '(a?)+', 'a?' * 15, '(a?)' * 15, r'(?:\\s+(?:and|or|the))*',
+]
+long_alt = r'\\b(?:' + '|'.join(f'creature{i}s?' for i in range(30)) + r')\\b'
+bounded_strip = r'\\b(ears?)\\b[^,.;]{0,60}?\\b(?:perked?|droop(?:s|ed|ing)?)\\b(?:\\s+(?:and|flat|down|against|the|sides?|of|his|head)){0,8}'
+good_re = [
+    (r'\\b(?:man|woman|boy|girl)s?\\b', 400),
+    (r'\\bin an? ((?:(?:dirty|stained|old|tattered),?\\s+){0,4})work-?smock\\b(?!\\s+(?:tunic|worn|as\\b|that\\b))', 800),
+    (long_alt, 2400),
+    (bounded_strip, 1000),
+]
+
+# 5. Long othersPattern + bounded stripPattern compile cleanly, klein_refs deduplicates LoRA chars vs Story Card refs,
+#    klein_prompt honors loras.json "looks", and addon_first + tagged other people triggers scene_scale
+rich_prof = painter.compile_painter_profile({
+    "subjectNoun": "hearth-sprite",
+    "othersPattern": long_alt,
+    "poseStates": [{"id": "down", "trigger": "ears flat", "stripPattern": bounded_strip}],
+})
+fake_lora_a = os.path.join(${JSON.stringify(tmp)}, "a.safetensors")
+fake_lora_b = os.path.join(${JSON.stringify(tmp)}, "b.safetensors")
+fake_ref_a = os.path.join(${JSON.stringify(tmp)}, "a.png")
+fake_ref_b = os.path.join(${JSON.stringify(tmp)}, "b.png")
+fake_ref_pet = os.path.join(${JSON.stringify(tmp)}, "pet.jpg")
+for fp in (fake_lora_a, fake_lora_b, fake_ref_a, fake_ref_b, fake_ref_pet):
+    open(fp, "wb").write(b"x")
+rules_dedup = [
+    {"trigger": "sprA", "name": "Pipkin", "path": fake_lora_a, "ref": fake_ref_a, "scale": 1.0, "scene_scale": 0.85, "looks": "pointed ears and ember eyes"},
+    {"trigger": "sprB", "name": "Bramble", "path": fake_lora_b, "ref": fake_ref_b, "scale": 1.0, "scene_scale": 0.7, "addon_first": True},
+    {"trigger": "puffling", "ref": fake_ref_pet, "ref_only": True, "who": "the pufflings"},
+]
+k_refs = painter.klein_refs({
+    "prompt": "sprA, Pipkin smiles beside Alex and a puffling.",
+    "_people": [
+        {"name": "Alex", "ref": "alex-img", "person": True},
+        {"name": "Pipkin", "ref": "dup-pipkin-img", "person": True},
+    ],
+}, rules_dedup, True, rich_prof)
+k_prompt = painter.klein_prompt("sprA, Pipkin smiles beside Alex.", k_refs, rules_dedup, rich_prof)
+addon_item = painter.prepare_item({
+    "id": "addon1",
+    "prompt": "sprA, Pipkin and sprB, Bramble greet Alex. [ref: Alex = user/images/N/alex.jpg]",
+}, rules_dedup, True, rich_prof)
 qwen_call = events[-1][2]
 print(json.dumps({
     "specs_match": specs_match,
@@ -1467,7 +1509,13 @@ print(json.dumps({
     "generic_edits": painter.edit_passes(pol_item, generic),
     "camp_others": painter.others_in("Clara is a guildmaster.", camp),
     "bad_all_none": all(painter._safe_regex(p) is None for p in bad_re),
-    "good_all_ok": all(painter._safe_regex(p) is not None for p in good_re),
+    "good_all_ok": all(painter._safe_regex(p, max_len=ml) is not None for p, ml in good_re),
+    "rich_others_match": painter.others_in("A creature25 steps in.", rich_prof),
+    "rich_strip_ok": rich_prof["poses"][0]["strip"] is not None,
+    "klein_dedup_names": [r.get("name") or r.get("trigger") for r in k_refs],
+    "klein_uses_looks": "pointed ears and ember eyes" in k_prompt,
+    "addon_other_people": addon_item["_other_people"],
+    "addon_loras": [[os.path.basename(p), s] for p, s in addon_item["_loras"]],
     "pose_id": pose_id,
     "plain": plain,
     "pose_edit": pose_passes[0][0] if pose_passes else "",
@@ -1483,6 +1531,12 @@ print(json.dumps({
     assert.equal(result.camp_others, true);
     assert.equal(result.bad_all_none, true, 'Python _safe_regex must reject ReDoS patterns');
     assert.equal(result.good_all_ok, true, 'Python _safe_regex must accept bounded World Rules regexes');
+    assert.equal(result.rich_others_match, true, 'Long othersPattern with >16 plural ? suffixes must compile and match');
+    assert.equal(result.rich_strip_ok, true, 'Bounded poseState stripPattern >400 chars must compile');
+    assert.deepEqual(result.klein_dedup_names, ['Pipkin', 'Alex', 'puffling'], 'klein_refs must deduplicate Story Card ref already covered by loras.json');
+    assert.equal(result.klein_uses_looks, true, 'klein_prompt must fall back to loras.json looks field');
+    assert.equal(result.addon_other_people, true, 'prepare_item must detect non-LoRA tagged people even when addon_first disables Klein');
+    assert.deepEqual(result.addon_loras, [['a.safetensors', 0.85], ['b.safetensors', 0.7]], 'multi-LoRA scenes with other people must use scene_scale instead of 1.0 + 1.0');
     assert.equal(result.pose_id, 'wings');
     assert.equal(result.plain, 'A sprite with');
     assert.equal(result.pose_edit, "Raise the sprite's wings in {dramatic} light.", 'editPrompt with literal {} braces must not crash');
