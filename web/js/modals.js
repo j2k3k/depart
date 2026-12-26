@@ -38,8 +38,12 @@ export function createSiblingInert(overlayEl, exemptEl = null) {
         }
         const parent = overlayEl?.parentElement;
         if (!parent?.children || inertSiblings.length) return;
+        const active = globalThis.document?.activeElement;
         for (const child of parent.children) {
             if (child === overlayEl || child === exemptEl || child.id === 'toastStack' || child.inert) continue;
+            if (active && child.contains?.(active)) {
+                try { active.blur?.(); } catch { /* ignore */ }
+            }
             try {
                 child.inert = true;
                 inertSiblings.push(child);

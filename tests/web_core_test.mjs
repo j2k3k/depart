@@ -24,7 +24,7 @@ import { splitReasoning, parseSseChunk, streamRelayTurn, resumePendingTurn } fro
 import { formatStaticProseHtml, createLiveReveal } from '../web/js/live-reveal.js';
 import { html, raw, setHtml } from '../web/js/html.js';
 import { createUiDialogs } from '../web/js/modals.js';
-import { bindViewport } from '../web/js/viewport.js';
+import { bindViewport, opensSoftwareKeyboard } from '../web/js/viewport.js';
 import { createTurnRunner } from '../web/js/turn-runner.js';
 import { createPersistenceController } from '../web/js/persistence.js';
 import { createContinuityController } from '../web/js/continuity-ui.js';
@@ -331,15 +331,41 @@ test('viewport.js: fixes iOS standalone black-translucent chin gap while staying
     android.vp.destroy();
 });
 
-test('viewport.js: iOS standalone focusin settle recovery, innerHeight/vv desync, offsetTop post-snap, and non-blurring nudge', () => {
+test('viewport.js: iOS standalone focusin settle recovery, calibrated fallback when wedged, non-keyboard/Try/chip-bounce guards, sheet scrollIntoView, and instant real-vv yield', () => {
+    // 0. Strict opensSoftwareKeyboard predicate rejects readonly, range, checkbox, file, disabled, inert, inputMode=none, select
+    assert.equal(opensSoftwareKeyboard({ tagName: 'TEXTAREA' }), true);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'TEXTAREA', readOnly: true }), false, 'readonly textarea (#sharePreview) must NOT trigger keyboard fallback');
+    assert.equal(opensSoftwareKeyboard({ tagName: 'TEXTAREA', getAttribute: (k) => (k === 'readonly' ? '' : null) }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'text' }), true);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'search' }), true);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'password' }), true);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'range' }), false, 'range slider must NOT trigger keyboard fallback');
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'checkbox' }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'file' }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'text', disabled: true }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'INPUT', type: 'text', inputMode: 'none' }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'SELECT' }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'TEXTAREA', isConnected: false }), false);
+    assert.equal(opensSoftwareKeyboard({ tagName: 'DIV', isContentEditable: true }), true);
+
     const docListeners = new Map();
+    const winListeners = new Map();
+    const vvListeners = new Map();
     const timers = [];
     let nextTimerId = 1;
-    const scrollCalls = [];
     const appStyles = new Map();
     const rootStyles = new Map();
     const classes = new Set();
-    const vv = { width: 393, height: 793, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
+    const storage = makeMemoryStorage();
+    let allowPersist = false; // Simulate Try active first
+    const vv = {
+        width: 393,
+        height: 793,
+        offsetTop: 0,
+        scale: 1,
+        addEventListener: (k, fn) => vvListeners.set(k, fn),
+        removeEventListener: (k) => vvListeners.delete(k),
+    };
     const doc = {
         hidden: false,
         activeElement: null,
@@ -359,7 +385,6 @@ test('viewport.js: iOS standalone focusin settle recovery, innerHeight/vv desync
         matchMedia: (q) => ({ matches: q.includes('coarse') || q.includes('standalone') }),
         getComputedStyle: () => ({ paddingTop: '59px' }),
         scrollTo: (x, y) => {
-            scrollCalls.push([x, y]);
             win.scrollX = x;
             win.scrollY = y;
             if (y === 0) vv.offsetTop = 0;
@@ -373,47 +398,112 @@ test('viewport.js: iOS standalone focusin settle recovery, innerHeight/vv desync
             const t = timers.find(x => x.id === id);
             if (t) t.cleared = true;
         },
-        addEventListener() {},
-        removeEventListener() {},
+        addEventListener: (k, fn) => winListeners.set(k, fn),
+        removeEventListener: (k) => winListeners.delete(k),
     };
     const appEl = {
         style: { setProperty: (k, v) => appStyles.set(k, v) },
         classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
     };
 
-    const vp = bindViewport({ appEl, win });
+    const vp = bindViewport({ appEl, win, storage, canPersist: () => allowPersist });
     assert.equal(appStyles.get('--app-h'), '852px');
 
-    // 1. Dropped visualViewport.resize on iOS standalone: focusin settle timer picks up delayed shrink
+    // 1. Dropped visualViewport.resize + innerHeight/vv desync + Try-safe calibration (RAM only during Try)
     const ta = { tagName: 'TEXTAREA' };
     doc.activeElement = ta;
     timers.length = 0;
     docListeners.get('focusin')({ target: ta });
-    // Before keyboard finishes animating, vv is still 793 -> trigger standalone nudge at 240ms
-    const nudge = timers.find(t => t.ms === 240 && !t.cleared);
-    assert.ok(nudge, 'standalone focusin must arm 240ms non-blurring nudge timer');
-    nudge.fn();
-    assert.deepEqual(scrollCalls.slice(-2), [[0, 1], [0, 0]], 'nudge must scrollTo(0,1)->(0,0) without hiding appEl');
-    // Now iOS finishes keyboard animation WITHOUT firing visualViewport.resize; innerHeight shrinks while vv stays stale
-    win.innerHeight = 516;
+    win.innerHeight = 480; // 852 - 480 = 372px real keyboard height
     win.scrollY = 180;
     vv.offsetTop = 180;
     const settle350 = timers.find(t => t.ms === 350 && !t.cleared);
     assert.ok(settle350, 'focusin must schedule settle timer');
     settle350.fn();
-    assert.equal(appStyles.get('--app-h'), '516px', 'must honor shrunk innerHeight while typing even when vv.height is stale');
+    assert.equal(appStyles.get('--app-h'), '480px', 'must honor shrunk innerHeight while typing even when vv.height is stale');
     assert.equal(appStyles.get('--app-y'), '0px', 'must re-read vv.offsetTop AFTER scrollTo(0,0)');
     assert.equal(vp.isKeyboardOpen(), true);
     assert.equal(classes.has('kb-open'), true);
+    assert.equal(storage.map.size, 0, 'Try active (canPersist=false) must NOT persist calibration to localStorage');
 
-    // 2. Dismissing keyboard restores full 852px cleanly when vv recovers even if innerHeight lags
+    // Normal story (canPersist=true) persists calibration keyed by screen geometry
+    allowPersist = true;
+    win.innerHeight = 480;
+    vv.height = 480;
+    vvListeners.get('resize')();
+    assert.deepEqual(JSON.parse(storage.getItem('depart_ios_kb_v1')), { '393x852': 372 });
+
+    // 2. Dismissing keyboard restores full 852px cleanly
     doc.activeElement = null;
+    win.innerHeight = 793;
     vv.height = 793;
     docListeners.get('focusout')();
     const blurSettle = timers.filter(t => t.ms === 320 && !t.cleared).pop();
     blurSettle.fn();
     assert.equal(appStyles.get('--app-h'), '852px');
     assert.equal(vp.isKeyboardOpen(), false);
+
+    // 3. Wedged iOS 26 WebApp.app (vv.height & innerHeight BOTH frozen at 793): 280ms calibrated fallback engages + scrolls sheet input
+    let scrolledSheetInput = 0;
+    const sheetInput = {
+        tagName: 'TEXTAREA',
+        closest: (sel) => (sel.includes('.dep-sheet-body') ? {} : null),
+        getBoundingClientRect: () => ({ top: 520, bottom: 600 }),
+        scrollIntoView: () => { scrolledSheetInput++; },
+    };
+    doc.activeElement = sheetInput;
+    timers.length = 0;
+    docListeners.get('focusin')({ target: sheetInput });
+    const armTimer = timers.find(t => t.ms === 280 && !t.cleared);
+    assert.ok(armTimer, 'standalone phone focusin must arm 280ms fallback timer');
+    armTimer.fn();
+    // Calibrated 372px + 8px cushion = 380px -> 852 - 380 = 472px
+    assert.equal(appStyles.get('--app-h'), '472px', 'calibrated fallback must lift --app-h above wedged keyboard');
+    assert.equal(vp.isKeyboardOpen(), true);
+    assert.equal(classes.has('kb-open'), true);
+    assert.equal(scrolledSheetInput, 1, 'fallback must scroll focused sheet/modal input into view');
+    const snap = vp.getLastFocusSnapshot();
+    assert.equal(snap?.fallbackUsed, true);
+    assert.equal(snap?.calibratedKbH, 372);
+    assert.equal(snap?.appH, 472);
+
+    // 4. Chip-tap bounce guard: brief focusout -> focusin within 100ms keeps fallback steady with 0ms drop
+    doc.activeElement = null;
+    docListeners.get('focusout')();
+    const releaseTimer = timers.find(t => t.ms === 100 && !t.cleared);
+    assert.ok(releaseTimer, 'focusout must debounce fallback teardown by 100ms');
+    assert.equal(appStyles.get('--app-h'), '472px', 'must stay lifted during 100ms chip-tap debounce');
+    doc.activeElement = ta;
+    docListeners.get('focusin')({ target: ta });
+    assert.equal(releaseTimer.cleared, true, 're-focusing keyboard target must cancel pending teardown');
+    assert.equal(appStyles.get('--app-h'), '472px');
+
+    // 5. Instant 0ms yield to real WebKit height if WebKit recovers mid-typing
+    vv.height = 490;
+    vvListeners.get('resize')();
+    assert.equal(appStyles.get('--app-h'), '490px', 'real visualViewport shrink must override fallback immediately');
+    assert.deepEqual(JSON.parse(storage.getItem('depart_ios_kb_v1')), { '393x852': 362 });
+
+    // 6. External :root mutation (Gate syncStandaloneGateHeight) is overwritten on sync() / depart-foreground-ready
+    doc.activeElement = null;
+    vv.height = 793;
+    vvListeners.get('resize')();
+    rootStyles.set('--app-full-h', '793px');
+    winListeners.get('depart-foreground-ready')();
+    assert.equal(rootStyles.get('--app-full-h'), '852px', 'depart-foreground-ready must force-republish --app-full-h');
+
+    // 7. iPad standalone (shortSide 820 > 500) must NEVER arm phone keyboard fallback
+    win.screen = { width: 820, height: 1180 };
+    win.innerWidth = 820;
+    win.innerHeight = 1156;
+    vv.width = 820;
+    vv.height = 1156;
+    const ipadVp = bindViewport({ appEl, win, storage });
+    doc.activeElement = ta;
+    timers.length = 0;
+    docListeners.get('focusin')({ target: ta });
+    assert.equal(timers.some(t => t.ms === 280 && !t.cleared), false, 'iPad standalone must never arm phone fallback');
+    ipadVp.destroy();
     vp.destroy();
 });
 
@@ -4243,4 +4333,64 @@ test('background-switch turn recovery: foreground wait without burning retries, 
             assert.equal(listEl.children.some((c) => c.className === 'dep-missing-reply'), false, 'Must not show banner once narrator replied');
         });
     }
+});
+
+test('responder hygiene: gate-ui and modals blur focused descendants BEFORE setting inert=true', async () => {
+    const { createGateUiController } = await import('../web/js/gate-ui.js');
+    const { createSiblingInert } = await import('../web/js/modals.js');
+
+    // 1. gate-ui.js blurs activeElement inside #app before marking #app inert on visibilitychange(hidden)
+    const order = [];
+    const docListeners = new Map();
+    const focusedInput = { blur: () => order.push('blur') };
+    let appInertVal = false;
+    const appEl = {
+        get inert() { return appInertVal; },
+        set inert(v) { appInertVal = v; if (v) order.push('inert'); },
+        contains: (el) => el === focusedInput,
+    };
+    const gateCoverEl = { hidden: true, querySelector: () => null };
+    const doc = {
+        hidden: false,
+        activeElement: focusedInput,
+        addEventListener: (ev, fn) => docListeners.set(ev, fn),
+        removeEventListener: (ev) => docListeners.delete(ev),
+    };
+    await withMockGlobals({
+        document: doc,
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    }, () => {
+        const ctrl = createGateUiController({
+            appEl,
+            gateCoverEl,
+            store: createStore({ storage: makeMemoryStorage() }),
+            getApi: () => ({ gateEnabled: true, checkGate: async () => ({ gate: true, locked: false }) }),
+            getControllers: () => ({}),
+            onResume() {},
+        });
+        doc.hidden = true;
+        docListeners.get('visibilitychange')();
+        assert.deepEqual(order, ['blur', 'inert'], 'gate-ui must blur focused #app descendant BEFORE setting appEl.inert=true');
+        ctrl.destroy();
+    });
+
+    // 2. modals.js createSiblingInert blurs focused descendant of sibling BEFORE setting child.inert=true
+    const modalOrder = [];
+    const modalFocused = { blur: () => modalOrder.push('blur') };
+    let sibInert = false;
+    const sibling = {
+        id: 'storyScroll',
+        get inert() { return sibInert; },
+        set inert(v) { sibInert = v; if (v) modalOrder.push('inert'); },
+        contains: (el) => el === modalFocused,
+    };
+    const overlay = { id: 'modalBackdrop', inert: false, parentElement: { children: [sibling] } };
+    overlay.parentElement.children.push(overlay);
+    await withMockGlobals({ document: { activeElement: modalFocused } }, () => {
+        const setInert = createSiblingInert(overlay);
+        setInert(true);
+        assert.deepEqual(modalOrder, ['blur', 'inert'], 'createSiblingInert must blur focused descendant BEFORE marking sibling inert');
+        setInert(false);
+        assert.equal(sibInert, false);
+    });
 });

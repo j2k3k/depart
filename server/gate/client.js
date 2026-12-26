@@ -10,6 +10,14 @@ export { gateStatus, registerOfflineWorker };
 
 let lockPromise = null;
 
+function detachGateOverlay(el) {
+    const active = globalThis.document?.activeElement;
+    if (active && el?.contains?.(active)) {
+        try { active.blur?.(); } catch { /* ignore */ }
+    }
+    el?.remove?.();
+}
+
 /**
  * Displays the full-screen Gate lock overlay until unlocked.
  * Resolves with the unlocked account descriptor `{ username, handle, role }` (or `status.account`).
@@ -35,7 +43,7 @@ export function lockScreen(confirmed) {
                 host: location.hostname,
                 auto: false,
                 onUnlocked: (el, accountInfo) => {
-                    el.remove();
+                    detachGateOverlay(el);
                     resolve(accountInfo || null);
                 },
             });
@@ -59,11 +67,11 @@ export async function confirmFresh(subtitle = 'Confirm your passkey or password 
             heading: 'Confirm your identity',
             subtitle,
             onCancel: (el) => {
-                el.remove();
+                detachGateOverlay(el);
                 resolve(false);
             },
             onUnlocked: (el, accountInfo) => {
-                el.remove();
+                detachGateOverlay(el);
                 resolve(accountInfo || true);
             },
         });

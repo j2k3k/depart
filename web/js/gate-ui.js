@@ -68,6 +68,13 @@ export function createGateUiController({
         coverRecoveryTimer?.unref?.();
     }
 
+    function blurInsideApp() {
+        const active = globalThis.document?.activeElement;
+        if (active && appEl?.contains?.(active)) {
+            try { active.blur?.(); } catch { /* ignore */ }
+        }
+    }
+
     function notifyForegroundReady() {
         if (typeof globalThis.Event === 'function' && typeof globalThis.window?.dispatchEvent === 'function') {
             globalThis.window.dispatchEvent(new Event('depart-foreground-ready'));
@@ -77,6 +84,7 @@ export function createGateUiController({
     function setGateCoverVisible(show) {
         gateCoverEl.hidden = !show;
         if (show) {
+            blurInsideApp();
             appEl.inert = true;
             if (!document.hidden) scheduleCoverRecovery();
             else clearCoverRecoveryTimer();
@@ -91,6 +99,7 @@ export function createGateUiController({
 
     function teardownForAccountExit() {
         gateCoverEl.hidden = false;
+        blurInsideApp();
         appEl.inert = true;
         const c = getControllers?.() || {};
         try { c.extras?.disconnectEvents?.(); } catch { /* ignore */ }
@@ -164,6 +173,7 @@ export function createGateUiController({
             extras?.disconnectEvents?.();
             extras?.clearSession?.();
             gateCoverEl.hidden = false;
+            blurInsideApp();
             appEl.inert = true;
             let unlocked = null;
             try {

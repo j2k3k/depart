@@ -55,6 +55,7 @@ export function createExtrasController({
     onEventsOpen = null,
     onEventsDropped = null,
     isSaving = () => false,
+    getViewportSnapshot = null,
     broadcastChannelFactory = null,
 }) {
     const events = [];
@@ -239,6 +240,7 @@ export function createExtrasController({
                 appY: globalThis.document?.documentElement?.style?.getPropertyValue?.('--app-y') || null,
                 kbOpen: Boolean(globalThis.document?.getElementById?.('app')?.classList?.contains?.('kb-open')),
                 standalone: !!window.matchMedia?.('(display-mode: standalone)').matches || !!window.navigator?.standalone,
+                ...(getViewportSnapshot?.() ? { lastFocus: getViewportSnapshot() } : {}),
             },
             relay: health ? {
                 ok: !!health.ok,

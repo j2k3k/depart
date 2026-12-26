@@ -332,7 +332,10 @@
 :root[data-theme="grimoire"] body::before {
   content: "";
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--app-full-h, 100vh);
   pointer-events: none;
   z-index: 0;
 }
@@ -357,6 +360,7 @@ html {
   overscroll-behavior: none;
   background-color: var(--dep-status-bg);
   background-image: var(--dep-bg-grad);
+  background-size: 100% var(--app-full-h, 100vh);
   background-repeat: no-repeat;
   color: var(--dep-text);
   font: 15px/1.45 var(--dep-sans);
@@ -372,12 +376,6 @@ body {
   overflow: hidden;
   overscroll-behavior: none;
   background: transparent;
-}
-@media (display-mode: standalone), (display-mode: fullscreen) {
-  html, body {
-    height: var(--app-full-h, 100vh);
-    min-height: 100vh;
-  }
 }
 
 [hidden] { display: none !important; }
@@ -404,6 +402,9 @@ body:not(.dep-booted) .dep-app { display: none; }
   padding-top: env(safe-area-inset-top, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+}
+.dep-app.kb-open .dep-sheet {
+  padding-bottom: 0;
 }
 
 /* Fonts */
@@ -1788,6 +1789,9 @@ select option { background: var(--dep-surface); color: var(--dep-text); }
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
 }
+.dep-app.kb-open .dep-sheet {
+  padding-bottom: 0;
+}
 .dep-sheet-header {
   flex: none;
   width: min(100%, var(--dep-max-col));
@@ -2038,6 +2042,9 @@ body.dep-modal-open .dep-modal { max-height: calc(var(--app-h) - max(74px, calc(
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+}
+.dep-app.kb-open .dep-sheet {
+  padding-bottom: 0;
 }
 .dep-lb-bar {
   flex: none;

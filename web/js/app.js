@@ -60,7 +60,11 @@ const api = createApi({
     onAccountChanged: () => gateUi.triggerAccountChangedReload(),
     isTryActive: () => !!store.state.session.tryId,
 });
-const viewport = bindViewport({ appEl: els.app, scrollEl: els.storyScroll });
+const viewport = bindViewport({
+    appEl: els.app,
+    scrollEl: els.storyScroll,
+    canPersist: () => !store.state.session.tryId,
+});
 
 const chrome = createChromeController({
     els, store, api,
@@ -114,6 +118,7 @@ const remoteSync = createRemoteSyncHandlers({
 const extras = createExtrasController({
     store, api, toast, openModal, closeModal,
     isSaving: () => persistence.isSaving(),
+    getViewportSnapshot: () => viewport.getLastFocusSnapshot?.() || null,
     onReloadCurrentStory: remoteSync.reloadCurrentStory,
     onBookChanged: remoteSync.syncBooksFromRemote,
     onSettingsChanged: remoteSync.syncSettingsFromRemote,
