@@ -3906,6 +3906,7 @@ test('Round 2 Track A invariants: Try draft isolation, submitting save-window lo
     const overflowRightBlock = cssSrc.match(/\.dep-strip-scroll\.has-overflow-right[^{]*\{[^}]*\}/)?.[0] || '';
     assert.ok(overflowRightBlock && !/padding-right\s*:\s*18px/.test(overflowRightBlock), '.has-overflow-right must not oscillate padding-right');
     assert.match(cssSrc, /body\.dep-help-member\s+:is\(\[data-jump-step\],\s*\.dep-admin-only\)/, 'Member /help CSS must hide .dep-admin-only');
+    assert.match(cssSrc, /@media\s*\(display-mode:\s*standalone\),\s*\(display-mode:\s*fullscreen\)\s*\{\s*html,\s*body\s*\{\s*height:\s*var\(--app-full-h,\s*100vh\);/, 'Standalone PWA html/body must size to --app-full-h so overflow:hidden never clips the bottom dock on iOS black-translucent');
 });
 
 test('background-switch turn recovery: foreground wait without burning retries, build-prompt/relay dedup recovery, reload recovery, Try privacy, and missing-reply banner', async () => {

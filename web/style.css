@@ -332,10 +332,7 @@
 :root[data-theme="grimoire"] body::before {
   content: "";
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: var(--app-full-h, 100vh);
+  inset: 0;
   pointer-events: none;
   z-index: 0;
 }
@@ -360,7 +357,6 @@ html {
   overscroll-behavior: none;
   background-color: var(--dep-status-bg);
   background-image: var(--dep-bg-grad);
-  background-size: 100% var(--app-full-h, 100vh);
   background-repeat: no-repeat;
   color: var(--dep-text);
   font: 15px/1.45 var(--dep-sans);
@@ -376,6 +372,12 @@ body {
   overflow: hidden;
   overscroll-behavior: none;
   background: transparent;
+}
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html, body {
+    height: var(--app-full-h, 100vh);
+    min-height: 100vh;
+  }
 }
 
 [hidden] { display: none !important; }
