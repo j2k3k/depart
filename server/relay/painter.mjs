@@ -436,8 +436,10 @@ export function createPainter(o) {
 
     function problems() {
         const list = [];
-        if (engine?.door?.recovery) list.push('Story generation is locked during private cleanup. Check Debug.');
-        else if (!engine?.door?.listening) list.push('the local story engine gateway is not ready yet');
+        if (engine) {
+            if (engine.door?.recovery) list.push('Story generation is locked during private cleanup. Check Debug.');
+            else if (!engine.door?.listening) list.push('the local story engine gateway is not ready yet');
+        }
         if (provider === 'none') {
             list.push('no image painter is configured (set painter.provider to sd-webui or openai-images with a loopback endpoint)');
             return list;
@@ -447,14 +449,16 @@ export function createPainter(o) {
             if (!parseLoopbackUrl(o.endpoint)) {
                 list.push('painter endpoint must be a local loopback URL (127.0.0.1)');
             }
-            if (unloadLlmForHttp) {
+            if (engine && unloadLlmForHttp) {
                 if (!canUnloadLlm()) list.push('scene painting unload/reload requires KoboldCpp admin mode (or set painter.unloadLlm to false)');
                 else if (!adminPw) list.push('no KoboldCpp admin password file');
             }
             return list;
         }
-        if (!canUnloadLlm()) list.push('scene painting unload/reload requires KoboldCpp admin mode');
-        else if (!adminPw) list.push('no KoboldCpp admin password file');
+        if (engine && o.unloadLlm !== false) {
+            if (!canUnloadLlm()) list.push('scene painting unload/reload requires KoboldCpp admin mode');
+            else if (!adminPw) list.push('no KoboldCpp admin password file');
+        }
         if (!fs.existsSync(o.python)) list.push('local image painter runtime is not installed');
         if (!(o.model && fs.existsSync(o.model)) && !hasAnyImageModel(o.imageModelsDir)) {
             list.push('no local image model found (set painter.model or place models in image_models/)');
@@ -554,7 +558,7 @@ export function createPainter(o) {
             const clean = cleanItems(items, { forceNoRefs: forceNoRefs || !!tryId, isAdmin });
             const id = `paint-${crypto.randomBytes(12).toString('hex')}`;
             const modelLabel = [...new Set(clean.map(it => it.image_model?.name).filter(Boolean))].join(', ');
-            const usesExclusive = !(useHttpProvider && !unloadLlmForHttp);
+            const usesExclusive = Boolean(engine) && (useHttpProvider ? unloadLlmForHttp : (o.unloadLlm !== false && canUnloadLlm()));
             const job = {
                 id,
                 user: owner,
@@ -624,7 +628,7 @@ export function createPainter(o) {
                     }
                     httpBusy = true;
                     try {
-                        await runHttpPainterBatch(job, { allowYield: false });
+                        await (useHttpProvider ? runHttpPainterBatch(job, { allowYield: false }) : runPainterProcess(job));
                     } catch (error) {
                         job.error = redactJobError(job, error, { allowCancelled: true });
                     } finally {
@@ -645,8 +649,8 @@ export function createPainter(o) {
             return publicJob(job);
         },
         cancel,
-        // Report only actual paint jobs (never falsely report painterBusy during model swaps!).
-        get gpuExclusiveBusy() { return hasActiveExclusivePaint(); },
+        // Report active local-GPU paint jobs (exclusive KoboldCpp lane OR serial local mflux process).
+        get gpuExclusiveBusy() { return hasActiveExclusivePaint() || (!useHttpProvider && httpBusy); },
         get busy() { return hasActiveExclusivePaint() || httpBusy; },
         jobsFor(chat, { user, avatar = '', tryId } = {}) {
             return [...jobs.values()]

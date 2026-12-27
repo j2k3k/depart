@@ -187,6 +187,14 @@
             </div>
           </details>
 
+          <details class="dep-faq-item" data-cat="models" data-keywords="remote api openrouter anthropic claude openai gemini deepseek groq hybrid cloud lan tailscale privateHosts no local model">
+            <summary>Can I use an external API (OpenRouter, Claude, OpenAI, Gemini) or a second PC on my LAN instead of a local LLM?</summary>
+            <div class="dep-faq-body">
+              <p>Yes — Depart stays <strong>100% offline by default</strong>, and offers an optional <strong>Remote API</strong> mode in <a class="dep-inline-link" href="#setup" data-jump-step="story">Guided Setup Step 1</a> supporting both <strong>OpenAI Chat Completions</strong> (OpenRouter, OpenAI, Gemini, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Custom HTTPS) and native <strong>Anthropic Messages</strong> (Claude). Choose <strong>Remote API Only</strong> to play without installing KoboldCpp or any local model, or <strong>Hybrid</strong> to keep a local model alongside a remote API and toggle Story turns or background Helpers (memory, Story Cards, speaker casting) mid-story from <strong>Story Tools -&gt; AI</strong>. You can also pair a separate cheaper <em>Helper Model</em>, and speculative pre-read/prediction are automatically disabled on remote routes to avoid surprise token costs.</p>
+              <p><strong>Privacy &amp; Self-Hosted LAN/Tailscale:</strong> Your API key stays strictly on your host (<code>0600</code> <code>config.local.json</code> or <code>DEPART_API_KEY</code>) and is never sent to the browser. Whenever story turns or Tries route to an external provider, Depart displays an <code>API</code> badge and a Try-mode warning banner (in Hybrid mode, Tries stay strictly local by default). To connect a self-hosted server on your LAN or Tailscale (e.g. Ollama/vLLM on a second PC), add its exact <code>host:port</code> to <code>"privateHosts": ["192.168.1.50:11434"]</code> under <code>"api"</code> in <code>config.local.json</code> (config/env-only for SSRF protection).</p>
+            </div>
+          </details>
+
           <details class="dep-faq-item" data-cat="data" data-keywords="install folder windows documents backup uninstall remove reinstall keep models">
             <summary>How do I back up stories, move my install, or cleanly uninstall?</summary>
             <div class="dep-faq-body">
@@ -293,6 +301,7 @@ tts/venv/bin/pip install mlx-audio
   "voiceMap": { "female": "af_heart", "male": "am_adam", "britishFemale": "bf_emma", "britishMale": "bm_george", "pip": "af_sky" }
 }</code></pre>
         <p>With an OpenAI-compatible server, Depart picks a server voice for each character. It first checks <code>voiceMap</code> for a character name, preset ID, or archetype ID. Next it looks for any map key that appears in the voice description. Finally it falls back to the <code>female</code>, <code>male</code>, <code>britishFemale</code>, <code>britishMale</code>, and <code>deepMale</code> keys. Run <code>node bin/depart.mjs doctor</code> to confirm. It should report <em>Optional TTS: ready</em>.</p>
+        <p><strong>Speaker casting (cross-platform by default):</strong> When dialogue doesn't name its speaker explicitly, Depart uses your local Story AI so casting works identically on macOS, Windows, and Linux without external guardrails. Optional macOS 26+ Apple FoundationModels helpers (<code>voice-cast</code> / <code>voice-tone</code>) are <strong>off by default</strong> and can be opted into under <strong>Guided Setup -&gt; Read Aloud -&gt; Advanced</strong> or by setting <code>"tts": { "appleModels": true }</code> (or <code>DEPART_TTS_APPLE_MODELS=1</code>).</p>
         <p>Then go to <strong>Story Tools -&gt; AI -&gt; Read aloud</strong> and set <strong>New replies on this device</strong> to <em>Narration and characters</em>, <em>Dialogue only</em>, or <em>Narrator only</em>. Tap any speaker to hear a single reading.</p>
 
         <h3 id="voice-studio">Voice Studio: design a voice in-app, no audio editing</h3>

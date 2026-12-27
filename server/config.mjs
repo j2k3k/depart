@@ -23,6 +23,16 @@ import {
     venvPythonPath,
 } from './platform.mjs';
 import { defaultPainterUnloadLlm } from '../shared/lib/loopback.js';
+import {
+    DEFAULT_REMOTE_MAX_CONTEXT,
+    REMOTE_PROTOCOLS,
+    REMOTE_ROUTES,
+    REMOTE_TRIES_MODES,
+    clampRemoteMaxContext,
+    getRemoteProvider,
+    isKnownRemoteProvider,
+} from '../shared/lib/remote-providers.js';
+import { normalizePrivateHosts, parseRemoteApiBaseUrl } from './security/remote-url.mjs';
 import { DEFAULT_PASSWORD_MIN_LENGTH, clampPasswordMinLength } from './gate/password.mjs';
 import { DEFAULT_UPDATE_REPO_URL, parseGitHubRepo } from './updater.mjs';
 import { readJsonObjectSync } from './util.mjs';
@@ -33,7 +43,7 @@ export const DEFAULT_PORTS = Object.freeze({ app: 8000, gate: 8001, kcpp: 5011 }
 
 const KNOWN_TOP_KEYS = new Set([
     'host', 'port', 'dataRoot', 'modelsDir', 'imageModelsDir', 'logFile',
-    'defaults', 'kcpp', 'tts', 'painter', 'profiles', 'gate', 'relay', 'update',
+    'defaults', 'kcpp', 'api', 'tts', 'painter', 'profiles', 'gate', 'relay', 'update',
 ]);
 const KNOWN_NESTED_KEYS = {
     defaults: new Set(['playerName']),
@@ -43,9 +53,15 @@ const KNOWN_NESTED_KEYS = {
         'adminPasswordFile', 'apiKey', 'contextSize', 'gpuLayers', 'threads',
         'batchSize', 'defaultGenAmt', 'useMlock', 'minFreeGB', 'modelsDir',
     ]),
+    api: new Set([
+        'enabled', 'provider', 'protocol', 'baseUrl', 'apiKey',
+        'model', 'helperModel', 'maxContext', 'storyRoute', 'helperRoute',
+        'remoteTries', 'privateHosts',
+    ]),
     tts: new Set([
         'backend', 'endpoint', 'model', 'defaultVoice', 'apiKey', 'voiceMap',
         'root', 'python', 'script', 'presetsDir', 'storybookDir', 'accentsDir',
+        'appleModels',
     ]),
     painter: new Set([
         'provider', 'endpoint', 'apiKey', 'remoteModel', 'unloadLlm',
@@ -222,7 +238,7 @@ export function resolveConfig({
         file.painter?.imageModelsDir,
     )) || p.join(modelsDir, 'image_models');
 
-    // Local LLM backend: strictly 'koboldcpp' or loopback 'openai-compat'
+    // Local LLM backend: strictly 'koboldcpp', loopback 'openai-compat', or 'none' (pure Remote API)
     const rawBackend = String(firstDefined(
         overrides.kcpp?.backend,
         overrides.backend,
@@ -230,9 +246,11 @@ export function resolveConfig({
         file.kcpp?.backend,
         'koboldcpp',
     )).trim().toLowerCase();
-    const llmBackend = rawBackend === 'openai-compat' ? 'openai-compat' : 'koboldcpp';
-    if (rawBackend && rawBackend !== 'koboldcpp' && rawBackend !== 'openai-compat') {
-        configWarnings.push(`Unsupported kcpp.backend "${rawBackend}" (expected "koboldcpp" or "openai-compat"); using "koboldcpp"`);
+    const llmBackend = rawBackend === 'openai-compat'
+        ? 'openai-compat'
+        : (rawBackend === 'none' ? 'none' : 'koboldcpp');
+    if (rawBackend && rawBackend !== 'koboldcpp' && rawBackend !== 'openai-compat' && rawBackend !== 'none') {
+        configWarnings.push(`Unsupported kcpp.backend "${rawBackend}" (expected "koboldcpp", "openai-compat", or "none"); using "koboldcpp"`);
     }
 
     const rawKcppHost = String(firstDefined(
@@ -343,6 +361,136 @@ export function resolveConfig({
         minFreeGB,
     };
 
+    // Optional Remote LLM API (OpenAI Chat Completions or native Anthropic Messages)
+    const apiEnabled = parseOptionalBool(firstDefined(
+        overrides.api?.enabled,
+        env.DEPART_API_ENABLED,
+        file.api?.enabled,
+    ), false);
+    const rawApiProvider = firstString(
+        overrides.api?.provider,
+        env.DEPART_API_PROVIDER,
+        file.api?.provider,
+        'openrouter',
+    ).trim().toLowerCase();
+    const apiProvider = isKnownRemoteProvider(rawApiProvider) ? rawApiProvider : 'custom';
+    if (rawApiProvider && !isKnownRemoteProvider(rawApiProvider)) {
+        configWarnings.push(`Unsupported api.provider "${rawApiProvider}"; using "custom"`);
+    }
+    const apiPreset = getRemoteProvider(apiProvider);
+    const rawApiProtocol = firstString(
+        overrides.api?.protocol,
+        env.DEPART_API_PROTOCOL,
+        file.api?.protocol,
+        apiPreset.protocol,
+        'openai-chat',
+    ).trim().toLowerCase();
+    const apiProtocol = REMOTE_PROTOCOLS.includes(rawApiProtocol) ? rawApiProtocol : apiPreset.protocol;
+    if (rawApiProtocol && !REMOTE_PROTOCOLS.includes(rawApiProtocol)) {
+        configWarnings.push(`Unsupported api.protocol "${rawApiProtocol}" (expected "openai-chat" or "anthropic"); using "${apiProtocol}"`);
+    }
+    const apiPrivateHosts = normalizePrivateHosts(firstDefined(
+        overrides.api?.privateHosts,
+        env.DEPART_API_PRIVATE_HOSTS,
+        file.api?.privateHosts,
+    ));
+    const rawApiBaseUrl = firstString(
+        overrides.api?.baseUrl,
+        env.DEPART_API_BASE_URL,
+        file.api?.baseUrl,
+        apiEnabled ? apiPreset.baseUrl : '',
+    ).trim();
+    let apiBaseUrl = rawApiBaseUrl;
+    let apiIsPrivateEndpoint = false;
+    if (rawApiBaseUrl) {
+        const parsedApiUrl = parseRemoteApiBaseUrl(rawApiBaseUrl, { privateHosts: apiPrivateHosts });
+        if (parsedApiUrl.ok) {
+            apiBaseUrl = parsedApiUrl.baseUrl;
+            apiIsPrivateEndpoint = parsedApiUrl.isPrivateEndpoint;
+        } else {
+            if (apiEnabled) {
+                const safeDisplayUrl = rawApiBaseUrl.replace(/\/\/[^/@\s]+@/g, '//[redacted]@');
+                configWarnings.push(`Invalid api.baseUrl "${safeDisplayUrl}": ${parsedApiUrl.error}`);
+            }
+            apiBaseUrl = '';
+        }
+    }
+    const rawResolvedApiKey = resolveSecretField(
+        overrides.api?.apiKey,
+        env.DEPART_API_KEY,
+        file.api?.apiKey,
+    ).trim();
+    let apiKey = rawResolvedApiKey;
+    if (apiKey && !/^[\x21-\x7e]+$/.test(apiKey)) {
+        configWarnings.push('api.apiKey contains invalid characters or whitespace and was ignored.');
+        apiKey = '';
+    }
+    const apiModel = firstString(
+        overrides.api?.model,
+        env.DEPART_API_MODEL,
+        file.api?.model,
+    ).trim();
+    const apiHelperModel = firstString(
+        overrides.api?.helperModel,
+        env.DEPART_API_HELPER_MODEL,
+        file.api?.helperModel,
+    ).trim();
+    const apiMaxContext = clampRemoteMaxContext(
+        firstDefined(overrides.api?.maxContext, env.DEPART_API_MAX_CONTEXT, file.api?.maxContext),
+        DEFAULT_REMOTE_MAX_CONTEXT,
+    );
+    const defaultRoute = (llmBackend === 'none' && apiEnabled) ? 'api' : 'local';
+    const rawStoryRoute = firstString(
+        overrides.api?.storyRoute,
+        env.DEPART_API_STORY_ROUTE,
+        file.api?.storyRoute,
+        defaultRoute,
+    ).trim().toLowerCase();
+    const rawHelperRoute = firstString(
+        overrides.api?.helperRoute,
+        env.DEPART_API_HELPER_ROUTE,
+        file.api?.helperRoute,
+        defaultRoute,
+    ).trim().toLowerCase();
+    if (rawStoryRoute && !REMOTE_ROUTES.includes(rawStoryRoute)) {
+        configWarnings.push(`Unsupported api.storyRoute "${rawStoryRoute}" (expected "local" or "api"); using "${defaultRoute}"`);
+    }
+    if (rawHelperRoute && !REMOTE_ROUTES.includes(rawHelperRoute)) {
+        configWarnings.push(`Unsupported api.helperRoute "${rawHelperRoute}" (expected "local" or "api"); using "${defaultRoute}"`);
+    }
+    const storyRoute = !apiEnabled
+        ? 'local'
+        : (llmBackend === 'none' ? 'api' : (REMOTE_ROUTES.includes(rawStoryRoute) ? rawStoryRoute : defaultRoute));
+    const helperRoute = !apiEnabled
+        ? 'local'
+        : (llmBackend === 'none' ? 'api' : (REMOTE_ROUTES.includes(rawHelperRoute) ? rawHelperRoute : defaultRoute));
+    const rawRemoteTries = firstString(
+        overrides.api?.remoteTries,
+        env.DEPART_API_REMOTE_TRIES,
+        file.api?.remoteTries,
+        'auto',
+    ).trim().toLowerCase();
+    const remoteTries = REMOTE_TRIES_MODES.includes(rawRemoteTries) ? rawRemoteTries : 'auto';
+    if (rawRemoteTries && !REMOTE_TRIES_MODES.includes(rawRemoteTries)) {
+        configWarnings.push(`Unsupported api.remoteTries "${rawRemoteTries}" (expected "auto", "allow", or "block"); using "auto"`);
+    }
+
+    const api = {
+        enabled: apiEnabled,
+        provider: apiProvider,
+        protocol: apiProtocol,
+        baseUrl: apiBaseUrl,
+        apiKey,
+        model: apiModel,
+        helperModel: apiHelperModel,
+        maxContext: apiMaxContext,
+        storyRoute,
+        helperRoute,
+        remoteTries,
+        privateHosts: apiPrivateHosts,
+        isPrivateEndpoint: apiIsPrivateEndpoint,
+    };
+
     // Optional Local TTS: strictly 'auto' | 'mlx' | 'openai-tts' | 'none'
     const rawTtsBackend = firstString(overrides.tts?.backend, env.DEPART_TTS_BACKEND, file.tts?.backend, 'auto').trim().toLowerCase();
     const rawTtsEndpoint = firstString(overrides.tts?.endpoint, env.DEPART_TTS_ENDPOINT, file.tts?.endpoint).trim();
@@ -374,6 +522,7 @@ export function resolveConfig({
         presetsDir: resolvePath(firstDefined(overrides.tts?.presetsDir, env.DEPART_VOICE_PRESETS_DIR, file.tts?.presetsDir)) || p.join(dataRoot, 'voice-presets'),
         storybookDir: resolvePath(firstDefined(overrides.tts?.storybookDir, env.DEPART_STORYBOOK_DIR, file.tts?.storybookDir)) || p.join(dataRoot, 'voice-storybook'),
         accentsDir: resolvePath(firstDefined(overrides.tts?.accentsDir, env.DEPART_ACCENTS_DIR, file.tts?.accentsDir)) || p.join(dataRoot, 'voice-accents'),
+        appleModels: parseOptionalBool(firstDefined(overrides.tts?.appleModels, env.DEPART_TTS_APPLE_MODELS, file.tts?.appleModels), false),
     };
 
     // Optional Local Scene Painter: strictly 'auto' | 'mflux' | 'sd-webui' | 'openai-images' | 'none'
@@ -536,6 +685,7 @@ export function resolveConfig({
         kcppPort,
         logFile,
         kcpp,
+        api,
         tts,
         painter,
         profiles,

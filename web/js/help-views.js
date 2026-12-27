@@ -3,6 +3,7 @@
  * Keeps rendering cleanly separated from state/network logic in `web/js/help.js`.
  */
 import { LOCAL_LLM_PRESETS, recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
+import { REMOTE_PROVIDER_LIST, getRemoteProvider } from '../../shared/lib/remote-providers.js';
 import { parseLoopbackUrl } from '../../shared/lib/loopback.js';
 import { html } from './html.js';
 
@@ -124,7 +125,7 @@ export function renderEngineLaunchBanner(engineLaunch) {
     return '';
 }
 
-export function renderStoryStep({ data, storyDraft, download, engineLaunch, storyMsg, busyAction }) {
+export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLaunch, storyMsg, busyAction }) {
     const hw = data?.hardware || null;
     const presets = data?.presets || LOCAL_LLM_PRESETS;
     const detected = Array.isArray(data?.detected) ? data.detected : [];
@@ -135,14 +136,27 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
     const picks = rec.models.filter(m => m.supportsBackend !== false);
     const fitting = picks.filter(m => m.fits);
     const shownModels = (fitting.length ? fitting : picks.slice(-2)).slice(0, 3);
+    const storyMode = apiDraft?.mode || 'local'; // 'local' | 'hybrid' | 'api'
+    const showLocalSection = storyMode !== 'api';
+    const showApiSection = storyMode !== 'local';
     const isOpenAi = storyDraft.backend === 'openai-compat';
     const dlBusy = download?.state === 'running';
     const engineStarting = engineLaunch?.state === 'starting';
-    const canLaunchLocal = !isOpenAi && !data?.current?.connected && localFiles.kcppBinaryFound && (localFiles.ggufCount || 0) > 0;
+    const canLaunchLocal = showLocalSection && !isOpenAi && !data?.current?.connected && localFiles.kcppBinaryFound && (localFiles.ggufCount || 0) > 0;
     const navBusy = Boolean(busyAction);
     const hasLocalStoryReady = Boolean(data?.current?.connected || (localFiles.kcppBinaryFound && (localFiles.ggufCount || 0) > 0));
     const activeHit = detected.find(d => d.isCurrent && d.ok) || detected.find(d => d.isCurrent) || null;
-    const showDetectedCards = detected.some(d => !d.isCurrent || d.authRequired);
+    const showDetectedCards = showLocalSection && detected.some(d => !d.isCurrent || d.authRequired);
+    const apiPreset = getRemoteProvider(apiDraft?.provider || 'openrouter');
+    const privateHosts = Array.isArray(data?.api?.privateHosts) ? data.api.privateHosts : [];
+    const apiModels = Array.isArray(apiDraft?.discoveredModels) ? apiDraft.discoveredModels : [];
+    const apiQuery = String(apiDraft?.modelFilter || '').trim().toLowerCase();
+    const apiTokens = apiQuery ? apiQuery.split(/\s+/).filter(Boolean) : [];
+    const filteredApiModels = apiTokens.length
+        ? apiModels.filter(m => apiTokens.every(t => `${m.id || ''} ${m.name || ''}`.toLowerCase().includes(t)))
+        : apiModels;
+    const shownApiModels = filteredApiModels.slice(0, 40);
+    const starterApiModels = apiPreset.starterModels || [];
 
     const starterModelsBlock = html`<div class="dep-setup-block">
         <div class="dep-card-row">
@@ -182,10 +196,133 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
             <div class="dep-muted dep-text-xs">Used as your default character name in new stories. You can always change it for any individual story.</div>
         </div>
 
-        <div class="dep-setup-hw">
+        <div class="dep-setup-block">
+            <div class="dep-setup-label">AI engine mode</div>
+            <div class="dep-setup-grid">
+                <button type="button" class="dep-setup-option ${storyMode === 'local' ? 'is-selected' : ''}" data-story-mode="local">
+                    <div class="dep-card-row"><strong>Local AI (Private)</strong><span class="dep-setup-pill ${storyMode === 'local' ? 'is-ready' : ''}">Default</span></div>
+                    <div class="dep-muted dep-text-xs">100% offline on this computer via KoboldCpp, Ollama, LM Studio, or llama-server.</div>
+                </button>
+                <button type="button" class="dep-setup-option ${storyMode === 'hybrid' ? 'is-selected' : ''}" data-story-mode="hybrid">
+                    <div class="dep-card-row"><strong>Hybrid (Local + API)</strong></div>
+                    <div class="dep-muted dep-text-xs">Keep local AI (free helpers &amp; local Tries) and switch to a remote API anytime mid-story.</div>
+                </button>
+                <button type="button" class="dep-setup-option ${storyMode === 'api' ? 'is-selected' : ''}" data-story-mode="api">
+                    <div class="dep-card-row"><strong>Remote API Only</strong></div>
+                    <div class="dep-muted dep-text-xs">No local LLM needed. Connect OpenRouter, Anthropic, OpenAI, Gemini, or a private LAN server.</div>
+                </button>
+            </div>
+        </div>
+
+        ${showApiSection && html`<div class="dep-setup-block">
+            <div class="dep-api-notice">External API providers receive your story prompts when routed to API. Your API key stays on this host (0600 config file) and is never sent to the browser.</div>
+            <div class="dep-grid-2 dep-mt-sm">
+                <div class="dep-field">
+                    <label for="hsApiProvider">API Provider</label>
+                    <select id="hsApiProvider" class="dep-select">
+                        ${REMOTE_PROVIDER_LIST.map(p => html`<option value="${p.id}" ${apiDraft.provider === p.id ? 'selected' : ''}>${p.label}</option>`)}
+                    </select>
+                </div>
+                <div class="dep-field">
+                    <label for="hsApiProtocol">Protocol</label>
+                    <select id="hsApiProtocol" class="dep-select" ${apiDraft.provider !== 'custom' ? 'disabled' : ''}>
+                        <option value="openai-chat" ${apiDraft.protocol !== 'anthropic' ? 'selected' : ''}>OpenAI Chat Completions (/chat/completions)</option>
+                        <option value="anthropic" ${apiDraft.protocol === 'anthropic' ? 'selected' : ''}>Anthropic Messages (/messages)</option>
+                    </select>
+                </div>
+            </div>
+            <div class="dep-field">
+                <label for="hsApiBaseUrl">Base URL (HTTPS required, or allowlisted privateHosts)</label>
+                <input id="hsApiBaseUrl" class="dep-input dep-mono" value="${apiDraft.baseUrl}" placeholder="${apiPreset.baseUrl || 'https://api.example.com/v1'}" />
+                ${privateHosts.length > 0 && html`<div class="dep-row-wrap dep-mt-sm">
+                    <span class="dep-muted dep-text-2xs">Allowlisted privateHosts:</span>
+                    ${privateHosts.map(ph => html`<button type="button" class="dep-chip" data-pick-private-host="${ph}">${ph}</button>`)}
+                </div>`}
+            </div>
+            <div class="dep-field">
+                <label for="hsApiKey">API Key</label>
+                <input id="hsApiKey" class="dep-input dep-mono" type="password" autocomplete="off" placeholder="${apiDraft.hasSavedKey ? 'Saved key active — leave blank to keep' : (apiPreset.keyHint || 'Optional for allowlisted LAN servers')}" />
+                ${apiDraft.hasSavedKey && html`<label class="dep-toggle-row" style="margin-top:4px;">
+                    <span class="dep-text-xs">Clear saved API key</span>
+                    <input id="hsApiClearKey" type="checkbox" ${apiDraft.clearApiKey ? 'checked' : ''} />
+                </label>`}
+            </div>
+            <div class="dep-row-wrap dep-items-center">
+                <button type="button" class="dep-btn dep-btn-sm" data-act="probe-api" ${navBusy ? 'disabled' : ''}>${busyAction === 'probe-api' ? 'Testing…' : 'Test & Load Models'}</button>
+                <span class="dep-muted dep-text-2xs">${apiModels.length ? `${apiModels.length} models loaded` : 'Tests connection and fetches available models'}</span>
+            </div>
+            ${apiDraft.suggestedPrivateHost && html`<div class="dep-card dep-card-compact dep-mt-sm">
+                <div class="dep-card-row">
+                    <strong class="dep-text-xs">Allow this private LAN / Tailscale server</strong>
+                    <button type="button" class="dep-chip" data-copy-text='"privateHosts": ["${apiDraft.suggestedPrivateHost}"]'>Copy snippet</button>
+                </div>
+                <div class="dep-muted dep-text-2xs">Add this inside <code>"api": { ... }</code> in <code>config.local.json</code> (config/env-only for SSRF safety), then restart Depart:</div>
+                <pre class="dep-mono dep-text-2xs">"privateHosts": ["${apiDraft.suggestedPrivateHost}"]</pre>
+            </div>`}
+            <div class="dep-grid-2 dep-mt-sm">
+                <div class="dep-field">
+                    <label for="hsApiModel">Story Model ID</label>
+                    <input id="hsApiModel" class="dep-input dep-mono" value="${apiDraft.model}" placeholder="${starterApiModels[0] || 'e.g. anthropic/claude-sonnet-4.6'}" />
+                </div>
+                <div class="dep-field">
+                    <label for="hsApiHelperModel">Helper Model ID (optional — cheaper/faster for memory &amp; cards)</label>
+                    <input id="hsApiHelperModel" class="dep-input dep-mono" value="${apiDraft.helperModel}" placeholder="Same as story model" />
+                </div>
+            </div>
+            ${(apiModels.length > 0 || starterApiModels.length > 0) && html`<div class="dep-field">
+                <label for="hsApiModelFilter">Quick-pick model (${apiModels.length ? `showing ${shownApiModels.length} of ${filteredApiModels.length}` : 'suggested starters'})</label>
+                ${apiModels.length > 0 && html`<input id="hsApiModelFilter" class="dep-input dep-mono" type="search" style="font-size:16px;" value="${apiDraft.modelFilter || ''}" placeholder="Filter models…" />`}
+                <div class="dep-model-picker-list" style="max-height:220px;">
+                    ${(apiModels.length ? shownApiModels : starterApiModels.map(id => ({ id, contextLength: 0 }))).map(m => html`
+                        <div class="dep-model-picker-row ${m.id === apiDraft.model ? 'is-active' : ''}">
+                            <span class="dep-model-picker-id">${m.id}</span>
+                            <div class="dep-row dep-no-shrink" style="gap:4px;">
+                                ${m.contextLength > 0 && html`<span class="dep-model-picker-ctx">${String(Math.round(m.contextLength / 1024))}k</span>`}
+                                <button type="button" class="dep-chip" data-pick-api-story="${m.id}">Story</button>
+                                <button type="button" class="dep-chip" data-pick-api-helper="${m.id}">Helper</button>
+                            </div>
+                        </div>`)}
+                </div>
+            </div>`}
+            <div class="dep-grid-2 dep-mt-sm">
+                <div class="dep-field">
+                    <label for="hsApiMaxCtx">Context cap (prevents surprise token bills)</label>
+                    <select id="hsApiMaxCtx" class="dep-select">
+                        ${[[16384, '16k tokens'], [32768, '32k tokens (Default)'], [65536, '64k tokens'], [131072, '128k tokens']].map(([v, lbl]) =>
+                            html`<option value="${String(v)}" ${Number(apiDraft.maxContext) === v ? 'selected' : ''}>${lbl}</option>`)}
+                    </select>
+                </div>
+                <div class="dep-field">
+                    <label for="hsApiRemoteTries">Try mode privacy</label>
+                    <select id="hsApiRemoteTries" class="dep-select">
+                        <option value="auto" ${apiDraft.remoteTries === 'auto' ? 'selected' : ''}>${storyMode === 'hybrid' ? 'Keep Tries local only (Recommended)' : 'Allow Tries with external API warning'}</option>
+                        <option value="allow" ${apiDraft.remoteTries === 'allow' ? 'selected' : ''}>Allow Tries on remote API (with warning)</option>
+                        <option value="block" ${apiDraft.remoteTries === 'block' ? 'selected' : ''}>${storyMode === 'hybrid' ? 'Keep Tries local only' : 'Block Tries while using remote API'}</option>
+                    </select>
+                </div>
+            </div>
+            ${storyMode === 'hybrid' && html`<div class="dep-grid-2">
+                <div class="dep-field">
+                    <label for="hsApiStoryRoute">Default Story route</label>
+                    <select id="hsApiStoryRoute" class="dep-select">
+                        <option value="api" ${apiDraft.storyRoute === 'api' ? 'selected' : ''}>Remote API</option>
+                        <option value="local" ${apiDraft.storyRoute === 'local' ? 'selected' : ''}>Local AI</option>
+                    </select>
+                </div>
+                <div class="dep-field">
+                    <label for="hsApiHelperRoute">Default Helpers route (memory, cards, cast)</label>
+                    <select id="hsApiHelperRoute" class="dep-select">
+                        <option value="local" ${apiDraft.helperRoute === 'local' ? 'selected' : ''}>Local AI (Free)</option>
+                        <option value="api" ${apiDraft.helperRoute === 'api' ? 'selected' : ''}>Remote API</option>
+                    </select>
+                </div>
+            </div>`}
+        </div>`}
+
+        ${showLocalSection && html`<div class="dep-setup-hw">
             <div>
-                ${data?.current?.connected
-                    ? html`<strong>Story AI connected</strong> <span class="dep-muted dep-text-xs">· ${activeHit?.activeModel || (isOpenAi ? 'Local AI server' : 'KoboldCpp')}</span>`
+                ${data?.current?.connected && data?.current?.backend !== 'none'
+                    ? html`<strong>Local Story AI connected</strong> <span class="dep-muted dep-text-xs">· ${activeHit?.activeModel || (isOpenAi ? 'Local AI server' : 'KoboldCpp')}</span>`
                     : (engineStarting
                         ? html`<strong>Starting Story AI…</strong> <span class="dep-muted dep-text-xs">· ${engineLaunch.stage || 'Loading model into GPU/RAM'}</span>`
                         : (activeHit?.authRequired
@@ -198,7 +335,7 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
                 ${canLaunchLocal && !activeHit?.authRequired && !engineStarting && html`<button type="button" class="dep-btn dep-btn-sm dep-btn-primary" data-act="start-engine" ${navBusy || dlBusy ? 'disabled' : ''}>Start Story AI now</button>`}
                 ${hw && html`<span class="dep-muted dep-text-xs">${platformSummary(hw)} · ${rec.tierLabel}</span>`}
             </div>
-        </div>
+        </div>`}
 
         <div data-download-banner="1">${renderDownloadBanner(download)}</div>
         <div data-engine-banner="1">${renderEngineLaunchBanner(engineLaunch)}</div>
@@ -219,14 +356,14 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
             </div>
         </div>`}
 
-        ${!isOpenAi && (hasLocalStoryReady
+        ${showLocalSection && !isOpenAi && (hasLocalStoryReady
             ? html`<details class="dep-studio-box">
                 <summary>Download another story model (optional)</summary>
                 <div class="dep-studio-inner">${starterModelsBlock}</div>
             </details>`
             : starterModelsBlock)}
 
-        ${isOpenAi && shownModels.length > 0 && html`<div class="dep-setup-block">
+        ${showLocalSection && isOpenAi && shownModels.length > 0 && html`<div class="dep-setup-block">
             <div class="dep-setup-label">Recommended models for ${storyDraft.preset === 'ollama' ? 'Ollama' : 'your AI app'}</div>
             <div class="dep-setup-models">
                 ${shownModels.map(m => html`<div class="dep-card dep-card-compact">
@@ -242,7 +379,7 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
             </div>
         </div>`}
 
-        <details class="dep-studio-box" id="hsStoryAdv" ${storyDraft.advancedOpen ? 'open' : ''}>
+        ${showLocalSection && html`<details class="dep-studio-box" id="hsStoryAdv" ${storyDraft.advancedOpen ? 'open' : ''}>
             <summary>Advanced engine &amp; connection settings (Ollama, LM Studio, custom folders)</summary>
             <div class="dep-studio-inner">
                 <div class="dep-setup-label">Local AI engine</div>
@@ -280,7 +417,7 @@ export function renderStoryStep({ data, storyDraft, download, engineLaunch, stor
                     <button type="button" class="dep-btn dep-btn-sm" data-act="probe-story" ${navBusy ? 'disabled' : ''}>${busyAction === 'probe-story' ? 'Testing…' : 'Test connection'}</button>
                 </div>
             </div>
-        </details>
+        </details>`}
 
         <div data-setup-msg="1" role="status" aria-live="polite">${renderSetupMsg(storyMsg)}</div>
 
@@ -296,6 +433,16 @@ export function renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg, 
     const tts = data?.tts || {};
     const detected = Array.isArray(tts.detected) ? tts.detected : [];
     const mlx = tts.mlx || {};
+    const appleHelpers = tts.appleHelpers || {};
+    const foundAppleHelpers = [appleHelpers.cast && 'voice-cast', appleHelpers.tone && 'voice-tone'].filter(Boolean);
+    const appleModelsToggle = apple ? html`
+        <label class="dep-toggle-row">
+            <span>Use Apple FoundationModels helpers for speaker casting &amp; tone (macOS 26+ only, off by default — your local Story AI handles speaker casting across all systems without Apple content refusals)</span>
+            <input id="hsTtsAppleModels" type="checkbox" ${voiceDraft.appleModels ? 'checked' : ''} />
+        </label>
+        <div class="dep-muted dep-text-2xs">${foundAppleHelpers.length
+            ? `Optional macOS helpers found in your tts/ folder: ${foundAppleHelpers.join(', ')}.`
+            : 'Optional Swift helpers (voice-cast / voice-tone) were not found in your tts/ folder.'}</div>` : '';
     const isWin = hw?.platform === 'win32';
     const navBusy = Boolean(busyAction && busyAction !== 'preview-voice');
     const previewLoading = busyAction === 'preview-voice' && !previewingVoice;
@@ -414,6 +561,7 @@ export function renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg, 
                         <label for="hsTtsVoice">Custom voice ID</label>
                         <input id="hsTtsVoice" class="dep-input dep-mono" value="${voiceDraft.defaultVoice}" placeholder="af_heart" />
                     </div>
+                    ${appleModelsToggle}
                 </div>
             </details>
         </div>`}
@@ -432,6 +580,12 @@ export function renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg, 
                 </div>
                 <div class="dep-muted dep-text-xs">Place Qwen3-TTS VoiceDesign in <code>tts/model/</code> and Base in <code>tts/base/</code>, then click <strong>Rescan</strong> and <strong>Save &amp; Enable</strong>.</div>
             </div>
+            <details class="dep-studio-box dep-mt-sm" id="hsVoiceAdv" ${voiceDraft.advancedOpen ? 'open' : ''}>
+                <summary>Advanced voice casting &amp; Apple Intelligence (optional)</summary>
+                <div class="dep-studio-inner">
+                    ${appleModelsToggle}
+                </div>
+            </details>
         </div>`}
 
         <div data-setup-msg="1" role="status" aria-live="polite">${renderSetupMsg(voiceMsg)}</div>
@@ -659,23 +813,29 @@ export function renderDoneStep({ data, storyDraft, voiceDraft, dirty, engineLaun
     const nameNote = unsavedName
         ? `Playing as ${savedName} (unsaved name "${storyDraft.playerName}" in Step 1)`
         : `Playing as ${savedName}`;
-    const canStartHere = data?.current?.backend !== 'openai-compat'
+    const canStartHere = data?.current?.backend === 'koboldcpp'
         && !data?.current?.connected
         && data?.localFiles?.kcppBinaryFound
         && (data?.localFiles?.ggufCount || 0) > 0
         && engineLaunch?.state !== 'starting';
+    const isApiOnlyDone = data?.current?.backend === 'none' && Boolean(data?.api?.enabled);
+    const isHybridDone = data?.current?.backend !== 'none' && Boolean(data?.api?.enabled);
     const rows = [
         {
             id: 'story',
             name: 'Story AI',
             badge: stepBadge('story'),
-            detail: data?.current?.connected
-                ? `${nameNote} · Connected`
-                : (engineLaunch?.state === 'starting'
-                    ? `${nameNote} · Starting KoboldCpp (${engineLaunch.stage || 'loading model'})…`
-                    : (data?.localFiles?.kcppBinaryFound && data?.localFiles?.ggufCount > 0
-                        ? `${nameNote} · Installed (click Start Story AI below or use your Desktop icon).`
-                        : `${nameNote} · Start your local AI engine whenever you’re ready.`)),
+            detail: isApiOnlyDone
+                ? `${nameNote} · Remote API (${data.api.provider}: ${data.api.model || 'model unset'})`
+                : (data?.current?.connected
+                    ? `${nameNote} · Connected${isHybridDone ? ` + Remote API (${data.api.provider})` : ''}`
+                    : (isHybridDone && data.api?.model
+                        ? `${nameNote} · Remote API ready (${data.api.provider}: ${data.api.model}; local engine stopped)`
+                        : (engineLaunch?.state === 'starting'
+                            ? `${nameNote} · Starting KoboldCpp (${engineLaunch.stage || 'loading model'})…`
+                            : (data?.localFiles?.kcppBinaryFound && data?.localFiles?.ggufCount > 0
+                                ? `${nameNote} · Installed (click Start Story AI below or use your Desktop icon).`
+                                : `${nameNote} · Start your local AI engine whenever you’re ready.`)))),
         },
         {
             id: 'voices',

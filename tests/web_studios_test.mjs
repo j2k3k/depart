@@ -1564,6 +1564,7 @@ test('Missing voice/painter setup offers and unified /help graphical setup walkt
     assert.match(winRoot.innerHTML, /Hear sample/);
     assert.match(winRoot.innerHTML, /Skip for now/);
     assert.ok(winRoot.innerHTML.indexOf('id="hsTtsVoicePick"') < winRoot.innerHTML.indexOf('id="hsVoiceAdv"'), 'Voice dropdown stays outside Advanced');
+    assert.equal(winRoot.innerHTML.includes('id="hsTtsAppleModels"'), false, 'Windows Read Aloud setup must not show macOS-only Apple FoundationModels toggle');
 
     await winRoot.click('[data-act]', 'preview-voice');
     assert.equal(previewCalls.length, 1);
@@ -1577,6 +1578,7 @@ test('Missing voice/painter setup offers and unified /help graphical setup walkt
     await winRoot.click('[data-act]', 'save-voices');
     assert.equal(applyCalls.length, 1);
     assert.equal(applyCalls[0].endpoint, 'http://127.0.0.1:8880');
+    assert.equal(applyCalls[0].appleModels, undefined, 'Windows save-voices must not send appleModels');
     assert.match(winRoot.innerHTML, /3\. Scene Painting/, 'saving Read Aloud advances to Scene Painting step');
     assert.match(winRoot.innerHTML, /Stable Diffusion WebUI Forge/);
     assert.match(winRoot.innerHTML, /id="hsPaintUnload" type="checkbox" checked/, 'Forge with KoboldCpp defaults to temporarily unloading LLM while painting');
@@ -1592,6 +1594,39 @@ test('Missing voice/painter setup offers and unified /help graphical setup walkt
     assert.match(winRoot.innerHTML, /5\. You’re ready to play/);
     assert.match(winRoot.innerHTML, /Skipped/, 'summary reflects skipped optional steps');
     wizard.destroy();
+
+    // Apple Silicon Read Aloud setup shows opt-in Apple FoundationModels checkbox (off by default) inside Advanced
+    const macApplyCalls = [];
+    const macRoot = makeFakeRoot();
+    const macWiz = mountHelpSetup(macRoot, {
+        initialStep: 'voices',
+        api: {
+            setAccountHandle: () => {},
+            ping: async () => ({ version: '0.1.0', user: { handle: 'admin', isAdmin: true } }),
+            status: async () => ({
+                ok: true,
+                detected: [],
+                presets: [{ id: 'koboldcpp', label: 'KoboldCpp', backend: 'koboldcpp', host: '127.0.0.1', port: 5011, recommended: true }],
+                hardware: { platform: 'darwin', arch: 'arm64', totalMemoryGB: 64 },
+                current: { backend: 'koboldcpp', host: '127.0.0.1', port: 5011, model: '', modelsDir: './models', playerName: 'Traveler', connected: true },
+                localFiles: { kcppBinaryFound: true, ggufCount: 1, ggufNames: ['Glistening-Gem'] },
+                optional: { ttsBackend: 'mlx', ttsReady: true, painterProvider: 'none', painterReady: false },
+                tts: { backend: 'mlx', endpoint: '', model: 'tts-1', defaultVoice: 'alloy', appleModels: false, appleHelpers: { cast: true, tone: true }, ready: true, mlx: { venvReady: true, voiceDesignReady: true, baseReady: true }, detected: [] },
+                painter: { provider: 'none', endpoint: '', remoteModel: '', unloadLlm: false, ready: false, mfluxReady: false, detected: [] },
+                gate: { enabled: false, port: 8001, tailscaleServe: false },
+            }),
+            downloadStatus: async () => ({ ok: true, download: { state: 'idle' } }),
+            applyAddon: async (p) => { macApplyCalls.push(p); return { ok: true, tts: { ready: true, appleModels: Boolean(p.appleModels) } }; },
+        },
+    });
+    await new Promise(r => setTimeout(r, 25));
+    assert.ok(macRoot.innerHTML.includes('id="hsTtsAppleModels"'), 'Apple Silicon Read Aloud setup exposes opt-in Apple FoundationModels checkbox');
+    assert.equal(/id="hsTtsAppleModels"[^>]*checked/.test(macRoot.innerHTML), false, 'Apple FoundationModels checkbox must be unchecked by default');
+    assert.match(macRoot.innerHTML, /voice-cast, voice-tone/);
+    await macRoot.click('[data-act]', 'save-voices');
+    assert.equal(macApplyCalls.length, 1);
+    assert.equal(macApplyCalls[0].appleModels, false, 'Apple Silicon save-voices sends appleModels: false by default');
+    macWiz.destroy();
 
     // Non-admin member on /help sees friendly read-only banner instead of host setup controls
     const memberRoot = makeFakeRoot();

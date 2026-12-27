@@ -126,8 +126,9 @@ function tagged(match) {
     if (!match) return null;
     const [, you, beforeSpk, afterRole, named, beforeRole, afterSpk, introduced] = match;
     const matchedRole = afterRole || beforeRole;
-    const speaker = you ? PLAYER : usable(beforeSpk || named || afterSpk || introduced) || matchedRole?.toLowerCase().replace(/^(?:the|an?) /, '');
-    return speaker && { speaker, cue: match[0] };
+    const direct = you ? PLAYER : usable(beforeSpk || named || afterSpk || introduced);
+    const speaker = direct || matchedRole?.toLowerCase().replace(/^(?:the|an?) /, '');
+    return speaker && { speaker, cue: match[0], role: !direct && !!matchedRole };
 }
 
 function deliveryFor(words, cue) {
@@ -231,12 +232,13 @@ export function parsePassage(text, worldRules = null) {
     const parser = compileRoleParser(worldRules);
     const spans = [];
     let paragraph = 0;
-    const add = (value, dialogue = false, speaker = '', cue = '', action = false) => {
+    const add = (value, dialogue = false, speaker = '', cue = '', action = false, role = false) => {
         const clean = value.trim();
         if (!clean || !/[\p{L}\p{N}]/u.test(clean)) return;
         const style = dialogue && deliveryFor(clean, cue);
         spans.push({
             text: clean, dialogue, paragraph, label: usable(speaker), action,
+            ...(role && { role: true }),
             ...(style === 'normal' ? { neutral: true } : style === 'urgent' ? { urgent: true } : style && { style }),
         });
     };
@@ -266,7 +268,7 @@ export function parsePassage(text, worldRules = null) {
             cursor = m.index + m[0].length;
             const owner = gaps[i + 1][0] || gaps[i][1];
             const cue = owner?.cue ?? pronounTag.exec(line.slice(cursor, matches[i + 1]?.index))?.[0];
-            add(m[1], true, owner?.speaker, cue, !!owner?.action);
+            add(m[1], true, owner?.speaker, cue, !!owner?.action, !!owner?.role);
         }
         add(line.slice(cursor));
     }
@@ -274,7 +276,7 @@ export function parsePassage(text, worldRules = null) {
 }
 
 export function literalSpans(parts) {
-    return parts.map(({ label: lbl, action: _action, ...part }) => ({ ...part, speaker: lbl }));
+    return parts.map(({ label: lbl, action: _action, role: _role, ...part }) => ({ ...part, speaker: lbl }));
 }
 
 export function splitSpeech(text, worldRules = null) {
@@ -465,7 +467,8 @@ const subjectOf = text => usable(subjectName.exec(text)?.[1]?.replace(/[’']s$/
 
 function addresses(words, speaker, known) {
     return (known?.labels?.(speaker) ?? [speaker]).some(lbl => {
-        return new RegExp('(?:^|[.!?…] +|, +)' + escapeRegex(lbl) + '(?:[,!?:…]|[.]?$)', 'iu').test(words);
+        const esc = escapeRegex(lbl);
+        return new RegExp('(?:^|[.!?…] +|, +)' + esc + '(?:[,!?:]|…(?! +' + esc + '\\b)|[.]?$)', 'iu').test(words);
     });
 }
 const sameActor = (known, a, b) => a === b || !!known.same?.(a, b);
@@ -473,20 +476,50 @@ const pronouns = { he: /^(?:he|his)$/, she: /^(?:she|her)$/, they: /^(?:they|the
 const subjectChange = /\b(?:another|someone|stranger|sister|brother|mother|father|friend|companion|girl|boy|woman|man|maid|meanwhile|elsewhere|later that|the next (?:day|morning|night)|hours? later|turns? to face)\b/i;
 const descriptionStart = /^(?:Their|Your|With|Across|Beside|Near|Past|Through|Although|Below|By|Above|Only|Into|Despite|Even|Each|Every|Behind|Under|Some|Against|Around|Upon|Like|Along|Over|Between|Beneath|Beyond|To|For|Before|After|Once|Both|All|Neither|Just|One|Where|Yet|Perhaps|Without)\b/;
 const personalAction = /^(?:adjusts?|adjusted|checks?|checked|closes?|closed|folds?|folded|unfolds?|unfolded|holds?|held|lifts?|lifted|lowers?|lowered|opens?|opened|pulls?|pulled|raises?|raised|reaches?|reached|shakes?|shook|takes?|took|turns?|turned|tucks?|tucked|wraps?|wrapped)\b.{0,60}\b(?:his|her|their)\s+\p{L}/iu;
-const personalFeature = /^(?:eyes|face|expression|voice|lips|gaze|smile|brows?|tone)\b/i;
+const personalFeature = /^(?:eyes|face|expression|voice|lips|gaze|smile|brows?|tone|ears?|hands?|fingers?|shoulders?|head|chin|jaw|chest|mouth|throat|breath)\b/i;
+const personVerb = /^(?:watches?|watched|stares?|stared|looks?|looked|glances?|glanced|smiles?|smiled|grins?|grinned|frowns?|frowned|scowls?|scowled|chuckles?|chuckled|laughs?|laughed|sighs?|sighed|nods?|nodded|blinks?|blinked|shrugs?|shrugged|leans?|leaned|stands?|stood|sits?|sat|steps?|stepped|walks?|walked|enters?|entered|approaches?|approached|pauses?|paused|waits?|waited|freezes?|froze|flinches?|flinched|trembles?|trembled|listens?|listened|replies|replied|answers?|answered|speaks?|spoke|says?|said|asks?|asked|whispers?|whispered|mutters?|muttered|snaps?|snapped|snarls?|snarled|murmurs?|murmured|calls?|called|shouts?|shouted|screams?|screamed|sobs?|sobbed|weeps?|wept|groans?|groaned|gasps?|gasped|winces?|winced)\b/i;
+const nonPersonSubject = /^(?:Silence|Darkness|Light|Shadow|Shadows|Rain|Wind|Snow|Fire|Smoke|Water|Blood|Time|Fear|Dread|Terror|Relief|Anger|Grief|Pain|Warmth|Cold|Morning|Afternoon|Evening|Night|Midnight|Dawn|Dusk|Winter|Autumn|Spring|Summer|Nothing|Everything|Something|Everyone|Anyone|Someone|Nobody|Outside|Inside|Upstairs|Downstairs)\b/;
+const selfIntroFull = new RegExp('\\b(?:I am|I[’\']m|my name is|call me) +(' + word + ' +' + word + ')\\b', 'gu');
+const selfIntroNamed = new RegExp('\\b(?:my name is|call me) +(' + word + ')\\b', 'giu');
+
+function extractSelfIntros(text) {
+    const out = [];
+    for (const re of [selfIntroFull, selfIntroNamed]) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const candidate = usable(m[1]);
+            if (candidate && !descriptionStart.test(candidate) && !nonPersonSubject.test(candidate)) {
+                out.push(candidate);
+            }
+        }
+    }
+    return out;
+}
 
 function passageRoster(spans, rows, defaults) {
     const names = new Set(defaults);
     for (const s of spans) {
         if (s.speaker && s.speaker !== PLAYER) names.add(s.speaker);
-        if (s.dialogue || s.reaction) continue;
-        for (const sentence of s.text.split(/(?<=[.!?])\s+/u)) {
+        if (s.dialogue) {
+            for (const intro of extractSelfIntros(s.text)) names.add(intro);
+            continue;
+        }
+        if (s.reaction) continue;
+        const sentences = s.text.split(/(?<=[.!?])\s+/u);
+        for (let si = 0; si < sentences.length; si++) {
+            const sentence = sentences[si];
             const match = subjectName.exec(sentence);
             if (!match || descriptionStart.test(sentence)) continue;
             const actor = subjectOf(sentence);
-            if (!actor) continue;
+            if (!actor || nonPersonSubject.test(actor)) continue;
             const action = sentence.slice(match[0].length);
-            if (personalAction.test(action) || (/[’']s$/u.test(match[1]) && personalFeature.test(action))) names.add(actor);
+            const nextStartsPersonalPronoun = si + 1 < sentences.length && /^(?:He|She|They)\s+\p{Ll}/u.test(sentences[si + 1]);
+            if (personalAction.test(action)
+                || (/[’']s$/u.test(match[1]) && personalFeature.test(action))
+                || (!/[’']s$/u.test(match[1]) && (personVerb.test(action) || nextStartsPersonalPronoun))) {
+                names.add(actor);
+            }
         }
     }
     return speakerRoster(rows, names);
@@ -664,8 +697,9 @@ function castingCue(line, spans, names, known) {
     const addressed = [];
     for (const n of names) {
         if (n !== 'You' && addresses(line.text, n, known)) addressed.push(n);
-        const subject = new RegExp('^(?:[ ,—-]*)' + escapeRegex(n) + ' +\\p{Ll}', 'u');
-        if (group.some(s => !s.dialogue && subject.test(s.text))) actors.add(n);
+        const subject = new RegExp('^(?:[ ,—-]*)' + escapeRegex(n) + '(?:[’\']s)? +\\p{Ll}', 'u');
+        const coord = new RegExp('^(?:[ ,—-]*)' + escapeRegex(n) + ' +(?:and|or) +\\p{Lu}', 'u');
+        if (group.some(s => !s.dialogue && subject.test(s.text) && !coord.test(s.text))) actors.add(n);
     }
     const actor = actors.size === 1 && !group.some(s => s.dialogue && s.speaker) ? [...actors][0] : undefined;
     const i = spans.indexOf(line), prevSpan = spans[i - 1], nextSpan = spans[i + 1];
@@ -760,6 +794,150 @@ function establishedPronounFor(spans, quoteIdx, speaker, known) {
     return '';
 }
 
+const otherSpeechAct = new RegExp('\\b' + name + ' +(?:says?|said|asks?|asked|whispers?|whispered|shouts?|shouted|yells?|yelled|calls?|called|mutters?|muttered|murmurs?|murmured|replies|replied|answers?|answered|snaps?|snapped|screams?|screamed|cries|cried|interrupts?|interrupted|speaks?|spoke|cuts? in|chimes? in)\\b', 'gu');
+const maleEpithet = /\b(?:male|boy|man|gentleman|lad|father|brother|king|prince|lord|sir|master|butler)\b/i;
+const femaleEpithet = /\b(?:female|girl|woman|lady|maid|mother|sister|queen|princess|mistress|madam)\b/i;
+
+function resolveRoleEpithets(spans, parts, rows, known, parser = DEFAULT_ROLE_PARSER) {
+    for (let i = 1; i < spans.length; i++) {
+        const line = spans[i], lead = spans[i - 1];
+        if (!line.dialogue || !line.speaker || !parts[i]?.role) continue;
+        if (lead.dialogue || lead.reaction || lead.paragraph !== line.paragraph) continue;
+        // Keep the role label if a character card explicitly uses it.
+        if (resolveSpeaker({ kind: 'dialogue', confirmed: true, speaker: line.speaker }, rows)?.card) continue;
+        const sentences = lead.text.split(/(?<=[.!?])\s+/u).map(s => s.trim()).filter(Boolean);
+        if (!sentences.length) continue;
+        // Walk back from the final sentence of the lead-in to find its unambiguous named character subject.
+        let actor = '', pronoun = '', ok = true;
+        const seenConjSubs = [];
+        for (let si = sentences.length - 1; si >= 0; si--) {
+            const sent = sentences[si];
+            if (viewpoint.test(sent)) { ok = false; break; }
+            if (si === sentences.length - 1 && /,\s*who\b/i.test(sent)) { ok = false; break; }
+            const conj = clauseConjCap.exec(sent);
+            if (conj) {
+                const afterConj = sent.slice(conj.index).replace(/^\S+\s+/, '');
+                const conjSub = subjectOf(afterConj);
+                if (!conjSub) { ok = false; break; }
+                seenConjSubs.push(conjSub);
+            }
+            const cues = (sent.toLowerCase().match(/\b(?:he|his|she|her|they|their)\b/g) || [])
+                .map(c => ({ his: 'he', her: 'she', their: 'they' }[c] || c));
+            if (cues.length && cues.every(c => c === cues[0])) {
+                if (pronoun && pronoun !== cues[0]) { ok = false; break; }
+                pronoun = cues[0];
+            }
+            const sub = subjectOf(sent);
+            if (sub && known.has(sub)) {
+                if (new RegExp('^[ ,—-]*' + escapeRegex(sub) + ' +(?:and|or|with) +\\p{Lu}', 'u').test(sent)) { ok = false; break; }
+                if (seenConjSubs.some(cs => !sameActor(known, cs, sub))) { ok = false; break; }
+                actor = sub;
+                break;
+            }
+            const leadPro = /^(He|His|She|Her|They|Their)\b/.exec(sent)?.[1]?.toLowerCase();
+            if (!leadPro) { ok = false; break; }
+            const norm = ({ his: 'he', her: 'she', their: 'they' }[leadPro] || leadPro);
+            if (pronoun && pronoun !== norm) { ok = false; break; }
+            pronoun = norm;
+        }
+        if (!ok || !actor || addresses(line.text, actor, known)) continue;
+        // Guard against gender conflict between role epithet and narration pronouns.
+        const roleLabel = line.speaker;
+        const effPronoun = pronoun || establishedPronounFor(spans, i, actor, known);
+        if (maleEpithet.test(roleLabel) && effPronoun === 'she') continue;
+        if (femaleEpithet.test(roleLabel) && effPronoun === 'he') continue;
+        line.speaker = actor;
+        // Carry promotion to any immediately following unattributed quote linked by the same role tag.
+        const gap = spans[i + 1], next = spans[i + 2];
+        if (next?.dialogue && !next.speaker && next.paragraph === line.paragraph
+            && gap && !gap.dialogue && !gap.reaction && gap.text.length <= 180) {
+            const tag = parser.after.exec(gap.text);
+            if (tag && tagged(tag)?.speaker === roleLabel) {
+                const rest = gap.text.slice(tag[0].length);
+                if (/^(?: out)?(?:, [^.!?]*)?[.!?]$/u.test(rest) && !/\p{Lu}|\b(?:he|she|they|you|I)\b/u.test(rest)) {
+                    next.speaker = actor;
+                }
+            }
+        }
+    }
+}
+
+function identifyActionBeatSpeakers(spans, known, parser = DEFAULT_ROLE_PARSER) {
+    for (let start = 0, end; start < spans.length; start = end) {
+        end = start + 1;
+        while (end < spans.length && spans[end].paragraph === spans[start].paragraph) end++;
+        const group = spans.slice(start, end);
+        const lead = group[0], line = group[1];
+        if (!lead || !line || lead.dialogue || lead.reaction || !line.dialogue || line.speaker) continue;
+        if (lead.text.length > 600 || handoff.test(lead.text) || subjectChange.test(lead.text)) continue;
+        const sentences = lead.text.split(/(?<=[.!?])\s+/u).map(s => s.trim()).filter(Boolean);
+        if (!sentences.length || sentences.length > 4) continue;
+        const s0 = sentences[0];
+        if (viewpoint.test(s0) || descriptionStart.test(s0)) continue;
+        const actor = subjectOf(s0);
+        if (!actor || !known.has(actor)) continue;
+        if (new RegExp('^[ ,—-]*' + escapeRegex(actor) + ' +(?:and|or|with) +\\p{Lu}', 'u').test(s0)) continue;
+
+        let pronoun = '';
+        let ok = true;
+        for (let si = 0; si < sentences.length; si++) {
+            const sent = sentences[si];
+            if (viewpoint.test(sent)) { ok = false; break; }
+            if (si === sentences.length - 1 && /,\s*who\b/i.test(sent)) { ok = false; break; }
+            for (const m of sent.matchAll(otherSpeechAct)) {
+                const who = usable(m[1]);
+                if (who && !sameActor(known, who, actor)) { ok = false; break; }
+            }
+            if (!ok) break;
+            const conj = clauseConjCap.exec(sent);
+            if (conj) {
+                const afterConj = sent.slice(conj.index).replace(/^\S+\s+/, '');
+                const conjSub = subjectOf(afterConj);
+                if (!conjSub || !sameActor(known, conjSub, actor)) { ok = false; break; }
+            }
+            const sub = subjectOf(sent);
+            const subMatches = Boolean(sub && sameActor(known, sub, actor));
+            const leadPro = /^(He|His|She|Her|They|Their)\b/.exec(sent)?.[1]?.toLowerCase();
+            const normPro = leadPro ? ({ his: 'he', her: 'she', their: 'they' }[leadPro] || leadPro) : '';
+            if (si > 0) {
+                if (!subMatches) {
+                    if (!normPro || (pronoun && pronoun !== normPro)) { ok = false; break; }
+                    pronoun = normPro;
+                }
+            }
+            const cues = (sent.toLowerCase().match(/\b(?:he|his|she|her|they|their)\b/g) || [])
+                .map(c => ({ his: 'he', her: 'she', their: 'they' }[c] || c));
+            if (cues.length) {
+                if (cues.some(c => c !== cues[0]) || (pronoun && pronoun !== cues[0])) { ok = false; break; }
+                pronoun = cues[0];
+            }
+        }
+        if (!ok || addresses(line.text, actor, known)) continue;
+        if (pronoun) {
+            const established = establishedPronounFor(spans, start + 1, actor, known);
+            if (established && established !== pronoun) continue;
+        }
+        const tail = group[2];
+        if (tail && !tail.dialogue && !tail.reaction) {
+            const pTag = pronounTag.exec(tail.text);
+            if (pTag && pronoun && pTag[1].toLowerCase() !== pronoun) continue;
+            const explicitAfter = tagged(parser.after.exec(tail.text));
+            if (explicitAfter && !sameActor(known, explicitAfter.speaker, actor)) continue;
+        }
+        line.speaker = actor;
+        for (let j = 3; j < group.length; j += 2) {
+            const nextLine = group[j];
+            if (!nextLine?.dialogue || nextLine.speaker) break;
+            const carried = sameParagraphPronounContinuation(spans, nextLine, known, false, parser);
+            if (carried && sameActor(known, carried, actor)) nextLine.speaker = actor;
+            else break;
+        }
+    }
+}
+
+const strongBridge = (text) => speechLeadComma.test(text) || pronounTag.test(text) || voiceBeat.test(text)
+    || /,\s+(?:his|her|their)\s+(?:voice|tone|whisper)\b/i.test(text);
+
 function sameParagraphPronounContinuation(spans, line, known, vocativeRejected = false, parser = DEFAULT_ROLE_PARSER) {
     const i = spans.indexOf(line);
     const first = spans[i - 2], gap = spans[i - 1], tail = spans[i + 1];
@@ -816,12 +994,11 @@ function sameParagraphPronounContinuation(spans, line, known, vocativeRejected =
         if (tailTag && tailTag[1].toLowerCase() !== pronoun) return;
     }
 
-    const strongBridge = speechLeadComma.test(gap.text) || pronounTag.test(gap.text) || voiceBeat.test(gap.text);
-    if (!strongBridge && !vocativeRejected) return;
+    if (!strongBridge(gap.text) && !vocativeRejected) return;
     return first.speaker;
 }
 
-async function attribute(spans, rows, infer, { player = false, defaults = [], previous = '', active = [], parser = DEFAULT_ROLE_PARSER } = {}) {
+async function attribute(spans, rows, infer, { player = false, defaults = [], previous = '', active = [], parser = DEFAULT_ROLE_PARSER, roleFallbacks = new Map() } = {}) {
     continueSpeaker(spans, parser);
     const unsure = spans.filter(s => s.dialogue && !s.speaker);
     if (!unsure.length || unsure.length > 20) return;
@@ -830,20 +1007,23 @@ async function attribute(spans, rows, infer, { player = false, defaults = [], pr
         if (n && n !== PLAYER && usable(n) && n.length <= 100 && names.size < 32) names.add(n);
     }
     const paragraphs = [], questions = [];
-    let paragraph;
+    let paragraph, lastDialogueParagraph = -1;
     for (const span of spans) {
         if (!paragraphs.length || paragraph !== span.paragraph) paragraphs.push([]);
         paragraph = span.paragraph;
         let text = span.text;
         if (span.dialogue) {
+            lastDialogueParagraph = paragraphs.length - 1;
             candidate(span.speaker);
+            for (const intro of extractSelfIntros(span.text)) candidate(intro);
             const lbl = span.speaker === PLAYER ? 'You' : span.speaker;
             if (!lbl) questions.push((questions.length + 1) + ': ' + text.slice(0, 150));
             text = (lbl ? lbl + ': ' : '[' + questions.length + ']') + '“' + text + '”';
         }
         paragraphs.at(-1).push(text);
     }
-    const passage = paragraphs.map(parts => parts.join(' '));
+    const trimmed = lastDialogueParagraph >= 0 ? paragraphs.slice(0, lastDialogueParagraph + 1) : paragraphs;
+    const passage = trimmed.map(parts => parts.join(' '));
     const prose = previous + '\n' + passage.join('\n');
     if (prose.length > 7500) return;
     const mentions = new Set();
@@ -870,12 +1050,18 @@ async function attribute(spans, rows, infer, { player = false, defaults = [], pr
     for (const match of previous.matchAll(/^(\p{Lu}[\p{L}'’ -]{0,99}): /gmu)) candidate(match[1]);
     for (const s of spans) {
         if (s.dialogue) continue;
-        const actor = subjectOf(s.text);
-        if (actor && known.has(actor)) candidate(actor);
+        for (const sent of s.text.split(/(?<=[.!?])\s+/u)) {
+            const actor = subjectOf(sent);
+            if (actor && known.has(actor)) candidate(actor);
+        }
     }
     if (!names.size && !(player && spans.some(s => s.speaker === PLAYER || (!s.dialogue && /\byou\b/i.test(s.text))))) return;
     if (player) names.add('You');
-    const cues = unsure.map(s => castingCue(s, spans, names, known));
+    const cues = unsure.map(s => {
+        const cue = castingCue(s, spans, names, known);
+        const epithet = roleFallbacks.get(s);
+        return epithet ? { ...cue, epithet } : cue;
+    });
     const answers = await infer({
         candidates: [...names], previous, paragraphs: passage,
         questions: questions.map((quote, i) => ({ quote, ...cues[i] })),
@@ -913,10 +1099,20 @@ export function startAttribution(parts, { rows, defaults, thirdPersonSpeakers = 
     const active = scene?.active || [];
     const roster = [...defaults, ...thirdPersonSpeakers.keys(), ...active];
     const known = passageRoster(spans, rows, roster);
-    const votes = new Map(), sources = new Map();
+    const initialRoles = new Map();
+    for (const [i, s] of spans.entries()) {
+        if (s.dialogue && parts[i]?.role && s.speaker) initialRoles.set(s, s.speaker);
+    }
+    resolveRoleEpithets(spans, parts, rows, known, parser);
+    const votes = new Map(), sources = new Map(), roleFallbacks = new Map();
     for (const [i, s] of spans.entries()) {
         if (!s.dialogue) continue;
         if (parts[i].action && s.speaker && addresses(s.text, s.speaker, known)) s.speaker = '';
+        const origRole = initialRoles.get(s);
+        if (origRole && s.speaker === origRole
+            && !resolveSpeaker({ kind: 'dialogue', confirmed: true, speaker: s.speaker }, rows)?.card) {
+            roleFallbacks.set(s, s.speaker);
+        }
         if (s.speaker) sources.set(s, parts[i].action ? 'action' : 'explicit');
         else votes.set(i, []);
     }
@@ -930,6 +1126,7 @@ export function startAttribution(parts, { rows, defaults, thirdPersonSpeakers = 
     if (votes.size) {
         propose('self', copy => identifyThirdPersonSpeakers(copy, thirdPersonSpeakers));
         propose('pronoun', copy => identifyPronounSpeakers(copy, known));
+        propose('action', copy => identifyActionBeatSpeakers(copy, known, parser));
         propose('continuation', copy => continueSpeaker(copy, parser));
         propose('paragraph', copy => linkSpeech(copy, known, undefined, parser));
         if (prior && !spans.some(s => !s.dialogue && sceneBreak.test(s.text))) {
@@ -951,9 +1148,16 @@ export function startAttribution(parts, { rows, defaults, thirdPersonSpeakers = 
             if (addresses(line.text, first.speaker, known)) continue;
             line.speaker = first.speaker;
             sources.set(line, first.source);
+            if ([...roleFallbacks.entries()].some(([rs, role]) => rs.paragraph === line.paragraph && sameActor(known, first.speaker, role))) {
+                roleFallbacks.set(line, first.speaker);
+            }
         }
     }
-    const unresolved = () => spans.some(s => s.dialogue && !s.speaker);
+    const hasNamedCandidates = () => roster.some(n => usable(n))
+        || rows.some(r => r.entry && !r.entry.disable && r.entry.depart_type === 'character' && usable(r.entry.comment))
+        || spans.some(s => s.dialogue && s.speaker && s.speaker !== PLAYER && !roleFallbacks.has(s));
+    const needsRoleResolution = () => roleFallbacks.size > 0 && hasNamedCandidates();
+    const unresolved = () => spans.some(s => s.dialogue && !s.speaker) || needsRoleResolution();
     function decisions() {
         const names = new Set([...roster, ...spans.map(s => s.speaker)].filter(n => n && n !== PLAYER));
         return spans.filter(s => s.dialogue).map(s => {
@@ -963,7 +1167,31 @@ export function startAttribution(parts, { rows, defaults, thirdPersonSpeakers = 
         });
     }
     async function finish(infer, previous) {
-        if (unresolved()) await attribute(spans, rows, infer, { player, defaults: roster, previous, active, parser });
+        if (unresolved()) {
+            const clearedRoles = [];
+            if (needsRoleResolution()) {
+                for (const [s, role] of roleFallbacks) {
+                    if (s.speaker === role) {
+                        s.speaker = '';
+                        clearedRoles.push([s, role]);
+                    }
+                }
+            }
+            try {
+                await attribute(spans, rows, infer, { player, defaults: roster, previous, active, parser, roleFallbacks });
+            } finally {
+                let restored = false;
+                for (const [s, role] of clearedRoles) {
+                    if (!s.speaker) {
+                        s.speaker = role;
+                        restored = true;
+                    } else {
+                        sources.delete(s);
+                    }
+                }
+                if (restored) continueSpeaker(spans, parser);
+            }
+        }
         return decisions();
     }
     return { spans, unresolved, decisions, finish };

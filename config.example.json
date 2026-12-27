@@ -20,11 +20,26 @@
     "useMlock": false,
     "minFreeGB": 10
   },
+  "api": {
+    "enabled": false,
+    "provider": "openrouter",
+    "protocol": "openai-chat",
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "",
+    "helperModel": "",
+    "maxContext": 32768,
+    "storyRoute": "local",
+    "helperRoute": "local",
+    "remoteTries": "auto",
+    "privateHosts": []
+  },
   "tts": {
     "backend": "auto",
     "endpoint": "",
     "model": "tts-1",
     "defaultVoice": "alloy",
+    "appleModels": false,
     "root": "./tts",
     "presetsDir": ""
   },

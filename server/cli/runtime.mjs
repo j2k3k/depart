@@ -236,6 +236,7 @@ export async function runStart(argv) {
     const detach = flags.detach === true;
     const restart = flags.restart === true;
     const isOpenAiCompat = cfg.kcpp.backend === 'openai-compat';
+    const isNoLocalLlm = cfg.kcpp.backend === 'none';
 
     // 1. Fail-closed check: never launch over a running instance that has active Tries or turns.
     const appBaseUrl = loopbackUrl(cfg.host, cfg.port);
@@ -290,7 +291,11 @@ export async function runStart(argv) {
     let adminPassword = '';
     let apiPassword = cfg.kcpp.apiKey || '';
     let foregroundKcppProc = null;
-    if (!isOpenAiCompat) {
+    if (isNoLocalLlm) {
+        console.log(cfg.api?.enabled
+            ? `-- Running in Remote API mode (${cfg.api.provider}: ${cfg.api.model || 'model not set'}). Skipping local LLM launch.`
+            : '-- Local LLM backend is set to "none"; starting Depart UI/API without a local LLM.');
+    } else if (!isOpenAiCompat) {
         safeMkdirSync(cfg.kcpp.adminDir, { mode: 0o700 });
         adminPassword = readOrCreateSecret(cfg.kcpp.adminPasswordFile);
         if (!apiPassword) apiPassword = readOrCreateSecret(cfg.kcpp.passwordFile);

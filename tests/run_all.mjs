@@ -44,6 +44,8 @@ if (!e2eOnly) {
     tasks.push(runStepAsync('static AST lint (syntax + no-undef + no-unused-vars + imports)', [path.join(TESTS, 'lint.mjs')]));
     const unitSuites = [
         'platform_config_test.mjs',
+        'remote_api_test.mjs',
+        'llm_router_test.mjs',
         'updater_test.mjs',
         'prompt_parity_test.mjs',
         'story_cards_test.mjs',

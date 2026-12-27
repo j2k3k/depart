@@ -282,6 +282,8 @@ export function createTools({
         state.plotSetupOpen = false;
         state.plotDraft = null;
         state.aiRulesDraft = null;
+        state.remoteModelsCatalog = null;
+        state.remoteModelsCatalogKey = '';
         resetCardEdit();
         store.state.ui.toolsOpen = false;
         store.state.ui.toolsTab = 'plot';

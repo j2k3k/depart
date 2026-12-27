@@ -59,7 +59,7 @@ export function createMemoryStore(limits = {}) {
 
     return {
         /** A new Try, or the same one again after the page reloads. */
-        create(user, { file, avatar, parent = '', book = '', character = '', isolated = false }) {
+        create(user, { file, avatar, parent = '', book = '', character = '', isolated = false, localOnly = false }) {
             const stories = of(user);
             const name = fileId(file);
             const key = storyKey(user, avatar, name);
@@ -73,6 +73,7 @@ export function createMemoryStore(limits = {}) {
             const story = {
                 id: randomBytes(8).toString('hex'),
                 isolated,
+                localOnly: Boolean(localOnly),
                 file: name,
                 avatar: String(avatar || ''),
                 parent,

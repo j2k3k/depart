@@ -217,7 +217,10 @@ export async function localInference(engine, scope, request, signal) {
     });
     if (!out.ok) return null;
     const cleaned = splitReasoning(out.rawText).text || out.rawText;
-    return JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    return JSON.parse(cleaned.slice(start, end + 1));
 }
 
 export const narrator = { ...newRecipe(voiceFields({}, 'middle-aged masculine low solemn measured northern English')), seed: 9125 };

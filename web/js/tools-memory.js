@@ -15,6 +15,14 @@ export function renderMemoryTab(ctx) {
     const busy = !!continuity?.memoryBusy;
     const rerender = () => renderMemoryTab(ctx);
 
+    const nCtx = Number(store.state.nCtx || 32768);
+    const isRemoteStory = Boolean(store.state.models?.routing?.apiEnabled && store.state.models.routing.storyRoute === 'api');
+    const presetTokensFor = (k, v) => {
+        if (k === 'full' && isRemoteStory && nCtx > 0) return nCtx;
+        if (isRemoteStory && nCtx > 0) return Math.min(v.tokens, nCtx);
+        return v.tokens;
+    };
+
     bodyEl.innerHTML = `
         <div class="dep-card">
             <div class="dep-card-row">
@@ -23,7 +31,7 @@ export function renderMemoryTab(ctx) {
             </div>
             <div class="dep-row-wrap">
                 ${Object.entries(WINDOW_PRESETS).map(([k, v]) => `
-                    <button type="button" class="dep-chip ${s.windowPreset === k ? 'is-active' : ''}" data-win="${k}">${v.label} (${Math.round(v.tokens / 1024)}k)</button>
+                    <button type="button" class="dep-chip ${s.windowPreset === k ? 'is-active' : ''}" data-win="${k}">${v.label} (${Math.round(presetTokensFor(k, v) / 1024)}k)</button>
                 `).join('')}
             </div>
         </div>
@@ -44,7 +52,7 @@ export function renderMemoryTab(ctx) {
         <div id="factsEditorSlot"></div>
 
         <label class="dep-toggle-row"><span>Memory system</span><input type="checkbox" data-set="memoryEnabled" ${s.memoryEnabled !== false ? 'checked' : ''} /></label>
-        <label class="dep-toggle-row"><span>Steady window (KV cache pinning)</span><input type="checkbox" data-set="steadyWindow" ${s.steadyWindow !== false ? 'checked' : ''} /></label>
+        <label class="dep-toggle-row"><span>Steady window (prompt cache pinning)</span><input type="checkbox" data-set="steadyWindow" ${s.steadyWindow !== false ? 'checked' : ''} /></label>
         <label class="dep-toggle-row"><span>4K extra story buffer (32k+ models)</span><input type="checkbox" data-set="storyBuffer" ${s.storyBuffer !== false ? 'checked' : ''} /></label>
         <label class="dep-toggle-row"><span>Place Story Cards near the scene</span><input type="checkbox" data-set="stableCards" ${s.stableCards !== false ? 'checked' : ''} /></label>
 
@@ -53,7 +61,7 @@ export function renderMemoryTab(ctx) {
             ${memories.length ? memories.slice(-12).reverse().map(m => `
                 <div style="padding:8px 0; border-top:1px solid var(--dep-border);">
                     <div class="dep-card-row">
-                        <span class="dep-muted dep-text-2xs">${m.title ? `<strong style="color:var(--dep-text);">${escapeHtml(m.title)}</strong> &middot; ` : ''}Passages ${(m.from ?? 0) + 1}–${(m.to ?? 0) + 1}${m.manual ? ' · edited' : ''}${m.dirty ? ' · outdated' : ''}</span>
+                        <span class="dep-muted dep-text-2xs">${m.title ? `<strong style="color:var(--dep-text);">${escapeHtml(m.title)}</strong> &middot; ` : ''}Passages ${(Number.isFinite(Number(m.from)) ? Math.trunc(Number(m.from)) : 0) + 1}–${(Number.isFinite(Number(m.to)) ? Math.trunc(Number(m.to)) : 0) + 1}${m.manual ? ' · edited' : ''}${m.dirty ? ' · outdated' : ''}</span>
                         <button type="button" class="dep-chip" data-edit-mem="${escapeHtml(m.id || '')}">Edit</button>
                     </div>
                     <div style="font-size:13px; margin-top:3px;">${escapeHtml(m.text || '(Empty)')}</div>

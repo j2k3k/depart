@@ -43,7 +43,8 @@ const RUNTIME_OPTION_KEYS = new Set([
     '_resolved', 'resolvedConfig', 'overrides',
     'shutdownToken', 'onShutdown', 'onRestart', 'userHandle', 'gateProxySecret',
     'tokenizerDir', 'events', 'webDir', 'log', 'relayLog',
-    'disableRelay', 'buildRelay', 'setupProbeTargets', 'setupFetch', 'launchKoboldImpl',
+    'disableRelay', 'buildRelay', 'setupProbeTargets', 'setupFetch',
+    'setupRemoteLookup', 'setupRemoteTransport', 'launchKoboldImpl',
     'updateProjectRoot', 'updateFetch', 'updateAutoCheckDelayMs', 'updateAutoCheckCadenceMs',
     'onGateCrash',
 ]);
@@ -110,6 +111,7 @@ export async function createDepartServer(config = {}) {
     let gateHandle = null;
     let relayHandle = null;
     let relayRouter = null;
+    let setupController = null;
     let updateController = null;
 
     const app = express();
@@ -203,6 +205,7 @@ export async function createDepartServer(config = {}) {
         const nextRouter = express.Router();
         const nextHandle = await createRelay(nextRouter, {
             kcpp: cfgObj.kcpp,
+            api: cfgObj.api,
             painter: cfgObj.painter,
             tts: cfgObj.tts,
             profiles: cfgObj.profiles,
@@ -218,6 +221,11 @@ export async function createDepartServer(config = {}) {
             userDirs,
             directoriesList: () => userDirManager.listAllUserDirs(),
             requireAdmin,
+            remoteLookup: config.setupRemoteLookup || null,
+            remoteTransportFactory: config.setupRemoteTransport || null,
+            persistApiRouting: (patch, meta) => (setupController
+                ? setupController.persistApiRouting(patch, meta)
+                : Promise.reject(Object.assign(new Error('Setup controller unavailable.'), { status: 503 }))),
             log: config.relayLog || log,
         });
         return { router: nextRouter, handle: nextHandle };
@@ -233,7 +241,7 @@ export async function createDepartServer(config = {}) {
         });
     }
 
-    const setupController = registerSetupRoutes(app, {
+    setupController = registerSetupRoutes(app, {
         requireAdmin,
         getConfig: () => resolved,
         setConfig: (next) => { resolved = next; },
@@ -248,6 +256,8 @@ export async function createDepartServer(config = {}) {
         projectRoot: PROJECT_ROOT,
         setupProbeTargets: config.setupProbeTargets || null,
         setupFetch: config.setupFetch || null,
+        setupRemoteLookup: config.setupRemoteLookup || null,
+        setupRemoteTransport: config.setupRemoteTransport || null,
         launchKoboldImpl: typeof config.launchKoboldImpl === 'function' ? config.launchKoboldImpl : null,
         adminOpLock,
         onConfigChanged: () => updateController?.syncScheduler?.(),

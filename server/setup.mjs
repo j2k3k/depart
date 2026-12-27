@@ -13,6 +13,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LOCAL_LLM_PRESETS, recommendModelsForMemory } from '../shared/lib/recommended-models.js';
+import {
+    DEFAULT_REMOTE_MAX_CONTEXT,
+    REMOTE_PROTOCOLS,
+    REMOTE_ROUTES,
+    REMOTE_TRIES_MODES,
+    clampRemoteMaxContext,
+    getRemoteProvider,
+    isKnownRemoteProvider,
+} from '../shared/lib/remote-providers.js';
+import { normalizePrivateHosts, parseRemoteApiBaseUrl } from './security/remote-url.mjs';
 import { defaultPainterUnloadLlm, formatHostForUrl, isSameLoopbackEndpoint } from '../shared/lib/loopback.js';
 import { buildStarterConfig } from './config.mjs';
 import { findKoboldBinary, isLoopbackHost, parseLoopbackUrl, resolveUserPath } from './platform.mjs';
@@ -28,6 +38,7 @@ import {
 } from './util.mjs';
 import { discoverModels } from './relay/models.mjs';
 import { hasAnyImageModel } from './relay/image_models.mjs';
+import { hasAppleVoiceModels } from './relay/voice/apple.mjs';
 
 export { LOCAL_LLM_PRESETS };
 
@@ -425,7 +436,7 @@ export async function checkOptionalModulesReady(cfg, {
 
     let painterReady = false;
     if (painter.provider === 'sd-webui' || painter.provider === 'openai-images') {
-        const unloadIncompatible = Boolean(painter.unloadLlm && cfg?.kcpp?.backend && cfg.kcpp.backend !== 'koboldcpp');
+        const unloadIncompatible = Boolean(painter.unloadLlm && cfg?.kcpp?.backend === 'openai-compat');
         painterReady = unloadIncompatible
             ? false
             : (typeof probeHttpPainterImpl === 'function'
@@ -454,6 +465,8 @@ export function isRelayBusy(relay) {
         || door?.lane === 'PURGING'
         || door?.lane === 'MEMORY_FLIGHT'
         || Boolean(relay?.engine?.busy)
+        || (relay?.remoteEngine?.activeCount || 0) > 0
+        || (relay?.turns?.activeCount?.() || 0) > 0
         || Boolean(relay?.painter?.busy)
         || Boolean(relay?.models?.busy);
 }
@@ -596,7 +609,7 @@ export async function detectLocalBackends({
     const queue = targets.map(t => ({ ...t }));
     const curKcpp = currentCfg?.kcpp;
 
-    if (curKcpp?.port && isLoopbackHost(curKcpp.host || '127.0.0.1')) {
+    if (curKcpp?.backend !== 'none' && curKcpp?.port && isLoopbackHost(curKcpp.host || '127.0.0.1')) {
         const already = queue.some(t => t.backend === curKcpp.backend && sameLoopbackTarget(t.host, t.port, curKcpp.host || '127.0.0.1', curKcpp.port));
         if (!already) {
             queue.unshift({
@@ -654,6 +667,7 @@ export async function detectLocalBackends({
     const curTts = currentCfg?.tts || {};
     const curPainter = currentCfg?.painter || {};
     const { ttsMlx, mfluxReady } = checkLocalAddonFiles(currentCfg, existsSync);
+    const appleHelpers = hasAppleVoiceModels(curTts.root, { platform, exists: existsSync });
     const curTtsBase = parseLoopbackUrl(curTts.endpoint, 8880);
     const curPaintBase = parseLoopbackUrl(curPainter.endpoint, curPainter.provider === 'openai-images' ? 8080 : 7860);
 
@@ -735,7 +749,24 @@ export async function detectLocalBackends({
             playerName: currentCfg.defaults?.playerName || 'Traveler',
             configExists: Boolean(currentCfg.configPath && existsSync(currentCfg.configPath)),
             canPersist: Boolean(currentCfg.configPath),
-            connected: detected.some(d => d.isCurrent && d.ok),
+            connected: currentCfg.kcpp.backend === 'none'
+                ? Boolean(currentCfg.api?.enabled && currentCfg.api?.baseUrl && currentCfg.api?.model)
+                : detected.some(d => d.isCurrent && d.ok),
+        } : null,
+        api: currentCfg?.api ? {
+            enabled: Boolean(currentCfg.api.enabled),
+            provider: currentCfg.api.provider || 'openrouter',
+            protocol: currentCfg.api.protocol || 'openai-chat',
+            baseUrl: currentCfg.api.baseUrl || '',
+            hasApiKey: Boolean(currentCfg.api.apiKey),
+            model: currentCfg.api.model || '',
+            helperModel: currentCfg.api.helperModel || '',
+            maxContext: Number(currentCfg.api.maxContext || DEFAULT_REMOTE_MAX_CONTEXT),
+            storyRoute: currentCfg.api.storyRoute || 'local',
+            helperRoute: currentCfg.api.helperRoute || 'local',
+            remoteTries: currentCfg.api.remoteTries || 'auto',
+            privateHosts: Array.isArray(currentCfg.api.privateHosts) ? [...currentCfg.api.privateHosts] : [],
+            isPrivateEndpoint: Boolean(currentCfg.api.isPrivateEndpoint),
         } : null,
         localFiles: {
             kcppBinaryFound: Boolean(
@@ -753,6 +784,8 @@ export async function detectLocalBackends({
             endpoint: curTts.endpoint || '',
             model: curTts.model || 'tts-1',
             defaultVoice: curTts.defaultVoice || 'alloy',
+            appleModels: Boolean(curTts.appleModels),
+            appleHelpers,
             ready: optional.ttsReady,
             mlx: ttsMlx,
             presets: LOCAL_TTS_PRESETS,
@@ -784,16 +817,22 @@ export function validateSetupInput(raw = {}) {
         return { ok: false, error: 'Invalid setup payload.' };
     }
     const backend = String(raw.backend || '').trim().toLowerCase();
-    if (backend !== 'koboldcpp' && backend !== 'openai-compat') {
-        return { ok: false, error: 'Backend must be "koboldcpp" or "openai-compat".' };
+    if (backend !== 'koboldcpp' && backend !== 'openai-compat' && backend !== 'none') {
+        return { ok: false, error: 'Backend must be "koboldcpp", "openai-compat", or "none".' };
     }
-    const target = validateLoopbackTarget(raw.host, raw.port);
-    if (!target.ok) return { ok: false, error: target.error };
+    let host = '127.0.0.1';
+    let port = 5011;
+    if (backend !== 'none') {
+        const target = validateLoopbackTarget(raw.host, raw.port);
+        if (!target.ok) return { ok: false, error: target.error };
+        host = target.host;
+        port = target.port;
+    }
 
     const value = {
         backend,
-        host: target.host,
-        port: target.port,
+        host,
+        port,
         model: raw.model !== undefined ? stripCtrl(raw.model, 256) : undefined,
         modelsDir: raw.modelsDir !== undefined ? stripCtrl(raw.modelsDir, 512) : undefined,
         playerName: raw.playerName !== undefined ? stripCtrl(raw.playerName, 64) : undefined,
@@ -1022,7 +1061,18 @@ export function validateAddonSetupInput(raw = {}) {
         }
         const model = stripCtrl(raw.model ?? '', 128);
         const defaultVoice = stripCtrl(raw.defaultVoice ?? '', 64);
-        return { ok: true, value: { kind: 'tts', backend, endpoint, model, defaultVoice } };
+        const appleModels = raw.appleModels !== undefined ? Boolean(raw.appleModels) : undefined;
+        return {
+            ok: true,
+            value: {
+                kind: 'tts',
+                backend,
+                endpoint,
+                model,
+                defaultVoice,
+                ...(appleModels !== undefined ? { appleModels } : {}),
+            },
+        };
     }
     if (kind === 'painter') {
         const provider = String(raw.provider || 'none').trim().toLowerCase();
@@ -1057,6 +1107,10 @@ export function buildPatchedAddonConfig(configPath, patch, { platform = process.
         const cur = next.tts && typeof next.tts === 'object' && !Array.isArray(next.tts) ? next.tts : {};
         next.tts = { ...cur, backend: patch.backend };
         if (transition.clearSecrets) delete next.tts.apiKey;
+        if (patch.appleModels !== undefined) {
+            if (patch.appleModels) next.tts.appleModels = true;
+            else delete next.tts.appleModels;
+        }
         if (patch.backend === 'openai-tts') {
             const isKokoro = /kokoro/i.test(patch.model || '') || /:8880\b/.test(patch.endpoint || '');
             next.tts.endpoint = patch.endpoint;
@@ -1088,8 +1142,213 @@ export function buildPatchedAddonConfig(configPath, patch, { platform = process.
             }
         } else {
             delete next.painter.endpoint;
-            if (patch.provider === 'mflux') next.painter.unloadLlm = true;
+            if (patch.provider === 'mflux') {
+                next.painter.unloadLlm = String(next.kcpp?.backend || 'koboldcpp').trim().toLowerCase() === 'koboldcpp';
+            }
         }
+    }
+    return next;
+}
+
+/**
+ * Validates a Remote LLM API setup/probe payload.
+ * Never accepts `privateHosts` over HTTP (config/env-only allowlist).
+ */
+export function validateRemoteApiInput(raw = {}, { currentCfg = null, privateHosts = null, forProbe = false } = {}) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: 'Invalid Remote API payload.' };
+    }
+    const enabled = forProbe ? true : Boolean(raw.enabled);
+    const rawProvider = stripCtrl(raw.provider ?? currentCfg?.api?.provider ?? 'openrouter', 48).toLowerCase();
+    const provider = isKnownRemoteProvider(rawProvider) ? rawProvider : 'custom';
+    const preset = getRemoteProvider(provider);
+    const rawProtocol = stripCtrl(raw.protocol ?? preset.protocol ?? 'openai-chat', 32).toLowerCase();
+    if (!REMOTE_PROTOCOLS.includes(rawProtocol)) {
+        return { ok: false, error: 'Protocol must be "openai-chat" or "anthropic".' };
+    }
+    const effectivePrivateHosts = Array.isArray(privateHosts)
+        ? privateHosts
+        : (Array.isArray(currentCfg?.api?.privateHosts) ? currentCfg.api.privateHosts : []);
+
+    const rawKeyInput = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+    if (rawKeyInput && !/^[\x21-\x7e]+$/.test(rawKeyInput)) {
+        return { ok: false, code: 'invalid_api_key', error: 'API key contains invalid characters, spaces, or non-ASCII quotes.' };
+    }
+    const rawKey = rawKeyInput.slice(0, 512);
+    const apiKeyProvided = rawKey.length > 0;
+    const clearApiKey = !apiKeyProvided && raw.clearApiKey === true;
+    const model = stripCtrl(raw.model ?? '', 200);
+    const helperModel = stripCtrl(raw.helperModel ?? '', 200);
+    const maxContext = clampRemoteMaxContext(
+        raw.maxContext ?? currentCfg?.api?.maxContext ?? DEFAULT_REMOTE_MAX_CONTEXT,
+        DEFAULT_REMOTE_MAX_CONTEXT,
+    );
+    const disableLocal = raw.disableLocal === true;
+    const playerName = raw.playerName !== undefined ? stripCtrl(raw.playerName, 64) : undefined;
+    const rawStoryRoute = stripCtrl(raw.storyRoute ?? (disableLocal ? 'api' : (currentCfg?.api?.storyRoute || 'api')), 16).toLowerCase();
+    const rawHelperRoute = stripCtrl(raw.helperRoute ?? (disableLocal ? 'api' : (currentCfg?.api?.helperRoute || 'local')), 16).toLowerCase();
+    const rawRemoteTries = stripCtrl(raw.remoteTries ?? (currentCfg?.api?.remoteTries || 'auto'), 16).toLowerCase();
+
+    if (!REMOTE_ROUTES.includes(rawStoryRoute) || !REMOTE_ROUTES.includes(rawHelperRoute)) {
+        return { ok: false, error: 'Routes must be "local" or "api".' };
+    }
+    if (!REMOTE_TRIES_MODES.includes(rawRemoteTries)) {
+        return { ok: false, error: 'remoteTries must be "auto", "allow", or "block".' };
+    }
+
+    if (!enabled) {
+        return {
+            ok: true,
+            value: {
+                enabled: false,
+                provider,
+                protocol: rawProtocol,
+                baseUrl: '',
+                isPrivateEndpoint: false,
+                apiKey: '',
+                apiKeyProvided: false,
+                clearApiKey,
+                model,
+                helperModel,
+                maxContext,
+                storyRoute: 'local',
+                helperRoute: 'local',
+                remoteTries: rawRemoteTries,
+                disableLocal: false,
+                playerName,
+            },
+        };
+    }
+
+    const rawBaseUrl = stripCtrl(raw.baseUrl ?? preset.baseUrl ?? '', 512);
+    const parsedUrl = parseRemoteApiBaseUrl(rawBaseUrl, { privateHosts: effectivePrivateHosts });
+    if (!parsedUrl.ok) {
+        return {
+            ok: false,
+            error: parsedUrl.error,
+            code: parsedUrl.code,
+            ...(parsedUrl.suggestedHostPort ? { suggestedHostPort: parsedUrl.suggestedHostPort } : {}),
+        };
+    }
+
+    const prevEnabled = Boolean(currentCfg?.api?.enabled);
+    const prevBase = currentCfg?.api?.baseUrl || '';
+    const prevProto = currentCfg?.api?.protocol || 'openai-chat';
+    const sameTarget = Boolean(prevEnabled && prevBase && prevBase === parsedUrl.baseUrl && prevProto === rawProtocol);
+    const hasUsableKey = apiKeyProvided || (sameTarget && !clearApiKey && Boolean(currentCfg?.api?.apiKey));
+
+    if (!parsedUrl.isPrivateEndpoint && !hasUsableKey) {
+        return {
+            ok: false,
+            code: 'api_key_required',
+            error: 'An API key is required for external HTTPS API providers.',
+        };
+    }
+
+    return {
+        ok: true,
+        value: {
+            enabled: true,
+            provider,
+            protocol: rawProtocol,
+            baseUrl: parsedUrl.baseUrl,
+            isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
+            apiKey: rawKey,
+            apiKeyProvided,
+            clearApiKey,
+            model,
+            helperModel,
+            maxContext,
+            storyRoute: disableLocal ? 'api' : rawStoryRoute,
+            helperRoute: disableLocal ? 'api' : rawHelperRoute,
+            remoteTries: rawRemoteTries,
+            disableLocal,
+            playerName,
+        },
+    };
+}
+
+/**
+ * Fail-closed credential transition helper for Remote API setup.
+ * Saved keys are ONLY reused when canonical `baseUrl` AND `protocol` strictly match.
+ */
+export function computeApiTransition({ currentCfg = null, startupApi = null, patch = {} } = {}) {
+    const prevEnabled = Boolean(currentCfg?.api?.enabled);
+    const prevBase = String(currentCfg?.api?.baseUrl || '').trim();
+    const prevProto = String(currentCfg?.api?.protocol || 'openai-chat').trim().toLowerCase();
+    const nextBase = String(patch.baseUrl || '').trim();
+    const nextProto = String(patch.protocol || 'openai-chat').trim().toLowerCase();
+    const sameTarget = Boolean(patch.enabled && prevEnabled && prevBase && prevBase === nextBase && prevProto === nextProto);
+    const startupBase = String(startupApi?.baseUrl || '').trim();
+    const startupProto = String(startupApi?.protocol || 'openai-chat').trim().toLowerCase();
+    const sameAsStartup = Boolean(patch.enabled && startupBase && startupBase === nextBase && startupProto === nextProto);
+    const keyProvided = Boolean(patch.apiKeyProvided && patch.apiKey);
+    const clearRequested = !keyProvided && Boolean(patch.clearApiKey);
+    const canReuseSavedKey = Boolean(sameTarget && !clearRequested && !keyProvided && currentCfg?.api?.apiKey);
+    const clearApiKey = Boolean(
+        clearRequested
+        || !patch.enabled
+        || (!sameTarget && !keyProvided),
+    );
+    const resolvedApiKey = keyProvided
+        ? patch.apiKey
+        : (canReuseSavedKey ? String(currentCfg.api.apiKey) : '');
+    return {
+        sameTarget,
+        sameAsStartup,
+        canReuseSavedKey,
+        clearApiKey,
+        resolvedApiKey,
+    };
+}
+
+/**
+ * Builds a patched config object for Remote LLM API changes while preserving on-disk
+ * `api.privateHosts` (config/env-only allowlist) and all unrelated config sections.
+ */
+export function buildPatchedApiConfig(configPath, patch, {
+    platform = process.platform,
+    clearApiKey = false,
+    resolvedApiKey = '',
+    apiKeyProvided = false,
+} = {}) {
+    const base = (configPath && fs.existsSync(configPath))
+        ? readJsonObjectSync(configPath, { throwOnParseError: true })
+        : buildStarterConfig({ platform });
+    const next = structuredClone(base);
+    const curApi = next.api && typeof next.api === 'object' && !Array.isArray(next.api) ? next.api : {};
+    const existingPrivateHosts = normalizePrivateHosts(curApi.privateHosts);
+
+    next.api = {
+        ...curApi,
+        enabled: Boolean(patch.enabled),
+        provider: patch.provider || curApi.provider || 'openrouter',
+        protocol: patch.protocol || curApi.protocol || 'openai-chat',
+        baseUrl: patch.enabled ? (patch.baseUrl || '') : (curApi.baseUrl || ''),
+        model: patch.model !== undefined ? patch.model : (curApi.model || ''),
+        helperModel: patch.helperModel !== undefined ? patch.helperModel : (curApi.helperModel || ''),
+        maxContext: Number(patch.maxContext || curApi.maxContext || DEFAULT_REMOTE_MAX_CONTEXT),
+        storyRoute: patch.storyRoute || curApi.storyRoute || 'local',
+        helperRoute: patch.helperRoute || curApi.helperRoute || 'local',
+        remoteTries: patch.remoteTries || curApi.remoteTries || 'auto',
+        privateHosts: existingPrivateHosts,
+    };
+    if (clearApiKey) {
+        next.api.apiKey = '';
+    } else if (apiKeyProvided && resolvedApiKey) {
+        next.api.apiKey = resolvedApiKey;
+    }
+
+    if (patch.disableLocal) {
+        next.kcpp = next.kcpp && typeof next.kcpp === 'object' && !Array.isArray(next.kcpp) ? next.kcpp : {};
+        next.kcpp.backend = 'none';
+        if (next.painter && typeof next.painter === 'object' && !Array.isArray(next.painter)) {
+            next.painter.unloadLlm = false;
+        }
+    }
+    if (patch.playerName !== undefined && patch.playerName !== '') {
+        next.defaults = next.defaults && typeof next.defaults === 'object' && !Array.isArray(next.defaults) ? next.defaults : {};
+        next.defaults.playerName = patch.playerName;
     }
     return next;
 }

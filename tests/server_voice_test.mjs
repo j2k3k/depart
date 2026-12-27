@@ -2643,3 +2643,603 @@ print(json.dumps({"refPaths": [r["ref"] for r in item["_refs"]], "altPose": [r.g
     assert.deepEqual(boilerParsed.refPaths, [baseRef], 'genericLookStripPattern boilerplate must NOT trip worried pose on calm Mira');
     assert.deepEqual(boilerParsed.altPose, [null]);
 });
+
+test('voice worker ICL boundary continuity & speaker-identity drift guard (non-streaming, streaming, best-of fallback & cancel)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const workerPyPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'relay', 'voice', 'worker.py');
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    const pyCheck = JSON.parse(execFileSync(py, ['-B', '-c', `
+import base64, importlib.util, io, json, math, sys, types
+
+# Minimal stdlib-only numpy/soundfile/mlx stubs so the test runs everywhere without a venv
+class Arr(list):
+    ndim = 1
+    dtype = float
+    def reshape(self, *s): return Arr(self)
+    def flatten(self): return Arr(self)
+    def copy(self): return Arr(self)
+    def all(self): return all(self)
+    def __getitem__(self, k):
+        res = super().__getitem__(k)
+        return Arr(res) if isinstance(res, list) else res
+    def __mul__(self, other):
+        if isinstance(other, (list, Arr)):
+            return Arr(a * b for a, b in zip(self, other))
+        return Arr(a * other for a in self)
+    __rmul__ = __mul__
+
+def _arr(x, dtype=None):
+    return Arr(x) if isinstance(x, (list, tuple, Arr)) else Arr([x])
+
+fake_np = types.SimpleNamespace(
+    float32=float,
+    array=_arr,
+    asarray=_arr,
+    empty=lambda n, dtype=None: Arr([0.0] * n),
+    zeros=lambda n, dtype=None: Arr([0.0] * n),
+    pad=lambda x, pad_width: Arr([0.0] * pad_width[0] + list(x) + [0.0] * pad_width[1]),
+    concatenate=lambda parts: Arr(v for p in parts for v in p),
+    linspace=lambda a, b, n: Arr([a + (b - a) * (i / max(1, n - 1)) for i in range(n)]),
+    max=lambda x: max(x) if len(x) else 0.0,
+    abs=lambda x: Arr(abs(v) for v in x) if isinstance(x, (list, Arr)) else abs(x),
+    isfinite=lambda x: Arr(math.isfinite(v) for v in x) if isinstance(x, (list, Arr)) else math.isfinite(x),
+    dot=lambda a, b: sum(x * y for x, y in zip(a, b)),
+    linalg=types.SimpleNamespace(norm=lambda a: math.sqrt(sum(v * v for v in a))),
+    flatnonzero=lambda x: [],
+)
+seeds_seen = []
+fake_mx = types.SimpleNamespace(
+    float32="float32",
+    clear_cache=lambda: None,
+    eval=lambda *a: None,
+    zeros=lambda *a: types.SimpleNamespace(shape=(1, 3, 1)),
+    transpose=lambda x, *a: x,
+    concatenate=lambda parts, **k: parts[0],
+    tile=lambda *a: None,
+    array=lambda x: x,
+    random=types.SimpleNamespace(seed=lambda s: seeds_seen.append(s)),
+)
+def _sf_read(buf, dtype="float32"):
+    tag = float(buf.read().decode("ascii"))
+    return Arr([tag] * 6000), 24000
+def _sf_write(buf, audio, sr, **kw):
+    buf.write(f"len={len(audio)},first={round(audio[0], 3)}".encode("ascii"))
+fake_sf = types.SimpleNamespace(read=_sf_read, write=_sf_write)
+
+sys.modules["mlx"] = types.SimpleNamespace(core=fake_mx)
+sys.modules["mlx.core"] = fake_mx
+sys.modules["soundfile"] = fake_sf
+sys.modules["numpy"] = fake_np
+sys.modules["mlx_audio"] = types.SimpleNamespace()
+sys.modules["mlx_audio.tts"] = types.SimpleNamespace()
+sys.modules["mlx_audio.tts.utils"] = types.SimpleNamespace(load_model=lambda p: None)
+sys.modules["mlx_audio.tts.models"] = types.SimpleNamespace(qwen3_tts=types.SimpleNamespace())
+sys.modules["transformers"] = types.SimpleNamespace(AutoTokenizer=object)
+
+spec = importlib.util.spec_from_file_location("voice_worker_guard", ${JSON.stringify(workerPyPath)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Capture pipe writes cleanly while keeping real stdout handle for JSON report
+orig_pipe = mod.pipe
+pipe_buf = io.StringIO()
+mod.pipe = pipe_buf
+
+# 1. Pure _icl_prompt checks
+p_cont = mod._icl_prompt("She waited by the gate.", "Mira stepped inside.", "continue")
+p_bang = mod._icl_prompt("Stand back!", "Mira stepped inside.", "continue")
+p_ell = mod._icl_prompt("Wait...", "Mira stepped inside.", "continue")
+p_sp = mod._icl_prompt("Stand back!", "Mira stepped inside.", "space")
+p_qt = mod._icl_prompt("She waited by the gate.", 'He said "run!" and vanished.', "quote")
+
+# 2. Fake Base model with controllable per-call audio marker & speaker embedding
+class FakeModule(dict):
+    def __getattr__(self, key):
+        try: return dict.__getitem__(self, key)
+        except KeyError: raise AttributeError(key)
+    def __setattr__(self, key, val): dict.__setitem__(self, key, val)
+    def __delattr__(self, key):
+        try: dict.__delitem__(self, key)
+        except KeyError: raise AttributeError(key)
+
+def vec_for_cos(c):
+    return [c, math.sqrt(max(0.0, 1.0 - c * c))]
+
+calls = []
+plan = []
+reset_count = [0]
+
+class FakeDecoder:
+    def reset_streaming_state(self): reset_count[0] += 1
+    def streaming_step(self, x): return [[Arr([0.0] * 10)]]
+
+class FakeTok(FakeModule):
+    decode_upsample_rate = 10
+    def encode(self, x): return types.SimpleNamespace(shape=(1, 3, 1))
+    def decode(self, codes): return None, 0
+
+class FakeModel(FakeModule):
+    speaker_encoder = object()
+    def _generate_icl(self, **kw): pass
+    def extract_speaker_embedding(self, audio):
+        # First sample encodes the target cosine against ref [1.0, 0.0]
+        return vec_for_cos(float(audio[0]))
+    def generate(self, **kw):
+        idx = len(calls)
+        calls.append({
+            "text": kw["text"],
+            "ref_text": kw["ref_text"],
+            "temperature": kw["temperature"],
+            "stream": kw.get("stream", False),
+            "seed": seeds_seen[-1] if seeds_seen else None,
+        })
+        frames = plan[idx]
+        for marker, n_samples, cancel_after in frames:
+            yield types.SimpleNamespace(audio=Arr([marker] * n_samples), sample_rate=24000)
+            if cancel_after:
+                mod._cancel_event.set()
+
+mod.kind = "base"
+mod.silent_codes = types.SimpleNamespace(shape=(1, 3, 1))
+mod.model = FakeModel()
+mod.model.speech_tokenizer = FakeTok()
+mod.model.speech_tokenizer.decoder = FakeDecoder()
+ref_b64 = base64.b64encode(b"1.0").decode("ascii")
+
+def run_case(frames_plan, **extra):
+    calls.clear(); seeds_seen.clear(); plan.clear(); plan.extend(frames_plan)
+    pipe_buf.seek(0); pipe_buf.truncate(0); reset_count[0] = 0
+    mod._cancel_event.clear()
+    job = {"audio": ref_b64, "transcript": "Hello there.", "text": "Mira waited outside.", "seed": 331,
+           "performance": {"temperature": 0.70, "top_p": 0.96}, **extra}
+    out = base64.b64decode(mod.render(job)).decode("ascii")
+    return out, list(calls), pipe_buf.getvalue(), reset_count[0]
+
+# Case A: Passing take (0.992) -> 1 attempt only, continuation boundary applied
+out_pass, calls_pass, _, _ = run_case([[(0.992, 60000, False)]])
+
+# Case B: Drifted Attempt 1 (0.965, 60000) -> retries with seed+1, quote framing, cooler temp <= 0.58, recovers on 0.993 (60400)
+out_rec, calls_rec, _, _ = run_case([[(0.965, 60000, False)], [(0.993, 60400, False)]])
+
+# Case C: All attempts below floor -> picks highest-similarity candidate (0.978/60400 over 0.960/60000 and 0.971/60800)
+out_best, calls_best, _, _ = run_case([[(0.960, 60000, False)], [(0.978, 60400, False)], [(0.971, 60800, False)]])
+
+# Case D: Very short clip (< 0.5s) skips retry; 1.1s short drift (0.950 < 0.956) DOES retry & recover!
+out_short, calls_short, _, _ = run_case([[(0.930, 10000, False)]])
+out_short_drift, calls_short_drift, _, _ = run_case([[(0.950, 26400, False)], [(0.975, 28800, False)]])
+
+# Case D2: Dramatic scream at 0.940 does NOT false-positive retry; catastrophic dramatic collapse (0.900) retries preserving "space"
+out_dram_ok, calls_dram_ok, _, _ = run_case(
+    [[(0.940, 60000, False)]],
+    transcript="Stand back!",
+    performance={"delivery": "scream", "temperature": 0.82, "top_p": 0.965},
+)
+out_dram_rec, calls_dram_rec, _, _ = run_case(
+    [[(0.900, 60000, False)], [(0.950, 60400, False)]],
+    transcript="Stand back!",
+    performance={"delivery": "scream", "temperature": 0.82, "top_p": 0.965},
+)
+
+# Case E: Streaming (progressive=True) chunk 1 drifts (0.962) -> 0 pcm emitted, decoder reset, non-streaming retry recovers!
+out_stream_rec, calls_stream_rec, pipe_stream_rec, resets_stream_rec = run_case(
+    [[(0.962, 38400, False), (0.962, 24000, False)], [(0.991, 60400, False)]],
+    progressive=True,
+)
+
+# Case F: Streaming chunk 1 passes (0.985) -> emits pcm live, 1 attempt only!
+out_stream_ok, calls_stream_ok, pipe_stream_ok, _ = run_case(
+    [[(0.985, 38400, False), (0.985, 24000, False)]],
+    progressive=True,
+)
+
+# Case G: Cancellation right after drifted Attempt 1 aborts immediately without retrying
+calls.clear(); seeds_seen.clear(); plan.clear(); plan.extend([[(0.960, 60000, True)], [(0.995, 60400, False)]])
+mod._cancel_event.clear()
+cancelled_before_retry = False
+try:
+    mod.render({"audio": ref_b64, "transcript": "Hello there.", "text": "Mira waited outside.", "seed": 331,
+                "performance": {"temperature": 0.70, "top_p": 0.96}})
+except mod.CancelledError:
+    cancelled_before_retry = True
+cancel_attempts = len(calls)
+
+print(json.dumps({
+    "p_cont": list(p_cont), "p_bang": list(p_bang), "p_ell": list(p_ell), "p_sp": list(p_sp), "p_qt": list(p_qt),
+    "pass_calls": len(calls_pass), "pass_first": calls_pass[0],
+    "rec_calls": calls_rec, "rec_out": out_rec,
+    "best_calls": len(calls_best), "best_out": out_best, "best_retry1_ref": calls_best[1]["ref_text"], "best_retry2_ref": calls_best[2]["ref_text"],
+    "short_calls": len(calls_short), "short_drift_calls": len(calls_short_drift), "short_drift_out": out_short_drift,
+    "dram_ok_calls": len(calls_dram_ok), "dram_rec_calls": calls_dram_rec,
+    "stream_rec_calls": calls_stream_rec, "stream_rec_pipe": pipe_stream_rec, "stream_rec_resets": resets_stream_rec,
+    "stream_ok_calls": len(calls_stream_ok), "stream_ok_has_pcm": "pcm " in pipe_stream_ok,
+    "cancelled_before_retry": cancelled_before_retry, "cancel_attempts": cancel_attempts,
+}), file=orig_pipe)
+`], { encoding: 'utf8' }).trim());
+
+    assert.deepEqual(pyCheck.p_cont, ['She waited by the gate,', ' Mira stepped inside.']);
+    assert.deepEqual(pyCheck.p_bang, ['Stand back,', ' Mira stepped inside.']);
+    assert.deepEqual(pyCheck.p_ell, ['Wait...', ' Mira stepped inside.']);
+    assert.deepEqual(pyCheck.p_sp, ['Stand back!', ' Mira stepped inside.']);
+    assert.deepEqual(pyCheck.p_qt, ['"She waited by the gate.', " He said 'run!' and vanished.\""]);
+
+    assert.equal(pyCheck.pass_calls, 1, 'Passing take must never retry');
+    assert.equal(pyCheck.pass_first.ref_text, '"Hello there.');
+    assert.equal(pyCheck.pass_first.text, ' Mira waited outside."');
+
+    assert.equal(pyCheck.rec_calls.length, 2, 'Drifted take must retry and stop once recovered');
+    assert.equal(pyCheck.rec_calls[1].seed, 332);
+    assert.ok(pyCheck.rec_calls[1].temperature <= 0.58);
+    assert.match(pyCheck.rec_out, /^len=66400,/, 'Recovered retry candidate must be returned');
+
+    assert.equal(pyCheck.best_calls, 3, 'Bounded to at most 2 retries (3 total attempts)');
+    assert.equal(pyCheck.best_retry1_ref, 'Hello there,', 'Retry 1 alternates to continue framing');
+    assert.equal(pyCheck.best_retry2_ref, '"Hello there.', 'Retry 2 falls back to cooler quote framing');
+    assert.match(pyCheck.best_out, /^len=66400,/, 'Best-of-attempts fallback must keep highest-similarity candidate');
+    assert.equal(pyCheck.short_calls, 1, 'Very short <0.5s clip must skip speaker-drift retry');
+    assert.equal(pyCheck.short_drift_calls, 2, 'Short 1.1s drifted clip (0.950 < ~0.960) must retry and recover');
+    assert.match(pyCheck.short_drift_out, /^len=34800,/, 'Short 1.1s retry must return recovered candidate');
+    assert.equal(pyCheck.dram_ok_calls, 1, 'Genuine dramatic scream at 0.940 must NOT trigger false-positive retry');
+    assert.equal(pyCheck.dram_rec_calls.length, 2, 'Catastrophic dramatic collapse (<0.925) must retry');
+    assert.equal(pyCheck.dram_rec_calls[1].ref_text, 'Stand back!', 'Dramatic retry must preserve exclamation punctuation');
+    assert.ok(pyCheck.dram_rec_calls[1].temperature >= 0.70, 'Dramatic retry must keep energetic temperature');
+
+    assert.equal(pyCheck.stream_rec_calls.length, 2, 'Streaming chunk-1 drift must abort and recover non-streaming');
+    assert.equal(pyCheck.stream_rec_calls[0].stream, true);
+    assert.equal(pyCheck.stream_rec_calls[1].stream, false);
+    assert.equal(pyCheck.stream_rec_pipe, '', 'Drifted streaming attempt must emit ZERO pcm packets before aborting');
+    assert.ok(pyCheck.stream_rec_resets >= 1, 'Streaming decoder must reset on chunk-1 drift abort');
+
+    assert.equal(pyCheck.stream_ok_calls, 1, 'Healthy streaming chunk 1 must proceed with zero retry');
+    assert.equal(pyCheck.stream_ok_has_pcm, true, 'Healthy streaming chunk 1 must emit live pcm packets');
+
+    assert.equal(pyCheck.cancelled_before_retry, true);
+    assert.equal(pyCheck.cancel_attempts, 1, 'Cancellation must abort cleanly without starting a retry');
+});
+
+test('speaker attribution: possessive action-beat lead-in, anaphoric role-epithet promotion, trailing paragraph trim & Apple-to-LLM cast fallback', async (t) => {
+    const { parsePassage, startAttribution } = await import('../server/relay/voice/script.mjs');
+
+    const rows = [
+        { book: 'B', key: 'k1', revision: 'r1', entry: { uid: 0, comment: 'Pipkin', depart_type: 'character', key: ['Pipkin'] } },
+        { book: 'B', key: 'k2', revision: 'r2', entry: { uid: 1, comment: 'Rook', depart_type: 'character', key: ['Rook'] } },
+        { book: 'B', key: 'k3', revision: 'r3', entry: { uid: 2, comment: 'Clara', depart_type: 'character', key: ['Clara'] } },
+        { book: 'B', key: 'k4', revision: 'r4', entry: { uid: 3, comment: 'Bram', depart_type: 'character', key: ['Bram'] } },
+    ];
+    const spriteRules = {
+        enabled: true,
+        voiceArchetypes: {
+            enabled: true,
+            archetypes: [{ id: 'sprite', nounPattern: 'sprite', thirdPersonSpeech: true }],
+        },
+    };
+
+    // 1. Possessive action-beat lead-in ("Pipkin's ears press flat... He glances down at Rook, then back to you... \"Bram cannot walk...\"")
+    //    resolves lexically to Pipkin without needing any external caster!
+    const p1 = "Pipkin's ears press flat against his head at the sharpness in your tone. He glances down at Rook, then back to you, his fingers knotting together. \"Bram cannot walk, Captain. Clara cannot leave the lantern unlit.\"";
+    const a1 = startAttribution(parsePassage(p1, spriteRules), {
+        rows, defaults: ['Pipkin', 'Clara'], player: true, scene: { active: ['Pipkin', 'Rook'], prior: new Map() }, worldRules: spriteRules,
+    });
+    assert.equal(a1.unresolved(), false, 'Unambiguous possessive action-beat paragraph must resolve lexically');
+    assert.equal(a1.spans.filter(s => s.dialogue)[0].speaker, 'Pipkin');
+
+    // 2. Two-quote paragraph with action-beat lead-in + ", his voice softening" bridge resolves BOTH quotes to Pipkin lexically
+    const p2 = 'Pipkin straightens his spine, his large ears flattening against his head. He looks at you with genuine distress. "The wood is wet, Captain." He glances toward the doorway where Rook stands, his voice softening slightly. "Rook came to warn us about the frost."';
+    const a2 = startAttribution(parsePassage(p2, spriteRules), {
+        rows, defaults: ['Pipkin'], player: true, scene: { active: ['Pipkin', 'Rook'], prior: new Map() }, worldRules: spriteRules,
+    });
+    assert.equal(a2.unresolved(), false);
+    assert.deepEqual(a2.spans.filter(s => s.dialogue).map(s => s.speaker), ['Pipkin', 'Pipkin']);
+
+    // 3. Negative safety guards on action-beat lead-in: coordinate pair, viewpoint turn, and relative-clause switch must stay unresolved
+    for (const neg of [
+        'Pipkin and Rook stand by the hearth. "Who left the door open?"',
+        'Pipkin looks up at you. You cross your arms. "Why did the fire go out?"',
+        'Pipkin glances toward Rook, who smiles nervously. "We tried our best."',
+        'Pipkin looks at Clara, and Clara shakes her head. "Not tonight."',
+    ]) {
+        const an = startAttribution(parsePassage(neg, spriteRules), {
+            rows, defaults: ['Pipkin', 'Clara'], player: true, scene: { active: ['Pipkin', 'Rook', 'Clara'], prior: new Map() }, worldRules: spriteRules,
+        });
+        assert.equal(an.spans.filter(s => s.dialogue)[0].speaker, '', `Ambiguous lead-in must stay unresolved: ${neg}`);
+    }
+
+    // 4. Anaphoric role-epithet promotion: named subject right before "the male sprite rasps" / "the boy whispers"
+    //    promotes BOTH linked quotes to the named character, while gender mismatch stays unpromoted!
+    const p4 = [
+        'Pipkin tries to spark the wet logs, but the wood only hisses. Bram opens one eye, his gaze dim. "Bram tried," the male sprite rasps. "Bram tried all night."',
+        'Rook stands on the threshold, looking up with pleading eyes. "Captain," the boy whispers. "Please help us."',
+        'Clara steps forward, her eyes wide. "Wait a moment," the boy murmurs.',
+    ].join('\n\n');
+    const a4 = startAttribution(parsePassage(p4, spriteRules), {
+        rows, defaults: ['Pipkin'], player: true, scene: { active: ['Pipkin', 'Bram', 'Rook', 'Clara'], prior: new Map() }, worldRules: spriteRules,
+    });
+    assert.deepEqual(
+        a4.spans.filter(s => s.dialogue).map(s => s.speaker),
+        ['Bram', 'Bram', 'Rook', 'Rook', 'boy'],
+        'Anaphoric role epithets must promote to matching same-paragraph named characters and reject gender mismatches',
+    );
+
+    // 5. Trailing narration-only paragraphs after the last dialogue paragraph are trimmed from caster requests,
+    //    and castingCue recognizes possessive subjects ("Clara's hand trembles...")
+    let seenCastReq = null;
+    const p5 = [
+        'Clara and Bram stand in the hallway.',
+        'Clara’s hand trembles. You step beside her. "We have to check the cellar."',
+        'Silence hangs over the yard, heavy with the memory of blood and screams from the battle.',
+    ].join('\n\n');
+    const a5 = startAttribution(parsePassage(p5), {
+        rows, defaults: ['Clara'], player: true, scene: { active: ['Clara', 'Bram'], prior: new Map() },
+    });
+    await a5.finish(async (req) => { seenCastReq = req; return { 1: 'Clara' }; }, '');
+    assert.equal(seenCastReq.paragraphs.length, 2, 'Trailing non-dialogue paragraph must be trimmed before sending to caster');
+    assert.equal(seenCastReq.paragraphs.join(' ').includes('blood and screams'), false);
+    assert.equal(seenCastReq.questions[0].actor, 'Clara', 'castingCue must recognize possessive subject');
+
+    // 6. Apple FoundationModels (`voice-cast` / `voice-tone`) is OFF by default even on macOS when binaries exist,
+    //    and only runs when explicitly opted in via `tts.appleModels: true` (still falling back to local LLM on refusal).
+    if (process.platform === 'darwin') {
+        const { castBackend } = await import('../server/relay/voice/apple.mjs');
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-cast-fb-'));
+        t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+        const fakeTtsRoot = path.join(tmp, 'tts');
+        fs.mkdirSync(fakeTtsRoot, { recursive: true });
+        const castHitFile = path.join(tmp, 'cast-ran');
+        const toneHitFile = path.join(tmp, 'tone-ran');
+        // Fake voice-cast binary records invocation and exits 0 with empty stdout (simulating guardrail refusal)
+        fs.writeFileSync(path.join(fakeTtsRoot, 'voice-cast'), `#!/bin/sh\necho 1 > "${castHitFile}"\nexit 0\n`, { mode: 0o755 });
+        // Fake voice-tone binary records invocation
+        fs.writeFileSync(path.join(fakeTtsRoot, 'voice-tone'), `#!/bin/sh\necho 1 > "${toneHitFile}"\nexit 0\n`, { mode: 0o755 });
+
+        assert.equal(castBackend(fakeTtsRoot), 'lexical', 'castBackend must stay off (lexical) unless appleModels: true');
+        assert.equal(castBackend(fakeTtsRoot, { appleModels: true }), 'apple', 'castBackend reports apple only when opted in');
+
+        const chatsDir = path.join(tmp, 'chats', 'Narrator');
+        const worldsDir = path.join(tmp, 'worlds');
+        fs.mkdirSync(chatsDir, { recursive: true });
+        fs.mkdirSync(worldsDir, { recursive: true });
+        fs.writeFileSync(path.join(worldsDir, 'BookFb.json'), JSON.stringify({
+            entries: {
+                0: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'], content: 'Navigator.' },
+                1: { uid: 1, comment: 'Marcus', depart_type: 'character', key: ['Marcus'], content: 'Watchman.' },
+            },
+        }));
+        const savedMes = 'Elena and Marcus stand on the pier.\n\n"Did you hear that?"\n\n"Only the tide."';
+        fs.writeFileSync(path.join(chatsDir, 'CastFb.jsonl'), [
+            { chat_metadata: { integrity: 'int-fb-1', book: 'BookFb', depart: { title: 'CastFb' } } },
+            { is_user: false, is_system: false, mes: 'Elena looked out over the dark water.' },
+            { is_user: false, is_system: false, mes: savedMes },
+        ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+        let llmCalls = 0;
+        const fakeEngine = {
+            backend: 'koboldcpp',
+            busy: false,
+            modelName: async () => 'Qwen3-32B',
+            modelProps: async () => ({ chat_template: '<|im_start|>{{content}}<|im_end|>' }),
+            async complete() {
+                llmCalls++;
+                return new Response(JSON.stringify({ choices: [{ text: '{"1":"Elena","2":"Marcus"}' }] }), { status: 200 });
+            },
+        };
+        const fakePreset = {
+            id: 'elena-preset',
+            defaultFor: 'Elena',
+            transcript: 'Hello.',
+            read: () => makePcmWav({ frames: 2400 }),
+            styles: { cry: { transcript: 'Please.', read: () => makePcmWav({ frames: 2400 }), performance: { seed: 1, temperature: 0.7, top_p: 0.9 } } },
+        };
+        const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+
+        // 6a. Default (appleModels omitted / false): NEVER spawns voice-cast or voice-tone; uses local Story AI directly
+        const relayDefault = createVoiceRelay({
+            memory: createMemoryStore(),
+            userKey: () => 'u-default',
+            engine: fakeEngine,
+            tts: { root: fakeTtsRoot },
+            worker: { available: () => true, idleForPreview: () => true, render: async () => makePcmWav({ frames: 2400 }), pause() {}, close() {} },
+            catalog: () => [fakePreset],
+        });
+        t.after(() => relayDefault.close());
+        const stDefault = await relayDefault.dispatch({
+            user: { directories: dirs },
+            body: { avatar: 'Narrator.png', file: 'CastFb', tryId: '', integrity: 'int-fb-1', action: 'settings' },
+        });
+        assert.equal(stDefault.capabilities.cast, 'llm', 'Default cast capability must be llm even when Apple binaries exist');
+        assert.equal(stDefault.capabilities.appleModels, false, 'appleModels must be false by default');
+
+        const plannedDefault = await relayDefault.dispatch({
+            user: { directories: dirs },
+            body: { avatar: 'Narrator.png', file: 'CastFb', tryId: '', integrity: 'int-fb-1', action: 'plan', mode: 'dialogue', index: 1, expected: savedMes },
+        });
+        await new Promise(r => setTimeout(r, 40));
+        assert.equal(fs.existsSync(castHitFile), false, 'Default config must NEVER execute Apple voice-cast');
+        assert.equal(fs.existsSync(toneHitFile), false, 'Default config must NEVER execute Apple voice-tone');
+        assert.equal(llmCalls, 1, 'Default config must use local LLM caster directly');
+        assert.deepEqual(plannedDefault.parts.map(p => p.label), ['Elena', 'Marcus']);
+
+        // 6b. Opt-in (appleModels: true): runs voice-cast first and still falls back to local LLM caster on guardrail refusal
+        const relayOptIn = createVoiceRelay({
+            memory: createMemoryStore(),
+            userKey: () => 'u-optin',
+            engine: fakeEngine,
+            tts: { root: fakeTtsRoot, appleModels: true },
+            worker: { available: () => true, idleForPreview: () => true, render: async () => makePcmWav({ frames: 2400 }), pause() {}, close() {} },
+            catalog: () => [],
+        });
+        t.after(() => relayOptIn.close());
+        const stOptIn = await relayOptIn.dispatch({
+            user: { directories: dirs },
+            body: { avatar: 'Narrator.png', file: 'CastFb', tryId: '', integrity: 'int-fb-1', action: 'settings' },
+        });
+        assert.equal(stOptIn.capabilities.cast, 'apple', 'Opted-in appleModels reports apple cast capability');
+        assert.equal(stOptIn.capabilities.appleModels, true);
+
+        const plannedOptIn = await relayOptIn.dispatch({
+            user: { directories: dirs },
+            body: { avatar: 'Narrator.png', file: 'CastFb', tryId: '', integrity: 'int-fb-1', action: 'plan', mode: 'dialogue', index: 1, expected: savedMes },
+        });
+        assert.equal(fs.existsSync(castHitFile), true, 'Opted-in appleModels must attempt Apple voice-cast');
+        assert.equal(llmCalls, 2, 'When opted-in Apple voice-cast returns empty/null, relay must fall back to local LLM caster');
+        assert.deepEqual(plannedOptIn.parts.map(p => p.label), ['Elena', 'Marcus']);
+    }
+
+    // 7. Un-carded character discovery (person verb / pronoun follow-up / self-introduction) & unpromoted role epithets
+    {
+        const spriteRules = {
+            voiceArchetypes: {
+                enabled: true,
+                archetypes: [{ id: 'sprite', label: 'Sprite', nounPattern: 'sprites?', subtypes: [] }],
+            },
+        };
+        // 7a. Un-carded character subject ("Alden watches...") and self-intro ("I am Dorian Vale,") enter candidates
+        let seenUncarded = null;
+        const pUncarded = [
+            'Alden watches Elena across the table. He picks up a goblet.',
+            '"Your staff is bold," he says.',
+        ].join('\n\n');
+        const aUncarded = startAttribution(parsePassage(pUncarded), {
+            rows, defaults: ['Elena'], player: true, scene: { active: ['Elena'], prior: new Map() },
+        });
+        await aUncarded.finish(async (req) => { seenUncarded = req; return { 1: 'Alden' }; }, '');
+        assert.ok(seenUncarded?.candidates.includes('Alden'), 'Un-carded narration subject with animate verb / pronoun must enter candidates');
+        assert.equal(aUncarded.spans.filter(s => s.dialogue)[0].speaker, 'Alden');
+
+        let seenIntro = null;
+        const pIntro = [
+            'The stranger stops at the doorway.',
+            '"I am Dorian Vale," he announces.',
+        ].join('\n\n');
+        const aIntro = startAttribution(parsePassage(pIntro), {
+            rows, defaults: ['Elena'], player: true, scene: { active: ['Elena'], prior: new Map() },
+        });
+        await aIntro.finish(async (req) => { seenIntro = req; return { 1: 'Dorian Vale' }; }, '');
+        assert.ok(seenIntro?.candidates.includes('Dorian Vale'), 'Self-introduction full name inside dialogue must enter candidates');
+        assert.equal(aIntro.spans.filter(s => s.dialogue)[0].speaker, 'Dorian Vale');
+
+        // 7b. Paragraph-opening generic role epithet ("the male sprite") delegates to caster with `epithet` hint
+        //     and promotes both primary & linked continuation quotes, without tripping ellipsis stutter vocative rejection
+        let seenEpithet = null;
+        const pEpithet = [
+            'Bram steps forward, head bowed.',
+            'Clara follows behind him.',
+            '"Bram… Bram is sorry," the male sprite rasps. "Bram only meant to help."',
+        ].join('\n\n');
+        const aEpithet = startAttribution(parsePassage(pEpithet, spriteRules), {
+            rows, defaults: ['Clara'], player: true, scene: { active: ['Bram', 'Clara'], prior: new Map() }, worldRules: spriteRules,
+        });
+        assert.equal(aEpithet.unresolved(), true, 'Unpromoted generic role epithet must request casting when named candidates exist');
+        await aEpithet.finish(async (req) => { seenEpithet = req; return { 1: 'Bram', 2: 'Bram' }; }, '');
+        assert.equal(seenEpithet?.questions[0]?.epithet, 'male sprite');
+        assert.deepEqual(aEpithet.spans.filter(s => s.dialogue).map(s => s.speaker), ['Bram', 'Bram']);
+
+        // 7c. Genuine unnamed NPC role epithet restores cleanly to the role label when caster returns null
+        const pGuard = [
+            'Elena and Marcus reach the gate.',
+            '"Halt!" the guard barks. "Papers, now."',
+        ].join('\n\n');
+        const aGuard = startAttribution(parsePassage(pGuard), {
+            rows, defaults: ['Elena'], player: true, scene: { active: ['Elena', 'Marcus'], prior: new Map() },
+        });
+        await aGuard.finish(async () => ({ 1: null, 2: null }), '');
+        assert.deepEqual(aGuard.spans.filter(s => s.dialogue).map(s => s.speaker), ['guard', 'guard'], 'Null cast must restore generic role epithet for genuinely unnamed NPCs');
+    }
+
+    // 8. Real createEngine + front-door + onGeneration -> voices.beforeGeneration wiring must NEVER self-abort castWithLlm
+    {
+        const http = await import('node:http');
+        const { createEngine } = await import('../server/relay/engine.mjs');
+        let upstreamCompletions = 0;
+        const srv = http.createServer((req, res) => {
+            let raw = '';
+            req.on('data', c => { raw += c; });
+            req.on('end', () => {
+                if (req.url === '/v1/models') {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ data: [{ id: 'test-model' }] }));
+                    return;
+                }
+                if (req.url === '/props') {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ chat_template: '<|im_start|>{{content}}<|im_end|>' }));
+                    return;
+                }
+                if (req.url === '/v1/completions') {
+                    upstreamCompletions++;
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ choices: [{ text: '{"1":"Elena","2":"Marcus"}' }] }));
+                    return;
+                }
+                res.writeHead(404);
+                res.end();
+            });
+        });
+        await new Promise(r => srv.listen(0, '127.0.0.1', r));
+        t.after(() => srv.close());
+        const port = srv.address().port;
+
+        let onGenCount = 0;
+        let relayRef = null;
+        const eng = createEngine({
+            backend: 'openai-compat',
+            kcppHost: '127.0.0.1',
+            kcppPort: port,
+            protectTries: false,
+            onGeneration: () => {
+                onGenCount++;
+                relayRef?.beforeGeneration();
+            },
+            log: () => {},
+        });
+        await eng.listen();
+        t.after(() => eng.close());
+
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-live-wire-'));
+        t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+        const chatsDir = path.join(tmp, 'chats', 'Narrator');
+        const worldsDir = path.join(tmp, 'worlds');
+        fs.mkdirSync(chatsDir, { recursive: true });
+        fs.mkdirSync(worldsDir, { recursive: true });
+        fs.writeFileSync(path.join(worldsDir, 'BookWire.json'), JSON.stringify({
+            entries: {
+                0: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'], content: 'Navigator.' },
+                1: { uid: 1, comment: 'Marcus', depart_type: 'character', key: ['Marcus'], content: 'Watchman.' },
+            },
+        }));
+        const mes = 'Elena and Marcus stand on the pier.\n\n"Did you hear that?"\n\n"Only the tide."';
+        fs.writeFileSync(path.join(chatsDir, 'WireStory.jsonl'), [
+            { chat_metadata: { integrity: 'int-wire-1', book: 'BookWire', depart: { title: 'WireStory' } } },
+            { is_user: false, is_system: false, mes },
+        ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+        const llmBusy = () => !!(eng.busy || eng.door.active || eng.door.holding || !eng.door.listening);
+        relayRef = createVoiceRelay({
+            memory: createMemoryStore(),
+            userKey: () => 'u-wire',
+            engine: eng,
+            tts: { root: path.join(tmp, 'no-tts') },
+            busy: llmBusy,
+            llmBusy,
+            worker: { available: () => true, idleForPreview: () => true, render: async () => makePcmWav({ frames: 2400 }), pause() {}, close() {} },
+            catalog: () => [],
+        });
+        t.after(() => relayRef.close());
+
+        const planned = await relayRef.dispatch({
+            user: { directories: { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir } },
+            body: { avatar: 'Narrator.png', file: 'WireStory', tryId: '', integrity: 'int-wire-1', action: 'plan', mode: 'dialogue', index: 0, expected: mes },
+        });
+        assert.equal(upstreamCompletions, 1, 'castWithLlm through real front-door must succeed in 1 call without self-aborting');
+        assert.equal(onGenCount, 0, 'Voice helper completions must NOT fire onGeneration -> voices.beforeGeneration');
+        assert.deepEqual(planned.parts.map(p => p.label), ['Elena', 'Marcus']);
+
+        // Non-voice story completion MUST still trigger onGeneration so voice yields GPU priority
+        const storyRes = await eng.complete({
+            body: { prompt: 'You step through the gate.', max_tokens: 8, stream: false },
+            ctx: { user: 'u-wire', role: 'admin', avatar: 'Narrator.png', chat: 'WireStory' },
+            telemetry: { kind: 'story' },
+        });
+        assert.equal(storyRes.status, 200);
+        assert.equal(onGenCount, 1, 'Non-voice story completions must still fire onGeneration');
+    }
+});

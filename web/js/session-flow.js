@@ -69,14 +69,21 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
             store.state.generating = { active: true, submitting: false, jobId: pending.id, relayStarted: true, startedAt: Date.now(), controller: abortCtrl, liveIndex: slot.targetMsgIdx, done: recoverDone };
             renderAll();
             renderer.scrollToBottom(false);
-            turnRunner.beginProgress(pending.state === 'queued' ? "Waiting for the host's GPU…" : 'Catching up…');
+            const pendingWaitLabel = () => {
+                const r = store.state.models?.routing;
+                const lockedLocal = Boolean(session.tryId && (session.tryLocalOnly || r?.effectiveTryMode === 'local'));
+                return (r?.apiEnabled && r.storyRoute === 'api' && !lockedLocal)
+                    ? `Waiting for ${r.providerLabel || 'remote API'}…`
+                    : "Waiting for the host's GPU…";
+            };
+            turnRunner.beginProgress(pending.state === 'queued' ? pendingWaitLabel() : 'Catching up…');
             try {
                 const res = await resumePendingTurn({
                     api,
                     id: pending.id,
                     signal: combinedSignal,
                     onQueued: () => {
-                        if (store.isCurrent(gen)) turnRunner.beginProgress("Waiting for the host's GPU…");
+                        if (store.isCurrent(gen)) turnRunner.beginProgress(pendingWaitLabel());
                     },
                     onToken: ({ text }) => {
                         if (!store.isCurrent(gen)) return;
@@ -108,6 +115,9 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                         if (!session.tryId) alreadyDeliveredReload = true;
                     } else {
                         await finalizeTurnOnError(session, slot, { renderer, persistCurrentStory });
+                        if (err?.fatalSseError && err?.message && !combinedSignal.aborted) {
+                            toast(err.message, 'error', 6000);
+                        }
                     }
                 }
             } finally {
@@ -129,6 +139,14 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
     async function warmUpColdStory(gen) {
         const { session } = store.state;
         const { painter, turnRunner } = deps();
+        const routing = store.state.models?.routing;
+        const remoteStory = Boolean(
+            routing?.apiEnabled
+            && (session.tryId
+                ? (!session.tryLocalOnly && routing.effectiveTryMode === 'api-warn')
+                : routing.storyRoute === 'api'),
+        );
+        if (remoteStory) return;
         if (!store.isCurrent(gen) || store.state.generating.active || painter.isPainting) return;
         const msgs = store.getMessages();
         if (msgs.length < 4) return;
@@ -166,6 +184,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
         avatar,
         file,
         tryId = '',
+        tryLocalOnly = false,
         parent = '',
         bookHint = '',
         fallbackCharName = '',
@@ -192,7 +211,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
             const character = store.state.characters.find(c => c.avatar === avatar)
                 || { avatar, name: fallbackCharName || avatar.replace(/\.png$/i, '') };
             const book = bookHint || lines[0]?.chat_metadata?.book || '';
-            const session = store.beginSession({ avatar, file, tryId, parent, book, stamp, lines, character });
+            const session = store.beginSession({ avatar, file, tryId, tryLocalOnly: Boolean(tryLocalOnly), parent, book, stamp, lines, character });
             session.windowStats = store.getMeta().windowStats || null;
             session.coldOpen = true;
             if (!isTry) saveLastOpenedStory(avatar, file);
@@ -250,6 +269,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
             avatar: tryInfo.avatar,
             file: tryInfo.file,
             tryId: tryInfo.id,
+            tryLocalOnly: Boolean(tryInfo.localOnly),
             parent: tryInfo.parent || '',
             bookHint: tryInfo.book || '',
             fallbackCharName: tryInfo.character || 'Depart Narrator',
@@ -289,6 +309,10 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
         if (!cur.avatar || !cur.file || cur.tryId) return;
         if (store.state.generating.active || store.state.generating.submitting) {
             toast('Wait for the current reply to finish before starting a Try.', 'info');
+            return;
+        }
+        if (store.state.models?.routing?.effectiveTryMode === 'api-blocked') {
+            toast('Tries are disabled while using a remote API. Allow remote Tries in Story Tools -> AI or configure a local model.', 'error', 6000);
             return;
         }
         const mySeq = ++openSeq;
@@ -347,6 +371,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                 avatar: cur.avatar,
                 file: tryFile,
                 tryId: created.id,
+                tryLocalOnly: Boolean(created.localOnly),
                 parent: cur.file,
                 book: tryBook,
                 stamp: savedChat.stamp,

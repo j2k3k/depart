@@ -9,6 +9,7 @@
  *   plus one-click Copy buttons for command snippets.
  */
 import { LOCAL_LLM_PRESETS, resolveLlmPreset } from '../../shared/lib/recommended-models.js';
+import { DEFAULT_REMOTE_MAX_CONTEXT, getRemoteProvider } from '../../shared/lib/remote-providers.js';
 import {
     defaultPainterUnloadLlm,
     formatHostForUrl,
@@ -117,6 +118,8 @@ function createHelpApi() {
         status: () => api.getSetupStatus(),
         probeLlm: (p) => api.probeSetup(p),
         applyLlm: (p) => api.applySetup(p, undefined, false),
+        probeApi: (p) => api.probeRemoteApi(p, undefined, false),
+        applyApi: (p) => api.applyRemoteApi(p, undefined, false),
         probeAddon: (p) => api.probeAddon(p),
         applyAddon: (p) => api.applyAddon(p, undefined, false),
         previewVoice: (p, sig) => api.previewVoice(p, sig),
@@ -276,15 +279,41 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         }
     }
 
-    const dirty = { story: false, playerName: false, modelsDir: false, voices: false, painting: false };
+    const dirty = { story: false, api: false, playerName: false, modelsDir: false, voices: false, painting: false };
+
+    let pendingInitialApiMode = (() => {
+        try {
+            const q = new URLSearchParams(globalThis.location?.search || '').get('mode');
+            if (q === 'api' || q === 'hybrid') return q;
+        } catch { /* ignore */ }
+        return '';
+    })();
 
     const storyDraft = {
         preset: 'koboldcpp', backend: 'koboldcpp', host: '127.0.0.1', port: 5011,
         model: '', modelsDir: '', playerName: 'Traveler', advancedOpen: false,
     };
+    const apiDraft = {
+        mode: pendingInitialApiMode || 'local', // 'local' | 'hybrid' | 'api'
+        provider: 'openrouter',
+        protocol: 'openai-chat',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: '',
+        hasSavedKey: false,
+        clearApiKey: false,
+        model: '',
+        helperModel: '',
+        maxContext: DEFAULT_REMOTE_MAX_CONTEXT,
+        storyRoute: 'api',
+        helperRoute: 'local',
+        remoteTries: 'auto',
+        discoveredModels: [],
+        modelFilter: '',
+        suggestedPrivateHost: '',
+    };
     const voiceDraft = {
         backend: 'openai-tts', endpoint: 'http://127.0.0.1:8880',
-        model: 'kokoro', defaultVoice: 'af_heart', voices: [], advancedOpen: false,
+        model: 'kokoro', defaultVoice: 'af_heart', appleModels: false, voices: [], advancedOpen: false,
     };
     const paintDraft = {
         preset: 'forge', provider: 'sd-webui', endpoint: 'http://127.0.0.1:7860',
@@ -322,7 +351,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         const presets = res?.presets || LOCAL_LLM_PRESETS;
         if (cur) {
             if (!dirty.story || reset === 'story') {
-                storyDraft.backend = cur.backend || 'koboldcpp';
+                storyDraft.backend = cur.backend === 'none' ? 'koboldcpp' : (cur.backend || 'koboldcpp');
                 storyDraft.host = cur.host || '127.0.0.1';
                 storyDraft.port = cur.port || 5011;
                 storyDraft.model = cur.model || '';
@@ -332,12 +361,34 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             if (!dirty.modelsDir || reset === 'story') storyDraft.modelsDir = cur.modelsDir || '';
             if (!dirty.playerName || reset === 'story') storyDraft.playerName = cur.playerName || 'Traveler';
         }
+        const apiInfo = res?.api || null;
+        if (apiInfo && (!dirty.api || reset === 'story')) {
+            const initMode = pendingInitialApiMode;
+            pendingInitialApiMode = '';
+            const derivedMode = apiInfo.enabled
+                ? (cur?.backend === 'none' ? 'api' : 'hybrid')
+                : (initMode || 'local');
+            apiDraft.mode = derivedMode;
+            apiDraft.provider = apiInfo.provider || 'openrouter';
+            apiDraft.protocol = apiInfo.protocol || getRemoteProvider(apiDraft.provider).protocol;
+            apiDraft.baseUrl = apiInfo.baseUrl || getRemoteProvider(apiDraft.provider).baseUrl || '';
+            apiDraft.hasSavedKey = Boolean(apiInfo.enabled && apiInfo.hasApiKey);
+            apiDraft.apiKey = '';
+            apiDraft.clearApiKey = false;
+            apiDraft.model = apiInfo.model || '';
+            apiDraft.helperModel = apiInfo.helperModel || '';
+            apiDraft.maxContext = Number(apiInfo.maxContext || DEFAULT_REMOTE_MAX_CONTEXT);
+            apiDraft.storyRoute = apiInfo.enabled ? (apiInfo.storyRoute || 'api') : (derivedMode === 'local' ? 'local' : 'api');
+            apiDraft.helperRoute = apiInfo.enabled ? (apiInfo.helperRoute || 'local') : (derivedMode === 'api' ? 'api' : 'local');
+            apiDraft.remoteTries = apiInfo.remoteTries || 'auto';
+        }
 
         const apple = isAppleSilicon(res?.hardware);
         const tts = res?.tts || {};
         const hitTts = tts.detected?.[0];
         if (hitTts?.voices?.length) voiceDraft.voices = hitTts.voices;
         if (!dirty.voices || reset === 'voices') {
+            voiceDraft.appleModels = Boolean(tts.appleModels);
             if (tts.backend === 'none' && (skipped.has('voices') || voiceDraft.backend === 'none')) {
                 voiceDraft.backend = 'none';
             } else if (tts.backend === 'openai-tts' && tts.endpoint) {
@@ -580,16 +631,17 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 ? { ok: true, text: `${tag}Depart Gate is enabled for private phone & tablet access.` }
                 : { ok: false, tone: 'warn', text: `${tag}local browser mode only (Depart Gate is off).` };
         }
+        const storyReady = Boolean(data?.current?.connected || (data?.api?.enabled && data?.api?.model));
         return {
-            ok: Boolean(data?.current?.connected),
-            tone: data?.current?.connected ? undefined : 'warn',
+            ok: storyReady,
+            tone: storyReady ? undefined : 'warn',
             text: `${tag}Story AI: ${stepBadge('story').text} · Read Aloud: ${stepBadge('voices').text} · Scene Painting: ${stepBadge('painting').text}.`,
         };
     }
 
     function stepBadge(id) {
         if (id === 'story') {
-            if (data?.current?.connected) return { cls: 'is-ready', text: 'Ready' };
+            if (data?.current?.connected || (data?.api?.enabled && data?.api?.model)) return { cls: 'is-ready', text: 'Ready' };
             if (data?.localFiles?.kcppBinaryFound && data?.localFiles?.ggufCount > 0) return { cls: 'is-ready', text: 'Installed' };
             return { cls: 'is-needed', text: 'Required' };
         }
@@ -670,14 +722,29 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             if (m && m.value.trim() !== storyDraft.model) { storyDraft.model = m.value.trim(); dirty.story = true; }
             if (d && d.value.trim() !== storyDraft.modelsDir) { storyDraft.modelsDir = d.value.trim(); dirty.modelsDir = true; }
             if (n && n.value.trim() !== storyDraft.playerName) { storyDraft.playerName = n.value.trim(); dirty.playerName = true; }
+            const ap = q('#hsApiProvider'), apr = q('#hsApiProtocol'), ab = q('#hsApiBaseUrl'), ak = q('#hsApiKey'), ack = q('#hsApiClearKey');
+            const am = q('#hsApiModel'), ahm = q('#hsApiHelperModel'), amc = q('#hsApiMaxCtx'), art = q('#hsApiRemoteTries'), asr = q('#hsApiStoryRoute'), ahr = q('#hsApiHelperRoute'), amf = q('#hsApiModelFilter');
+            if (ap && ap.value !== apiDraft.provider) { apiDraft.provider = ap.value; dirty.api = true; }
+            if (apr && apr.value !== apiDraft.protocol) { apiDraft.protocol = apr.value; dirty.api = true; }
+            if (ab && ab.value.trim() !== apiDraft.baseUrl) { apiDraft.baseUrl = ab.value.trim(); dirty.api = true; }
+            if (ak && ak.value !== apiDraft.apiKey) { apiDraft.apiKey = ak.value; dirty.api = true; }
+            if (ack && Boolean(ack.checked) !== apiDraft.clearApiKey) { apiDraft.clearApiKey = Boolean(ack.checked); dirty.api = true; }
+            if (am && am.value.trim() !== apiDraft.model) { apiDraft.model = am.value.trim(); dirty.api = true; }
+            if (ahm && ahm.value.trim() !== apiDraft.helperModel) { apiDraft.helperModel = ahm.value.trim(); dirty.api = true; }
+            if (amc && Number(amc.value) && Number(amc.value) !== apiDraft.maxContext) { apiDraft.maxContext = Number(amc.value); dirty.api = true; }
+            if (art && art.value !== apiDraft.remoteTries) { apiDraft.remoteTries = art.value; dirty.api = true; }
+            if (asr && asr.value !== apiDraft.storyRoute) { apiDraft.storyRoute = asr.value; dirty.api = true; }
+            if (ahr && ahr.value !== apiDraft.helperRoute) { apiDraft.helperRoute = ahr.value; dirty.api = true; }
+            if (amf) apiDraft.modelFilter = amf.value;
         } else if (step === 'voices') {
-            const ep = q('#hsTtsEndpoint'), mod = q('#hsTtsModel'), v = q('#hsTtsVoice');
+            const ep = q('#hsTtsEndpoint'), mod = q('#hsTtsModel'), v = q('#hsTtsVoice'), am = q('#hsTtsAppleModels');
             if (ep && ep.value.trim() !== voiceDraft.endpoint) { voiceDraft.endpoint = ep.value.trim(); dirty.voices = true; }
             if (mod && mod.value.trim() !== voiceDraft.model) { voiceDraft.model = mod.value.trim(); dirty.voices = true; }
             if (v) {
                 const nextV = v.value.trim() || voiceDraft.defaultVoice;
                 if (nextV !== voiceDraft.defaultVoice) { voiceDraft.defaultVoice = nextV; dirty.voices = true; }
             }
+            if (am && Boolean(am.checked) !== voiceDraft.appleModels) { voiceDraft.appleModels = Boolean(am.checked); dirty.voices = true; }
         } else if (step === 'painting') {
             const ep = q('#hsPaintEndpoint'), mod = q('#hsPaintModel'), un = q('#hsPaintUnload');
             if (ep && ep.value.trim() !== paintDraft.endpoint) { paintDraft.endpoint = ep.value.trim(); dirty.painting = true; }
@@ -694,8 +761,22 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         }
     }
 
+    function syncSavedApiKeyFlag() {
+        const saved = data?.api;
+        if (!saved?.enabled || !saved?.hasApiKey) {
+            apiDraft.hasSavedKey = false;
+            return;
+        }
+        const savedBase = String(saved.baseUrl || '').trim().replace(/\/+$/, '');
+        const draftBase = String(apiDraft.baseUrl || '').trim().replace(/\/+$/, '');
+        const savedProto = String(saved.protocol || 'openai-chat').trim().toLowerCase();
+        const draftProto = String(apiDraft.protocol || 'openai-chat').trim().toLowerCase();
+        apiDraft.hasSavedKey = Boolean(savedBase && savedBase === draftBase && savedProto === draftProto);
+    }
+
     function render() {
         if (destroyed) return;
+        syncSavedApiKeyFlag();
         if (!isAdmin) {
             setHtml(rootEl, html`
                 <div class="dep-card dep-card-compact">
@@ -719,7 +800,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         const stepIdx = SETUP_STEPS.findIndex(s => s.id === step);
         const pct = Math.round(((stepIdx + 1) / SETUP_STEPS.length) * 100);
         const navBusy = Boolean(busyAction && busyAction !== 'preview-voice');
-        const panel = step === 'story' ? renderStoryStep({ data, storyDraft, download, engineLaunch, storyMsg: stepMsgs.story, busyAction })
+        const panel = step === 'story' ? renderStoryStep({ data, storyDraft, apiDraft, download, engineLaunch, storyMsg: stepMsgs.story, busyAction })
             : (step === 'voices' ? renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg: stepMsgs.voices, busyAction, previewingVoice })
                 : (step === 'painting' ? renderPaintingStep({ data, storyDraft, paintDraft, paintMsg: stepMsgs.painting, busyAction })
                     : (step === 'remote' ? renderRemoteStep({ data, remoteMsg: stepMsgs.remote, busyAction })
@@ -747,6 +828,123 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
 
     function wire() {
         rootEl.querySelector('#hsStoryAdv')?.addEventListener('toggle', (e) => { storyDraft.advancedOpen = Boolean(e.target.open); });
+        rootEl.querySelectorAll('[data-story-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                syncInputs();
+                const nextMode = btn.dataset.storyMode;
+                if (!nextMode || nextMode === apiDraft.mode) return;
+                apiDraft.mode = nextMode;
+                if (nextMode === 'local') {
+                    apiDraft.apiKey = '';
+                    apiDraft.clearApiKey = false;
+                } else if (nextMode === 'api') {
+                    apiDraft.storyRoute = 'api';
+                    apiDraft.helperRoute = 'api';
+                } else if (nextMode === 'hybrid' && apiDraft.storyRoute !== 'api') {
+                    apiDraft.storyRoute = 'api';
+                    apiDraft.helperRoute = 'local';
+                }
+                dirty.api = true;
+                stepMsgs.story = null;
+                render();
+            });
+        });
+        const apiKeyEl = rootEl.querySelector('#hsApiKey');
+        if (apiKeyEl) {
+            if (apiDraft.apiKey) apiKeyEl.value = apiDraft.apiKey;
+            apiKeyEl.addEventListener('input', () => {
+                apiDraft.apiKey = apiKeyEl.value;
+                if (apiKeyEl.value.trim()) {
+                    apiDraft.clearApiKey = false;
+                    const clr = rootEl.querySelector('#hsApiClearKey');
+                    if (clr) clr.checked = false;
+                }
+                dirty.api = true;
+            });
+        }
+        rootEl.querySelector('#hsApiClearKey')?.addEventListener('change', (e) => {
+            apiDraft.clearApiKey = Boolean(e.target.checked);
+            if (apiDraft.clearApiKey) {
+                apiDraft.apiKey = '';
+                const ak = rootEl.querySelector('#hsApiKey');
+                if (ak) ak.value = '';
+            }
+            dirty.api = true;
+        });
+        rootEl.querySelector('#hsApiBaseUrl')?.addEventListener('change', () => {
+            syncInputs();
+            render();
+        });
+        rootEl.querySelector('#hsApiProtocol')?.addEventListener('change', () => {
+            syncInputs();
+            render();
+        });
+        rootEl.querySelector('#hsApiProvider')?.addEventListener('change', (e) => {
+            syncInputs();
+            const nextProv = e.target.value || 'custom';
+            const p = getRemoteProvider(nextProv);
+            apiDraft.provider = nextProv;
+            apiDraft.protocol = p.protocol;
+            apiDraft.baseUrl = p.baseUrl || '';
+            apiDraft.apiKey = '';
+            apiDraft.clearApiKey = false;
+            apiDraft.model = '';
+            apiDraft.helperModel = '';
+            apiDraft.modelFilter = '';
+            apiDraft.discoveredModels = [];
+            apiDraft.suggestedPrivateHost = '';
+            dirty.api = true;
+            stepMsgs.story = null;
+            render();
+        });
+        rootEl.querySelector('#hsApiModelFilter')?.addEventListener('input', (e) => {
+            const caretStart = e.target.selectionStart ?? e.target.value.length;
+            const caretEnd = e.target.selectionEnd ?? caretStart;
+            syncInputs();
+            apiDraft.modelFilter = e.target.value;
+            render();
+            const nextInp = rootEl.querySelector('#hsApiModelFilter');
+            if (nextInp) {
+                nextInp.focus();
+                nextInp.setSelectionRange?.(caretStart, caretEnd);
+            }
+        });
+        rootEl.querySelectorAll('[data-pick-private-host]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                syncInputs();
+                const ph = btn.dataset.pickPrivateHost || '';
+                if (!ph) return;
+                const hasPort = ph.startsWith('[') ? ph.includes(']:') : ph.includes(':');
+                apiDraft.provider = 'custom';
+                apiDraft.protocol = 'openai-chat';
+                apiDraft.baseUrl = hasPort ? `http://${ph}/v1` : `https://${ph}/v1`;
+                apiDraft.apiKey = '';
+                apiDraft.clearApiKey = false;
+                apiDraft.model = '';
+                apiDraft.helperModel = '';
+                apiDraft.modelFilter = '';
+                apiDraft.discoveredModels = [];
+                apiDraft.suggestedPrivateHost = '';
+                dirty.api = true;
+                render();
+            });
+        });
+        rootEl.querySelectorAll('[data-pick-api-story]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                syncInputs();
+                apiDraft.model = btn.dataset.pickApiStory || '';
+                dirty.api = true;
+                render();
+            });
+        });
+        rootEl.querySelectorAll('[data-pick-api-helper]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                syncInputs();
+                apiDraft.helperModel = btn.dataset.pickApiHelper || '';
+                dirty.api = true;
+                render();
+            });
+        });
         rootEl.querySelector('#hsVoiceAdv')?.addEventListener('toggle', (e) => { voiceDraft.advancedOpen = Boolean(e.target.open); });
         rootEl.querySelector('#hsPaintAdv')?.addEventListener('toggle', (e) => { paintDraft.advancedOpen = Boolean(e.target.open); });
         rootEl.querySelector('#hsTtsVoicePick')?.addEventListener('change', (e) => {
@@ -767,6 +965,10 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             voiceDraft.defaultVoice = v;
             dirty.voices = true;
             render();
+        });
+        rootEl.querySelector('#hsTtsAppleModels')?.addEventListener('change', (e) => {
+            voiceDraft.appleModels = Boolean(e.target.checked);
+            dirty.voices = true;
         });
         rootEl.querySelector('#hsPaintProviderSel')?.addEventListener('change', (e) => {
             syncInputs();
@@ -1020,6 +1222,41 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                             return true;
                         },
                     });
+                } else if (act === 'probe-api') {
+                    await runInlineProbe({
+                        act,
+                        stepId: 'story',
+                        busyLabel: 'Testing…',
+                        pendingText: `Testing connection to ${apiDraft.baseUrl || apiDraft.provider}…`,
+                        fallbackErr: 'Remote API test failed.',
+                        fn: async () => {
+                            apiDraft.suggestedPrivateHost = '';
+                            try {
+                                const r = await api.probeApi({
+                                    provider: apiDraft.provider,
+                                    protocol: apiDraft.protocol,
+                                    baseUrl: apiDraft.baseUrl,
+                                    apiKey: apiDraft.apiKey,
+                                    clearApiKey: apiDraft.clearApiKey,
+                                    model: apiDraft.model,
+                                    maxContext: apiDraft.maxContext,
+                                });
+                                if (Array.isArray(r?.models) && r.models.length) {
+                                    apiDraft.discoveredModels = r.models;
+                                    if (!apiDraft.model) apiDraft.model = r.models[0].id;
+                                }
+                                if (r?.suggestedHostPort) apiDraft.suggestedPrivateHost = r.suggestedHostPort;
+                                stepMsgs.story = r?.ok
+                                    ? { ok: true, text: `Connected to ${apiDraft.provider}${r.models?.length ? ` (${r.models.length} models loaded)` : ''}.` }
+                                    : { ok: false, text: r?.error || 'Could not reach Remote API endpoint.' };
+                                return true;
+                            } catch (err) {
+                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
+                                stepMsgs.story = { ok: false, text: err?.message || 'Remote API test failed.' };
+                                return true;
+                            }
+                        },
+                    });
                 } else if (act === 'probe-story') {
                     await runInlineProbe({
                         act,
@@ -1042,6 +1279,40 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                     });
                 } else if (act === 'save-story') {
                     await runAction(act, 'story', 'Could not save Story AI settings.', async () => {
+                        apiDraft.suggestedPrivateHost = '';
+                        if (apiDraft.mode === 'api') {
+                            try {
+                                await api.applyApi({
+                                    enabled: true,
+                                    provider: apiDraft.provider,
+                                    protocol: apiDraft.protocol,
+                                    baseUrl: apiDraft.baseUrl,
+                                    apiKey: apiDraft.apiKey,
+                                    clearApiKey: apiDraft.clearApiKey,
+                                    model: apiDraft.model,
+                                    helperModel: apiDraft.helperModel,
+                                    maxContext: apiDraft.maxContext,
+                                    storyRoute: 'api',
+                                    helperRoute: 'api',
+                                    remoteTries: apiDraft.remoteTries,
+                                    disableLocal: true,
+                                    ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
+                                });
+                            } catch (err) {
+                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
+                                throw err;
+                            }
+                            apiDraft.apiKey = '';
+                            apiDraft.clearApiKey = false;
+                            dirty.story = false;
+                            dirty.api = false;
+                            dirty.playerName = false;
+                            await refreshStatus({ silent: true, reset: 'story', skipRender: true });
+                            stepMsgs.story = null;
+                            setStep('voices');
+                            return;
+                        }
+
                         const sendModelsDir = storyDraft.backend === 'koboldcpp'
                             && dirty.modelsDir
                             && storyDraft.modelsDir
@@ -1052,7 +1323,36 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                             ...(sendModelsDir ? { modelsDir: storyDraft.modelsDir } : {}),
                             ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
                         });
+                        if (apiDraft.mode === 'hybrid') {
+                            try {
+                                await api.applyApi({
+                                    enabled: true,
+                                    provider: apiDraft.provider,
+                                    protocol: apiDraft.protocol,
+                                    baseUrl: apiDraft.baseUrl,
+                                    apiKey: apiDraft.apiKey,
+                                    clearApiKey: apiDraft.clearApiKey,
+                                    model: apiDraft.model,
+                                    helperModel: apiDraft.helperModel,
+                                    maxContext: apiDraft.maxContext,
+                                    storyRoute: apiDraft.storyRoute,
+                                    helperRoute: apiDraft.helperRoute,
+                                    remoteTries: apiDraft.remoteTries,
+                                    disableLocal: false,
+                                });
+                            } catch (err) {
+                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
+                                throw err;
+                            }
+                            apiDraft.apiKey = '';
+                            apiDraft.clearApiKey = false;
+                        } else if (data?.api?.enabled) {
+                            await api.applyApi({ enabled: false, clearApiKey: false });
+                            apiDraft.apiKey = '';
+                            apiDraft.clearApiKey = false;
+                        }
                         dirty.story = false;
+                        dirty.api = false;
                         dirty.playerName = false;
                         dirty.modelsDir = false;
                         await refreshStatus({ silent: true, reset: 'story', skipRender: true });
@@ -1168,9 +1468,15 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                     });
                 } else if (act === 'save-voices') {
                     const chosen = voiceDraft.backend;
+                    const apple = isAppleSilicon(data?.hardware);
                     await saveAddonStep({
                         act, chosen, skipKey: 'voices', nextStep: 'painting', label: 'Read Aloud',
-                        payload: { kind: 'tts', backend: chosen, ...(chosen === 'openai-tts' ? { endpoint: voiceDraft.endpoint, model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice } : {}) },
+                        payload: {
+                            kind: 'tts',
+                            backend: chosen,
+                            ...(chosen === 'openai-tts' ? { endpoint: voiceDraft.endpoint, model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice } : {}),
+                            ...(chosen !== 'none' && apple ? { appleModels: Boolean(voiceDraft.appleModels) } : {}),
+                        },
                         getReady: (r) => (r?.probe ? Boolean(r.probe.ok) : (r?.tts?.ready ?? Boolean(data?.optional?.ttsReady))),
                         getNotReadyMsg: () => friendlyVoiceNotice({ saved: true }),
                         keepNone: () => { voiceDraft.backend = 'none'; },
@@ -1218,6 +1524,8 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         refreshStatus,
         destroy: () => {
             destroyed = true;
+            apiDraft.apiKey = '';
+            apiDraft.clearApiKey = false;
             stopVoicePreview();
             stopDownloadPoll();
             stopEnginePoll();

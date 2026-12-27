@@ -245,6 +245,16 @@ export function createExtrasController({
             relay: health ? {
                 ok: !!health.ok,
                 version: health.version,
+                backend: health.backend || 'koboldcpp',
+                routing: health.routing ? {
+                    apiEnabled: !!health.routing.apiEnabled,
+                    localAvailable: !!health.routing.localAvailable,
+                    storyRoute: health.routing.storyRoute || 'local',
+                    helperRoute: health.routing.helperRoute || 'local',
+                    provider: health.routing.provider || '',
+                    isPrivateEndpoint: !!health.routing.isPrivateEndpoint,
+                    providerLabel: health.routing.isPrivateEndpoint ? 'private-lan' : (health.routing.providerLabel || ''),
+                } : null,
                 frontDoorListening: !!health.frontDoor?.listening,
                 frontDoorActive: !!health.frontDoor?.active,
                 frontDoorRecovery: !!health.frontDoor?.recovery,
@@ -282,7 +292,7 @@ export function createExtrasController({
                 <div class="dep-debug-grid">
                     <div class="dep-card dep-card-compact">
                         <strong>Relay</strong>
-                        <div class="dep-muted">${report.relay.ok ? `v${report.relay.version} · Door ${report.relay.frontDoorListening ? 'UP' : 'DOWN'}` : 'Offline'}</div>
+                        <div class="dep-muted">${report.relay.ok ? (report.relay.backend === 'none' ? `v${report.relay.version} · Remote API${report.relay.routing?.providerLabel ? ` (${report.relay.routing.providerLabel})` : ''}` : `v${report.relay.version} · Door ${report.relay.frontDoorListening ? 'UP' : 'DOWN'}`) : 'Offline'}</div>
                     </div>
                     <div class="dep-card dep-card-compact">
                         <strong>Painter</strong>

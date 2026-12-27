@@ -255,6 +255,80 @@ async function budgetTurnEntries(entries, injectedIndices, { baseTokens, history
     };
 }
 
+const REMOTE_CONTINUE_INSTRUCTION = 'Continue the story seamlessly from the exact last sentence above without repeating or recapping it.';
+
+/**
+ * Converts Depart's structured `turns` (`{ role, content, stable }`) into strict
+ * chat-API `{ system, systemStable, messages, stablePrefixMsgCount }` suitable for
+ * both OpenAI Chat Completions and native Anthropic Messages.
+ *
+ * - Extracts ONLY leading `system` turns into top-level `system` (preserving prefix caches).
+ * - Folds mid-conversation `system` injections (Author's Note, depth Story Cards, `depart_bank`,
+ *   `finalInstruction`) into `user` messages and merges adjacent same-role entries so Anthropic's
+ *   strict `user`/`assistant` alternation is always satisfied.
+ * - Computes `stablePrefixMsgCount` strictly up to the last message composed exclusively of
+ *   `stable: true` turns.
+ */
+export function turnsToChatMessages(turns = [], { isContinue = false } = {}) {
+    const leadingSystem = [];
+    let systemStable = true;
+    let idx = 0;
+    while (idx < turns.length && turns[idx]?.role === 'system') {
+        if (!turns[idx].stable && leadingSystem.length > 0) break;
+        const text = String(turns[idx].content ?? '').trim();
+        if (text) {
+            if (!turns[idx].stable) break;
+            leadingSystem.push(text);
+        }
+        idx++;
+    }
+
+    const merged = [];
+    for (; idx < turns.length; idx++) {
+        const t = turns[idx];
+        const text = String(t?.content ?? '').trim();
+        if (!text) continue;
+        const role = t.role === 'assistant' ? 'assistant' : 'user';
+        const isStable = Boolean(t.stable);
+        const prev = merged.at(-1);
+        if (prev && prev.role === role) {
+            prev.content = `${prev.content}\n\n${text}`;
+            prev.allStable = prev.allStable && isStable;
+        } else {
+            merged.push({ role, content: text, allStable: isStable });
+        }
+    }
+
+    if (!merged.length) {
+        merged.push({ role: 'user', content: 'Begin the story.', allStable: false });
+    }
+    if (merged[0].role === 'assistant') {
+        merged.unshift({ role: 'user', content: '[Begin the story.]', allStable: true });
+    }
+
+    if (merged.at(-1).role === 'assistant') {
+        merged.push({ role: 'user', content: REMOTE_CONTINUE_INSTRUCTION, allStable: false });
+    } else if (isContinue) {
+        const last = merged.at(-1);
+        if (!last.content.includes(REMOTE_CONTINUE_INSTRUCTION)) {
+            last.content = `${last.content}\n\n${REMOTE_CONTINUE_INSTRUCTION}`;
+            last.allStable = false;
+        }
+    }
+
+    let stablePrefixMsgCount = 0;
+    while (stablePrefixMsgCount < merged.length && merged[stablePrefixMsgCount].allStable) {
+        stablePrefixMsgCount++;
+    }
+
+    return {
+        system: leadingSystem.join('\n\n'),
+        systemStable: leadingSystem.length > 0 && systemStable,
+        messages: merged.map(({ role, content }) => ({ role, content })),
+        stablePrefixMsgCount,
+    };
+}
+
 /** Assembles a complete story generation prompt + backend request payload. */
 export async function buildStoryRequest({
     chat = [],
@@ -415,9 +489,10 @@ export async function buildStoryRequest({
         };
     }
 
+    const isChatApi = apiType === 'remote-api' || Boolean(caps?.chatCompletions);
     let injectedIndices = rawInjectedIndices.slice();
     let cycleTurn = null;
-    if (isContinue && revTurns.length > 0) {
+    if (isContinue && !isChatApi && revTurns.length > 0) {
         cycleTurn = revTurns.shift();
         injectedIndices = injectedIndices.map(x => x - 1).filter(x => x >= 0);
     }
@@ -449,6 +524,41 @@ export async function buildStoryRequest({
     if (cleanFinal && (!cycleTurn || tailRole === 'assistant')) {
         turns.push({ role: 'system', content: cleanFinal, stable: false });
     }
+    if (isChatApi) {
+        const chatMessages = turnsToChatMessages(turns, {
+            isContinue: isContinue || (coreChat.length > 0 && !coreChat.at(-1)?.is_user),
+        });
+        const s = { ...SAMPLER_PRESETS.balanced.values, ...(samplers || {}) };
+        const stopStrings = user ? [`\n${user}:`] : [];
+        const params = {
+            api_type: 'remote-api',
+            ...(modelName ? { model: modelName } : {}),
+            system: chatMessages.system,
+            systemStable: chatMessages.systemStable,
+            messages: chatMessages.messages,
+            stablePrefixMsgCount: chatMessages.stablePrefixMsgCount,
+            max_tokens: maxTokens,
+            temperature: s.temperature ?? s.temp,
+            top_p: s.top_p,
+            stop: stopStrings,
+            stream,
+            skip_thinking: Boolean(skipThinking),
+            ...tryContextFields(tryContext),
+        };
+        return {
+            prompt: '',
+            messages: chatMessages.messages,
+            system: chatMessages.system,
+            systemStable: chatMessages.systemStable,
+            stablePrefixMsgCount: chatMessages.stablePrefixMsgCount,
+            stablePrefixEnd: null,
+            params,
+            inContextMessages: budgeted.inContextMessages,
+            fittedTokens: budgeted.fittedTokens,
+            steady, wi, blocks, gemma4: false, qwen4: false, capabilities: caps,
+        };
+    }
+
     const rendered = renderPromptTurns({
         turns,
         tailText: cycleTurn ? cycleTurn.content : '',

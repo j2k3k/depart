@@ -125,9 +125,9 @@ export function defaultPainterUnloadLlm({
     kcppHost = '127.0.0.1',
     kcppPort = 5011,
 } = {}) {
+    if (llmBackend !== 'koboldcpp') return false;
     if (provider === 'mflux') return true;
     if (provider !== 'sd-webui' && provider !== 'openai-images') return false;
-    if (llmBackend !== 'koboldcpp') return false;
     const fallbackPort = provider === 'openai-images' ? 8080 : 7860;
     return !isSameLoopbackEndpoint(endpoint, kcppHost, kcppPort, fallbackPort);
 }

@@ -538,10 +538,18 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         saveWorldRulesPack: (payload, signal) => jsonPost('/api/depart/world-rules/packs', payload, diskTryHdrs(), signal).then(r => r.data),
         deleteWorldRulesPack: (id, signal) => jsonDelete(`/api/depart/world-rules/packs/${encodeURIComponent(id)}`, signal, 20_000, diskTryHdrs()).then(r => r.data),
 
-        // Guided First-Run & Local AI Setup
+        // Guided First-Run, Local AI & Remote API Setup
+        listRemoteModels: ({ refresh = false } = {}, signal) =>
+            jsonGet(`${RELAY}/remote-models${refresh ? '?refresh=1' : ''}`, signal, 20_000).then(r => r.data),
+        updateRouting: (payload, signal, retryAfterUnlock = false) =>
+            jsonPost(`${RELAY}/routing`, payload, diskTryHdrs(), signal, 12_000, retryAfterUnlock).then(r => r.data),
         getSetupStatus: (signal) => jsonGet('/api/setup/status', signal, 10_000).then(r => r.data),
         probeSetup: (payload, signal) => jsonPost('/api/setup/probe', payload, {}, signal, 10_000).then(r => r.data),
         applySetup: (payload, signal, retryAfterUnlock = false) => jsonPost('/api/setup/apply', payload, diskTryHdrs(), signal, 15_000, retryAfterUnlock).then(r => r.data),
+        probeRemoteApi: (payload, signal, retryAfterUnlock = false) =>
+            jsonPost('/api/setup/probe-api', payload, {}, signal, 20_000, retryAfterUnlock).then(r => r.data),
+        applyRemoteApi: (payload, signal, retryAfterUnlock = false) =>
+            jsonPost('/api/setup/apply-api', payload, diskTryHdrs(), signal, 20_000, retryAfterUnlock).then(r => r.data),
         probeAddon: (payload, signal) => jsonPost('/api/setup/probe-addon', payload, {}, signal, 10_000).then(r => r.data),
         applyAddon: (payload, signal, retryAfterUnlock = false) => jsonPost('/api/setup/apply-addon', payload, diskTryHdrs(), signal, 15_000, retryAfterUnlock).then(r => r.data),
         previewVoice: (payload, signal) => rawFetch('/api/setup/preview-voice', {

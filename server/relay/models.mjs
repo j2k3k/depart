@@ -199,6 +199,7 @@ function loadedMatchScore(loadedName, entry) {
 
 export function createModelSwitch({
     engine = null,
+    llm = null,
     backend = 'koboldcpp',
     modelsDir = MODELS_DIR,
     adminDir = DEFAULT_ADMIN_DIR,
@@ -209,8 +210,9 @@ export function createModelSwitch({
     log = () => {},
     timing = {},
 } = {}) {
-    const canSwitchBackend = engine?.capabilities ? engine.capabilities.canSwitch : backend !== 'openai-compat';
-    const supportsNameBreakers = engine?.capabilities ? engine.capabilities.supportsNameBreakers : backend !== 'openai-compat';
+    const hasLocal = Boolean(engine && backend !== 'none');
+    const canSwitchBackend = hasLocal && (engine?.capabilities ? engine.capabilities.canSwitch : backend !== 'openai-compat');
+    const supportsNameBreakers = hasLocal && (engine?.capabilities ? engine.capabilities.supportsNameBreakers : backend !== 'openai-compat');
     const fallbackProfiles = engine?.resolveCapabilities ? null : createModelProfileStore(modelProfilesPath);
     const sharedLaunch = { ...defaultSharedLaunch(), ...normalizeLaunchOptions(launchDefaults) };
     let state = {
@@ -247,6 +249,7 @@ export function createModelSwitch({
     }
 
     async function detectCurrent(items = catalog()) {
+        if (!hasLocal) return { id: '', loadedName: '', loaded: false };
         const reported = await engine.modelName().catch(() => null);
         const loadedName = typeof reported === 'string' ? reported : '';
         if (!loadedName || !engine.isLoaded(loadedName)) return { id: '', loadedName, loaded: false };
@@ -279,6 +282,23 @@ export function createModelSwitch({
     }
 
     async function list() {
+        if (!hasLocal) {
+            return {
+                backend: 'none',
+                canSwitch: false,
+                models: [],
+                current: '',
+                loadedName: '',
+                capabilities: null,
+                switching: false,
+                target: '',
+                targetName: '',
+                phase: 'idle',
+                error: '',
+                startedAt: 0,
+                endedAt: 0,
+            };
+        }
         const items = canSwitchBackend ? catalog() : [];
         const { id: activeId, loadedName, loaded, capabilities, nCtx } = await currentCapabilities(items);
         let models = items.map((m) => ({
@@ -462,8 +482,26 @@ export function createModelSwitch({
             try {
                 const data = await list();
                 const { isAdmin } = tenantContext(request);
+                const routing = llm ? llm.getStatus({ isAdmin }) : null;
+                const remoteActive = Boolean(routing?.apiEnabled && routing.storyRoute === 'api');
+                const effectiveNCtx = remoteActive
+                    ? (routing.effectiveContext || routing.maxContext || 32768)
+                    : (data.nCtx || 0);
                 response.json({
                     ...data,
+                    ...(effectiveNCtx ? { nCtx: effectiveNCtx } : {}),
+                    ...(remoteActive && !hasLocal ? {
+                        current: routing.model || '',
+                        loadedName: routing.model || '',
+                        capabilities: {
+                            promptFormat: 'remote-api',
+                            label: routing.providerLabel || 'Remote API',
+                            chatCompletions: true,
+                            kvBorrow: false,
+                            nCtx: effectiveNCtx,
+                        },
+                    } : {}),
+                    ...(routing ? { routing } : {}),
                     canSwitch: isAdmin && data.canSwitch,
                     error: isAdmin ? data.error : (data.error ? 'Model switch failed on the host.' : ''),
                 });
@@ -484,11 +522,15 @@ export function createModelSwitch({
         });
         router.post('/name-breakers', async (request, response) => {
             const body = request.body || {};
-            const privateTry = body.privateTry === true;
+            const privateTry = body.privateTry === true || request.headers['x-depart-try'] === '1';
             const names = Array.isArray(body.names)
                 ? body.names.filter(n => typeof n === 'string' && /^[\p{L}][\p{L}’'-]{1,30}$/u.test(n)).slice(0, 60)
                 : [];
             if (!names.length || !supportsNameBreakers) return response.json({ breakers: [] });
+            if (llm) {
+                const route = llm.resolve('story', { isTry: privateTry });
+                if (!route.ok || route.isRemote) return response.json({ breakers: [] });
+            }
             if (privateTry) {
                 try {
                     const perf = await engine.perf({ timeout: 2500 });

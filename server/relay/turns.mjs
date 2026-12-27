@@ -28,7 +28,7 @@ const AUDIO_IDLE_EVENTS = 240;
 const MAX_PREDICTION_BYTES = 2 * 1024 * 1024;
 const MAX_JOB_BYTES = 16 * 1024 * 1024;
 const MAX_TURN_WALL_MS = 5 * 60 * 1000;
-const RELAYABLE = new Set(['koboldcpp', 'openai-compat']);
+const RELAYABLE = new Set(['koboldcpp', 'openai-compat', 'remote-api']);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const scopeKey = (user, avatar, chat) => JSON.stringify([String(user || ''), String(avatar || ''), String(chat || '')]);
@@ -55,11 +55,13 @@ function publicJob(job) {
         endedAt: job.endedAt,
         status: job.status,
         error: String(job.errorText || '').slice(0, 500),
+        ...(job.errorCode ? { code: job.errorCode } : {}),
     };
 }
 
 export function createTurnRelay({
-    engine,
+    engine = null,
+    llm = null,
     userKey,
     memory,
     promptCache = null,
@@ -89,8 +91,12 @@ export function createTurnRelay({
         job.chunks = [];
     }
 
-    function sendTextError(response, status, message) {
+    function sendTextError(response, status, message, code = '') {
         if (!response || response.headersSent) return;
+        if (code) {
+            response.status(status).set('Cache-Control', 'no-store').json({ error: String(message || ''), code });
+            return;
+        }
         response.status(status).type('text/plain; charset=utf-8').send(String(message || ''));
     }
 
@@ -170,6 +176,8 @@ export function createTurnRelay({
         if (state === 'done' && job.bytes > 0 && (job.ackedBytes || 0) >= job.bytes) {
             job.delivered = true;
             wipeChunks(job);
+        } else if (job.privateTry && (state === 'aborted' || state === 'error')) {
+            wipeChunks(job);
         }
         if (job.predicting) {
             clearTimeout(job.workTimer);
@@ -224,8 +232,10 @@ export function createTurnRelay({
     }
 
     async function abortModel(job) {
+        const target = job?.targetEngine || engine;
+        if (!target || target.isRemote || typeof target.abort !== 'function') return;
         try {
-            const reply = await engine.abort({ genkey: job.genkey || '' });
+            const reply = await target.abort({ genkey: job.genkey || '' });
             if (!reply.ok && !job.privateTry && !job.predicting) console.warn(`[depart-relay] The model didn't accept the stop: ${reply.status}`);
         } catch (error) {
             if (!job.privateTry && !job.predicting) console.warn('[depart-relay] Could not reach the model to stop it:', error?.message || error);
@@ -293,7 +303,7 @@ export function createTurnRelay({
             if (!validId(id) || !rawBody || typeof rawBody !== 'object') return sendTextError(response, 400, 'Bad relay request');
             const body = { ...rawBody };
             if (!RELAYABLE.has(body.api_type) || body.stream !== true) {
-                return sendTextError(response, 422, 'Only streamed local LLM turns (koboldcpp / openai-compat) can be relayed');
+                return sendTextError(response, 422, 'Only streamed LLM turns (koboldcpp / openai-compat / remote-api) can be relayed');
             }
             delete body.api_server;
             delete body.genkey;
@@ -307,17 +317,63 @@ export function createTurnRelay({
             const type = String(fields.type || '');
             const mode = predicting ? fields.audio : request.headers['x-depart-read'];
             const optedIn = audioAhead && type === 'normal' && ['full', 'dialogue', 'narrator'].includes(mode);
-            const held = memory?.get(user, chat, avatar);
+            const held = memory?.get(user, chat, avatar || undefined);
+            if (request.headers['x-depart-try'] === '1' && !held) return response.sendStatus(409);
             if ((body.depart_try_id || held?.isolated) && body.depart_try_id !== held?.id) return response.sendStatus(409);
             if (held) {
                 memory?.touch?.(held);
                 body.depart_try_id = held.id;
             }
-            if (!body.prompt && typeof body.depart_prompt_token === 'string') {
-                const resolved = cache.resolvePrompt(body.depart_prompt_token, { user, avatar, chat, tryId: held?.id || '' });
-                if (resolved === null) return sendTextError(response, 410, 'Prompt expired');
-                body.prompt = resolved;
+            const route = llm
+                ? llm.resolve('story', { tryId: held?.id || '', isTry: !!held, heldStory: held, isAdmin: role === 'admin' })
+                : (engine
+                    ? { ok: true, mode: 'local', isRemote: false, engine, model: '', routeEpoch: 0 }
+                    : { ok: false, status: 503, code: 'no_engine', error: 'Story engine unavailable.' });
+            if (!route.ok) {
+                return sendTextError(response, route.status || 503, route.error, route.code || '');
+            }
+            if (predicting && route.isRemote) return response.sendStatus(409);
+
+            let tokenResolved = false;
+            if (typeof body.depart_prompt_token === 'string' && body.depart_prompt_token) {
+                const hit = cache.get(body.depart_prompt_token, { user, avatar, chat, tryId: held?.id || '' });
+                if (!hit) return sendTextError(response, 410, 'Prompt expired', 'prompt_expired');
+                if (llm && ((hit.routeEpoch && hit.routeEpoch !== route.routeEpoch) || hit.routeMode !== route.mode)) {
+                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+                }
+                if (hit.routeMode === 'api' && Array.isArray(hit.messages)) {
+                    body.messages = hit.messages;
+                    body.system = hit.system || '';
+                    body.systemStable = Boolean(hit.systemStable);
+                    body.stablePrefixMsgCount = hit.stablePrefixMsgCount || 0;
+                    body.api_type = 'remote-api';
+                    if (hit.model) body.model = hit.model;
+                } else {
+                    body.prompt = hit.prompt;
+                }
                 delete body.depart_prompt_token;
+                tokenResolved = true;
+            }
+            if (route.isRemote) {
+                if (!tokenResolved && body.api_type !== 'remote-api') {
+                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+                }
+                if (!tokenResolved && !Array.isArray(body.messages) && !body.prompt) {
+                    return sendTextError(response, 400, 'Missing prompt messages for remote turn.');
+                }
+                if (!tokenResolved) {
+                    const maxAllowed = role === 'admin' ? 8192 : 4096;
+                    const requestedMax = Number(body.max_tokens || body.max_new_tokens || 2048) || 2048;
+                    body.max_tokens = Math.max(16, Math.min(maxAllowed, requestedMax));
+                    const rawSize = JSON.stringify(body.messages || body.prompt || '').length;
+                    if (rawSize > 2 * 1024 * 1024) {
+                        return sendTextError(response, 413, 'Prompt payload is too large for remote turn.');
+                    }
+                }
+                body.api_type = 'remote-api';
+                body.model = route.model;
+            } else if (body.api_type === 'remote-api') {
+                return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
             }
             const scope = scopeKey(user, avatar, chat);
             const hash = createHash('sha256').update(JSON.stringify({ ...body, depart_user: user, depart_avatar: avatar, depart_chat: chat })).digest('hex');
@@ -343,7 +399,7 @@ export function createTurnRelay({
                     if (known.user !== user || known.scope !== scope) return sendTextError(response, 409, 'Turn id in use');
                     if (known.state === 'queued') return sendQueued(known, response);
                     if (known.state === 'error' && known.bytes === 0) {
-                        return sendTextError(response, known.status >= 400 ? known.status : 502, known.errorText);
+                        return sendTextError(response, known.status >= 400 ? known.status : 502, known.errorText, known.errorCode || '');
                     }
                     return sendFrom(known, response, 0);
                 }
@@ -397,7 +453,10 @@ export function createTurnRelay({
                         if (job.user === user && (isLiveJobState(job.state) || job.stopPromise)) await stopJob(job, 'replaced');
                     }
                 }
-                if (held && memory.get(user, chat, avatar) !== held) return response.sendStatus(409);
+                if (held && memory.get(user, chat, avatar || undefined) !== held) return response.sendStatus(409);
+                if (llm && route.routeEpoch !== llm.routeEpoch) {
+                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+                }
 
                 const controller = new AbortController();
                 const jobGenkey = (!predicting && !held && id) ? `dep_${id}` : '';
@@ -433,6 +492,9 @@ export function createTurnRelay({
                     state: 'running',
                     status: 0,
                     errorText: '',
+                    errorCode: '',
+                    targetEngine: route.engine,
+                    isRemote: route.isRemote,
                     chunks: [],
                     bytes: 0,
                     delivered: false,
@@ -512,7 +574,8 @@ export function createTurnRelay({
                 armStall(180000, 'Story model timed out while reading prompt');
             };
             try {
-                const pending = engine.complete({ ...args, onQueued, onAdmitted });
+                if (job.isRemote) onAdmitted();
+                const pending = job.targetEngine.complete({ ...args, onQueued, onAdmitted });
                 if (job.audio) scheduleAudio(job, false);
                 upstream = await pending;
             } catch (error) {
@@ -524,7 +587,7 @@ export function createTurnRelay({
                     job.errorText = job.privateTry ? 'Story model unavailable' : String(error?.message || error);
                 }
                 finish(job, stoppedAsAbort ? 'aborted' : 'error');
-                if (!sentAccepted) sendTextError(response, errStatus, job.errorText);
+                if (!sentAccepted) sendTextError(response, errStatus, job.errorText, job.errorCode || '');
                 return;
             }
 
@@ -532,14 +595,26 @@ export function createTurnRelay({
             if (!upstream.ok) {
                 clearStall();
                 const stoppedAsAbort = !!job.stopping && job.stopping !== 'error';
-                const cleanErr = extractUpstreamErrorText(await upstream.text().catch(() => ''));
+                let errCode = String(upstream.code || '');
+                let cleanErr = '';
+                if (job.isRemote) {
+                    const parsedErr = await upstream.json?.().catch(() => null);
+                    errCode = String(parsedErr?.code || errCode || 'remote_error');
+                    cleanErr = String(parsedErr?.error || upstream.errorText || upstream.statusText || '');
+                } else {
+                    const rawErr = await upstream.text().catch(() => '');
+                    if (!job.privateTry) cleanErr = extractUpstreamErrorText(rawErr);
+                }
+                job.errorCode = errCode;
                 job.errorText = job.privateTry
-                    ? (upstream.status === 409 ? 'This Try is no longer open' : 'Story model error')
+                    ? (upstream.status === 409
+                        ? 'This Try is no longer open'
+                        : (job.isRemote ? (cleanErr || 'Story model error') : 'Story model error'))
                     : (cleanErr || upstream.statusText || 'Unknown error occurred');
-                const errStatus = stoppedAsAbort ? 499 : (upstream.status === 401 ? 400 : upstream.status);
+                const errStatus = stoppedAsAbort ? 499 : (upstream.status === 401 ? 502 : upstream.status);
                 job.status = errStatus;
                 finish(job, stoppedAsAbort ? 'aborted' : 'error');
-                if (!sentAccepted) sendTextError(response, errStatus, job.errorText);
+                if (!sentAccepted) sendTextError(response, errStatus, job.errorText, job.errorCode);
                 return;
             }
 
@@ -591,7 +666,12 @@ export function createTurnRelay({
             stream.on('end', () => {
                 clearStall();
                 let stoppedState = job.stopping ? (job.stopping === 'error' ? 'error' : 'aborted') : 'done';
-                if (stoppedState === 'done' && job.bytes === 0 && !job.predicting) {
+                const remoteStreamErr = upstream.streamError || null;
+                if (stoppedState === 'done' && remoteStreamErr) {
+                    stoppedState = 'error';
+                    job.errorText = String(remoteStreamErr.error || 'Remote story stream failed.');
+                    job.errorCode = String(remoteStreamErr.code || 'remote_error');
+                } else if (stoppedState === 'done' && job.bytes === 0 && !job.predicting) {
                     stoppedState = 'error';
                     if (!job.errorText) job.errorText = 'Story model returned an empty reply';
                 }
@@ -622,7 +702,7 @@ export function createTurnRelay({
         router.get('/stream', (request, response) => {
             const job = getJob(request);
             if (!job) return sendTextError(response, 404, 'No such turn');
-            if (job.state === 'error' && job.bytes === 0) return sendTextError(response, job.status >= 400 ? job.status : 502, job.errorText);
+            if (job.state === 'error' && job.bytes === 0) return sendTextError(response, job.status >= 400 ? job.status : 502, job.errorText, job.errorCode || '');
             sendFrom(job, response, Math.max(0, Math.floor(Number(request.query.from) || 0)));
         });
 
@@ -732,11 +812,20 @@ export function createTurnRelay({
         return false;
     }
 
+    function activeCount() {
+        let count = 0;
+        for (const job of jobs.values()) {
+            if (isLiveJobState(job.state)) count++;
+        }
+        return count;
+    }
+
     return {
         registerRoutes,
         dropFor,
         evictUser,
         hasRunningFor,
+        activeCount,
         clearTokenCache,
         shutdown,
         cancelPrediction,

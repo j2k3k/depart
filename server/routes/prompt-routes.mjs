@@ -28,9 +28,39 @@ function normModelKey(raw) {
     return normalizeModelName(raw).toLowerCase().replace(/\.gguf$/i, '');
 }
 
-async function resolveLiveModel(relay, b = {}, { role = 'member' } = {}) {
+async function resolveLiveModel(relay, b = {}, { role = 'member', purpose = 'story', tryId = '', heldStory = null } = {}) {
     const admin = isAdminRole(role);
-    const clientCaps = admin && b.capabilities && typeof b.capabilities === 'object' && !Array.isArray(b.capabilities)
+    const route = relay?.llm
+        ? relay.llm.resolve(purpose, { tryId, isTry: Boolean(tryId || heldStory?.isolated), heldStory, isAdmin: admin })
+        : null;
+    if (route && !route.ok) {
+        throw Object.assign(new Error(route.error || 'AI engine unavailable.'), {
+            status: route.status || 503,
+            code: route.code || '',
+        });
+    }
+    if (route?.isRemote) {
+        const effCtx = route.effectiveContext || route.maxContext || 32768;
+        return {
+            modelName: route.model || '',
+            capabilities: {
+                promptFormat: 'remote-api',
+                label: route.providerLabel || 'Remote API',
+                chatCompletions: true,
+                thinkingStyle: 'none',
+                storyBuffer: true,
+                kvBorrow: false,
+                supportsGrammar: false,
+                nCtx: effCtx,
+            },
+            nCtx: effCtx,
+            apiType: 'remote-api',
+            totalSlots: 0,
+            route,
+        };
+    }
+
+    const clientCaps = admin && b.capabilities && typeof b.capabilities === 'object' && !Array.isArray(b.capabilities) && !b.capabilities.chatCompletions
         ? b.capabilities
         : null;
     const liveModel = (!clientCaps && relay?.models?.currentCapabilities)
@@ -50,7 +80,8 @@ async function resolveLiveModel(relay, b = {}, { role = 'member' } = {}) {
         || (!!loadedId && requestedName === loadedId)
     ));
     const modelName = clientModelName || (liveMatches ? liveModel.loadedName : '') || liveModel?.loadedName || '';
-    const apiType = (admin && b.apiType) ? b.apiType : (isCompat ? 'openai-compat' : 'koboldcpp');
+    const requestedApiType = (admin && b.apiType && b.apiType !== 'remote-api') ? b.apiType : '';
+    const apiType = requestedApiType || (isCompat ? 'openai-compat' : 'koboldcpp');
     let totalSlots = Number(
         (admin ? (b.totalSlots || clientCaps?.totalSlots) : 0)
         || liveModel?.capabilities?.totalSlots
@@ -79,6 +110,7 @@ async function resolveLiveModel(relay, b = {}, { role = 'member' } = {}) {
         nCtx: Number(clientNCtx || liveNCtx || capabilities?.nCtx || 0),
         apiType,
         totalSlots: Number(capabilities?.totalSlots || totalSlots || 0),
+        route,
     };
 }
 
@@ -103,6 +135,12 @@ function resolveTryContext(req, relay, user, { avatar = '', file = '', tryId = '
         return { error: { status: 409, message: 'Try request requires an active tryId.' } };
     }
     if (!cleanTryId) {
+        if (file) {
+            const existingHeld = relay?.memory?.get(user, file, avatar || undefined);
+            if (existingHeld?.isolated) {
+                return { error: { status: 409, message: 'This Try is no longer open.' } };
+            }
+        }
         return {
             privateTry: false,
             tryId: '',
@@ -114,8 +152,13 @@ function resolveTryContext(req, relay, user, { avatar = '', file = '', tryId = '
     if (!heldStory) {
         return { error: { status: 409, message: 'This Try is no longer open.' } };
     }
-    if (requireMatchingScope
-        && (heldStory.avatar !== String(avatar) || heldStory.file !== String(file).replace(/\.jsonl$/, ''))) {
+    const cleanAvatar = String(avatar || '');
+    const cleanFile = String(file || '').replace(/\.jsonl$/, '');
+    if (requireMatchingScope) {
+        if (heldStory.avatar !== cleanAvatar || heldStory.file !== cleanFile) {
+            return { error: { status: 409, message: 'This Try is no longer open.' } };
+        }
+    } else if ((cleanAvatar && heldStory.avatar !== cleanAvatar) || (cleanFile && heldStory.file !== cleanFile)) {
         return { error: { status: 409, message: 'This Try is no longer open.' } };
     }
     relay.memory.touch?.(heldStory);
@@ -191,13 +234,31 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             };
 
             const settings = b.settings || {};
-            const { modelName: effectiveModelName, capabilities: effectiveCapabilities, nCtx: effectiveNCtx, apiType } = await resolveLiveModel(relay, b, { role });
+            const { modelName: effectiveModelName, capabilities: effectiveCapabilities, nCtx: effectiveNCtx, apiType, route } = await resolveLiveModel(relay, b, {
+                role,
+                purpose: 'story',
+                tryId: resolvedTry.tryId,
+                heldStory,
+            });
+            const isRemoteRoute = Boolean(route?.isRemote);
             const winPreset = WINDOW_PRESETS[settings.windowPreset] || WINDOW_PRESETS.standard;
-            const maxContext = b.maxContext ?? winPreset.tokens;
-            const maxTokens = b.maxTokens ?? (REPLY_TOKENS[settings.length] || REPLY_TOKENS.auto);
+            let maxContext;
+            if (isRemoteRoute) {
+                const presetLimit = settings.windowPreset === 'full'
+                    ? effectiveNCtx
+                    : Math.min(winPreset.tokens, effectiveNCtx);
+                maxContext = b.maxContext !== undefined
+                    ? Math.min(Math.max(4096, Number(b.maxContext) || presetLimit), effectiveNCtx)
+                    : presetLimit;
+            } else {
+                maxContext = b.maxContext ?? winPreset.tokens;
+            }
+            const rawMaxTokens = b.maxTokens ?? (REPLY_TOKENS[settings.length] || REPLY_TOKENS.auto);
+            const maxReplyCap = Math.max(64, Math.min(isRemoteRoute ? (isAdminRole(role) ? 4096 : 2048) : 4096, Math.floor(maxContext / 2)));
+            const maxTokens = Math.max(16, Math.min(maxReplyCap, Number(rawMaxTokens) || REPLY_TOKENS.auto));
             const samplers = b.samplers ?? (SAMPLER_PRESETS[settings.style] || SAMPLER_PRESETS.balanced).values;
             const extraHistory = b.extraHistory !== undefined
-                ? b.extraHistory
+                ? (isRemoteRoute ? Math.min(Number(b.extraHistory) || 0, Math.max(0, effectiveNCtx - maxContext)) : b.extraHistory)
                 : ((effectiveCapabilities?.storyBuffer && (settings.windowPreset || 'standard') === 'standard'
                     && settings.storyBuffer !== false && effectiveNCtx >= maxContext + STORY_BUFFER)
                     ? STORY_BUFFER : 0);
@@ -268,7 +329,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 capabilities: effectiveCapabilities,
                 voiceCards: voiceCards || [],
                 cardNames: cardNames || [],
-                nameBreakers: b.nameBreakers || [],
+                nameBreakers: isRemoteRoute ? [] : (b.nameBreakers || []),
                 bannedStrings,
                 retryNote: b.retryNote || '',
                 windowStats: b.windowStats || null,
@@ -303,26 +364,59 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             let responseParams = built.params;
             let promptToken = '';
             const putPrompt = relay?.promptCache?.put || relay?.turns?.putPrompt;
-            if (b.usePromptToken === true && putPrompt && typeof built.params?.prompt === 'string') {
+            const canMintToken = Boolean(
+                b.usePromptToken === true
+                && putPrompt
+                && (typeof built.params?.prompt === 'string' || Array.isArray(built.params?.messages)),
+            );
+            if (canMintToken) {
                 const scopeMeta = {
                     user,
-                    avatar: String(b.avatar || tryContext?.avatar || ''),
-                    chat: String(b.file || tryContext?.chat || ''),
+                    avatar: privateTry ? String(tryContext?.avatar || '') : String(b.avatar || tryContext?.avatar || ''),
+                    chat: privateTry ? String(tryContext?.chat || '') : String(b.file || tryContext?.chat || ''),
                     tryId: String(tryContext?.tryId || ''),
                 };
-                promptToken = putPrompt({
-                    prompt: built.params.prompt,
-                    stablePrefixEnd: built.stablePrefixEnd,
-                    ...scopeMeta,
-                });
-                const { prompt: _omitted, ...restParams } = built.params;
-                responseParams = { ...restParams, depart_prompt_token: promptToken };
+                if (Array.isArray(built.params?.messages)) {
+                    promptToken = putPrompt({
+                        prompt: '',
+                        messages: built.params.messages,
+                        system: built.params.system || '',
+                        systemStable: Boolean(built.params.systemStable),
+                        stablePrefixMsgCount: built.params.stablePrefixMsgCount || 0,
+                        routeMode: 'api',
+                        model: effectiveModelName,
+                        routeEpoch: route?.routeEpoch || 0,
+                        ...scopeMeta,
+                    });
+                    const { messages: _m, system: _s, systemStable: _ss, stablePrefixMsgCount: _sc, ...restParams } = built.params;
+                    responseParams = { ...restParams, depart_prompt_token: promptToken };
+                } else {
+                    promptToken = putPrompt({
+                        prompt: built.params.prompt,
+                        stablePrefixEnd: built.stablePrefixEnd,
+                        routeMode: 'local',
+                        routeEpoch: route?.routeEpoch || 0,
+                        ...scopeMeta,
+                    });
+                    const { prompt: _omitted, ...restParams } = built.params;
+                    responseParams = { ...restParams, depart_prompt_token: promptToken };
+                }
             }
 
             return res.json({
                 params: responseParams,
                 ...(promptToken ? { promptToken } : {}),
                 ...(Number.isInteger(built.stablePrefixEnd) ? { stablePrefixEnd: built.stablePrefixEnd } : {}),
+                ...(route ? {
+                    route: {
+                        mode: route.mode,
+                        provider: route.provider,
+                        providerLabel: route.providerLabel,
+                        model: effectiveModelName,
+                        isPrivateEndpoint: route.isPrivateEndpoint,
+                        externalWarning: route.externalWarning,
+                    },
+                } : {}),
                 inContextMessages: built.inContextMessages,
                 fittedTokens: built.fittedTokens,
                 steady: built.steady,
@@ -337,7 +431,11 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             });
         } catch (err) {
             const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
-            return res.status(err.status || 500).json({ error: isTry ? 'Prompt build failed' : safeErrMsg(err, 'Prompt build failed') });
+            const code = typeof err?.code === 'string' && err.code ? err.code : '';
+            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable')
+                ? err.message
+                : (isTry ? 'Prompt build failed' : safeErrMsg(err, 'Prompt build failed'));
+            return res.status(err.status || 500).json({ error: safeMsg, ...(code ? { code } : {}) });
         }
     });
 
@@ -362,6 +460,10 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 return res.status(resolvedTry.error.status).json({ error: resolvedTry.error.message });
             }
             const { tryId, heldStory, tryContext } = resolvedTry;
+            if (relay?.llm) {
+                const preRoute = relay.llm.resolve('story', { tryId, isTry: Boolean(tryId || heldStory?.isolated), heldStory, isAdmin: role === 'admin' });
+                if (!preRoute.ok || preRoute.isRemote) return res.status(204).end();
+            }
 
             const scope = { user, avatar, chat: file, tryId };
             const cachedPrompt = (typeof b.promptToken === 'string' && b.promptToken)
@@ -436,7 +538,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
 
             const isCompat = isCompatBackend(relay);
             const liveModelInfo = (b.respectSkipWarm === true || isCompat || (isAdminRole(role) && b.apiType === 'openai-compat'))
-                ? await resolveLiveModel(relay, b, { role })
+                ? await resolveLiveModel(relay, b, { role, purpose: 'story', tryId, heldStory })
                 : { apiType: (isAdminRole(role) && b.apiType) ? b.apiType : 'koboldcpp', capabilities: null, totalSlots: 0 };
 
             if (b.respectSkipWarm === true && !nextWindowJump && !b.kvDirty) {
@@ -492,9 +594,6 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
         try {
             const b = req.body || {};
             const relay = getRelay?.();
-            const engine = relay?.engine;
-            if (!engine?.complete) return res.status(503).json({ error: 'Engine unavailable' });
-
             const { user, role } = tenantContext(req);
             const avatar = String(b.avatar || '');
             const file = String(b.file || '');
@@ -507,35 +606,70 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             if (resolvedTry.error) {
                 return res.status(resolvedTry.error.status).json({ error: resolvedTry.error.message });
             }
-            const { tryId, tryContext } = resolvedTry;
+            const { tryId, heldStory, tryContext } = resolvedTry;
 
-            const { modelName, capabilities, apiType } = await resolveLiveModel(relay, b, { role });
-            const raw = buildRawRequest({
-                systemPrompt: String(b.systemPrompt || ''),
-                prompt: String(b.prompt || ''),
-                responseLength: Math.min(2048, Math.max(16, Number(b.responseLength) || 220)),
-                modelName,
-                capabilities,
-                skipThinking: b.skipThinking !== false,
-                apiType,
-                tryContext,
-                preserveStory: true,
+            const { modelName, capabilities, apiType, route } = await resolveLiveModel(relay, b, {
+                role,
+                purpose: 'helper',
+                tryId,
+                heldStory,
             });
-            const grammar = resolveHelperGrammar(b, capabilities);
+            const engine = route ? route.engine : relay?.engine;
+            if (!engine?.complete) return res.status(503).json({ error: 'Engine unavailable' });
 
+            const responseLength = Math.min(2048, Math.max(16, Number(b.responseLength) || 220));
+            const sysText = String(b.systemPrompt || '');
+            const promptText = String(b.prompt || '');
+            if (engine.isRemote && (sysText.length + promptText.length) > 512 * 1024) {
+                return res.status(413).json({ error: 'Helper prompt is too large for remote API.' });
+            }
             const controller = new AbortController();
             res.once('close', () => { if (!res.writableFinished) controller.abort(); });
-            const out = await runHelperCompletion({
-                engine,
-                rawBody: raw.params,
-                grammar,
-                modelName,
-                ctx: { user, role, avatar, chat: file, tryId },
-                telemetryKind: 'helper',
-                signal: controller.signal,
-            });
+
+            let out;
+            let grammar = null;
+            if (engine.isRemote) {
+                const wantJson = Boolean(b.schema || b.grammar || b.jsonMode);
+                out = await runHelperCompletion({
+                    engine,
+                    systemPrompt: sysText,
+                    prompt: promptText,
+                    responseLength,
+                    temperature: 0.15,
+                    jsonMode: wantJson,
+                    modelName,
+                    ctx: { user, role, avatar, chat: file, tryId },
+                    telemetryKind: 'helper',
+                    signal: controller.signal,
+                });
+            } else {
+                const raw = buildRawRequest({
+                    systemPrompt: sysText,
+                    prompt: promptText,
+                    responseLength,
+                    modelName,
+                    capabilities,
+                    skipThinking: b.skipThinking !== false,
+                    apiType,
+                    tryContext,
+                    preserveStory: true,
+                });
+                grammar = resolveHelperGrammar(b, capabilities);
+                out = await runHelperCompletion({
+                    engine,
+                    rawBody: raw.params,
+                    grammar,
+                    modelName,
+                    ctx: { user, role, avatar, chat: file, tryId },
+                    telemetryKind: 'helper',
+                    signal: controller.signal,
+                });
+            }
             if (!out.ok) {
-                return res.status(out.status).json({ error: tryId ? 'Helper unavailable' : out.errorText });
+                return res.status(out.status).json({
+                    error: tryId ? 'Helper unavailable' : out.errorText,
+                    ...(out.code ? { code: out.code } : {}),
+                });
             }
             return res.json({
                 text: out.text,
@@ -545,17 +679,37 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
         } catch (err) {
             if (err?.name === 'AbortError' || res.writableEnded) return;
             const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
-            return res.status(502).json({ error: isTry ? 'Helper unavailable' : safeErrMsg(err, 'Helper failed') });
+            const code = typeof err?.code === 'string' && err.code ? err.code : '';
+            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable')
+                ? err.message
+                : (isTry ? 'Helper unavailable' : safeErrMsg(err, 'Helper failed'));
+            return res.status(err.status || 502).json({ error: safeMsg, ...(code ? { code } : {}) });
         }
     });
 
     /* -------------------------------------------------------------- */
     /* Live Model Props (/api/backends/text-completions/props)        */
     /* -------------------------------------------------------------- */
-    router.post('/backends/text-completions/props', { allowTry: true }, async (_req, res) => {
+    router.post('/backends/text-completions/props', { allowTry: true }, async (req, res) => {
         try {
-            const engine = getRelay?.()?.engine;
-            if (!engine?.modelProps) return res.sendStatus(503);
+            const relay = getRelay?.();
+            const isTry = req.headers['x-depart-try'] === '1' || Boolean(req.body?.tryId);
+            const { user, role } = tenantContext(req);
+            const heldStory = (isTry && req.body?.tryId) ? (relay?.memory?.byId?.(user, String(req.body.tryId)) || null) : null;
+            const storyRoute = relay?.llm
+                ? relay.llm.resolve('story', { tryId: heldStory?.id || '', isTry, heldStory, isAdmin: isAdminRole(role) })
+                : null;
+            if (storyRoute?.ok && storyRoute.isRemote) {
+                return res.json({ n_ctx: storyRoute.effectiveContext || storyRoute.maxContext || 32768 });
+            }
+            const engine = relay?.engine;
+            if (!engine?.modelProps) {
+                if (relay?.llm?.apiEnabled) {
+                    const status = relay.llm.getStatus({ isAdmin: false });
+                    return res.json({ n_ctx: status.effectiveContext || status.maxContext || 32768 });
+                }
+                return res.sendStatus(503);
+            }
             const props = await engine.modelProps();
             if (!props) return res.sendStatus(502);
             const safeProps = {

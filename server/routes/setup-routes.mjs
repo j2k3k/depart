@@ -11,9 +11,11 @@ import { DEFAULT_PORTS, resolveConfig } from '../config.mjs';
 import { atomicWriteFileSync } from '../util.mjs';
 import {
     buildPatchedAddonConfig,
+    buildPatchedApiConfig,
     buildPatchedSetupConfig,
     checkOptionalModulesReady,
     computeAddonTransition,
+    computeApiTransition,
     computeSetupTransition,
     detectLocalBackends,
     isRelayBusy,
@@ -24,8 +26,11 @@ import {
     resolvePainterProbeOptions,
     resolveProbeApiKey,
     validateAddonSetupInput,
+    validateRemoteApiInput,
     validateSetupInput,
 } from '../setup.mjs';
+import { createRemoteEngine } from '../relay/remote-api.mjs';
+import { REMOTE_ROUTES, REMOTE_TRIES_MODES } from '../../shared/lib/remote-providers.js';
 import { findKoboldBinary, parseLoopbackUrl, safeKill } from '../platform.mjs';
 import {
     chooseDefaultModel,
@@ -35,6 +40,7 @@ import {
 } from '../kcpp-launcher.mjs';
 
 const MAX_CONCURRENT_VOICE_PREVIEWS = 2;
+const MAX_CONCURRENT_API_PROBES = 2;
 
 function asyncRoute(fn) {
     return (req, res, next) => Promise.resolve(fn(req, res, next)).catch((err) => {
@@ -46,19 +52,40 @@ function asyncRoute(fn) {
 import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
 import { downloadKoboldCpp, downloadRecommendedModel } from '../cli/download-ai.mjs';
 
-const OVERRIDE_SECTION_KEYS = ['kcpp', 'painter', 'defaults', 'gate', 'tts', 'relay', 'update', 'profiles'];
+const API_ENV_KEYS = Object.freeze([
+    ['enabled', 'DEPART_API_ENABLED'],
+    ['provider', 'DEPART_API_PROVIDER'],
+    ['protocol', 'DEPART_API_PROTOCOL'],
+    ['baseUrl', 'DEPART_API_BASE_URL'],
+    ['apiKey', 'DEPART_API_KEY'],
+    ['model', 'DEPART_API_MODEL'],
+    ['helperModel', 'DEPART_API_HELPER_MODEL'],
+    ['maxContext', 'DEPART_API_MAX_CONTEXT'],
+    ['storyRoute', 'DEPART_API_STORY_ROUTE'],
+    ['helperRoute', 'DEPART_API_HELPER_ROUTE'],
+    ['remoteTries', 'DEPART_API_REMOTE_TRIES'],
+]);
+
+function clonePlainValue(val) {
+    if (Array.isArray(val)) return val.map(clonePlainValue);
+    if (val && typeof val === 'object') {
+        const proto = Object.getPrototypeOf(val);
+        if (proto === Object.prototype || proto === null) {
+            const out = {};
+            for (const [k, v] of Object.entries(val)) out[k] = clonePlainValue(v);
+            return out;
+        }
+    }
+    return val;
+}
 
 function cloneOverrides(src) {
     if (!src || typeof src !== 'object') return {};
-    const out = { ...src };
-    for (const key of OVERRIDE_SECTION_KEYS) {
-        if (src[key] && typeof src[key] === 'object') out[key] = { ...src[key] };
-    }
-    return out;
+    return clonePlainValue(src);
 }
 
 function relayConfigFingerprint(c) {
-    return c ? JSON.stringify([c.kcpp, c.modelsDir, c.imageModelsDir, c.tts, c.painter, c.profiles, c.relay]) : '';
+    return c ? JSON.stringify([c.kcpp, c.api, c.modelsDir, c.imageModelsDir, c.tts, c.painter, c.profiles, c.relay]) : '';
 }
 
 export function registerSetupRoutes(app, {
@@ -73,14 +100,16 @@ export function registerSetupRoutes(app, {
     projectRoot,
     setupProbeTargets = null,
     setupFetch = null,
+    setupRemoteLookup = null,
+    setupRemoteTransport = null,
     launchKoboldImpl = null,
     adminOpLock = null,
     onConfigChanged = null,
     eventBus = null,
     log = () => {},
 }) {
-    // Snapshot the startup-trusted KoboldCpp target & secret locations so HTTP setup routes
-    // can never exfiltrate startup secrets to foreign loopback ports or redirect binary discovery.
+    // Snapshot the startup-trusted KoboldCpp & Remote API target locations so HTTP setup routes
+    // can never exfiltrate startup secrets to foreign ports/hosts or redirect binary discovery.
     const startupCfg = getConfig();
     const initialKcpp = {
         backend: startupCfg.kcpp.backend,
@@ -91,11 +120,16 @@ export function registerSetupRoutes(app, {
         adminPasswordFile: startupCfg.kcpp.adminPasswordFile || '',
         binary: startupCfg.kcpp.binary || '',
     };
+    const initialApi = {
+        baseUrl: startupCfg.api?.baseUrl || '',
+        protocol: startupCfg.api?.protocol || 'openai-chat',
+    };
 
     let baseOverrides = cloneOverrides(initialOverrides);
     let modelsDirLockedByHttp = false;
     let reconfiguringSetup = false;
     let activeVoicePreviews = 0;
+    let activeApiProbes = 0;
     let activeDownload = {
         state: 'idle',
         target: '',
@@ -149,6 +183,9 @@ export function registerSetupRoutes(app, {
         if (!parsed.ok) return res.status(400).json({ error: parsed.error });
         const resolved = getConfig();
         const { backend, host: probeHost, port: probePort, modelsDir } = parsed.value;
+        if (backend === 'none') {
+            return res.json({ ok: true, reachable: false, backend: 'none', host: '', port: 0, models: [], activeModel: '' });
+        }
         const transition = computeSetupTransition({
             currentCfg: resolved,
             startupKcpp: initialKcpp,
@@ -184,7 +221,13 @@ export function registerSetupRoutes(app, {
             return res.status(409).json({ error: 'Setup or server update is already in progress.' });
         }
         const parsed = validate(req.body);
-        if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+        if (!parsed.ok) {
+            return res.status(400).json({
+                error: parsed.error,
+                ...(parsed.code ? { code: parsed.code } : {}),
+                ...(parsed.suggestedHostPort ? { suggestedHostPort: parsed.suggestedHostPort } : {}),
+            });
+        }
         if (isRelayBusy(getRelay())) return res.status(409).json({ error: busyError });
         if (reconfiguringSetup || (adminOpLock && !adminOpLock.acquire('setup'))) {
             return res.status(409).json({ error: 'Setup or server update is already in progress.' });
@@ -212,6 +255,15 @@ export function registerSetupRoutes(app, {
 
             const needsRelay = !disableRelay && (!getRelay() || relayConfigFingerprint(resolved) !== relayConfigFingerprint(nextResolved));
             if (needsRelay) rebuilt = await buildRelayInstance(nextResolved);
+
+            // Re-verify relay idle after async relay rebuild so active Tries/turns are never aborted mid-flight.
+            if (isRelayBusy(getRelay())) {
+                if (rebuilt?.handle) {
+                    try { await rebuilt.handle.close(); } catch { /* ignore */ }
+                    rebuilt = null;
+                }
+                return res.status(409).json({ error: busyError });
+            }
 
             let persisted = false;
             if (hasConfigFile) {
@@ -360,23 +412,25 @@ export function registerSetupRoutes(app, {
             return { transition, clearPasswordFiles, nextBaseOverrides, applyOverrides, previewConfigJson, nextModelsDirLocked };
         },
         async respond(activeCfg, persisted, { transition, clearPasswordFiles }) {
-            const probe = await probeLocalEndpoint({
-                backend: activeCfg.kcpp.backend,
-                host: activeCfg.kcpp.host,
-                port: activeCfg.kcpp.port,
-                apiKey: clearPasswordFiles
-                    ? ''
-                    : resolveProbeApiKey({
-                        currentCfg: activeCfg,
-                        backend: activeCfg.kcpp.backend,
-                        host: activeCfg.kcpp.host,
-                        port: activeCfg.kcpp.port,
-                        modelsDir: activeCfg.kcpp.backend === 'koboldcpp' ? activeCfg.modelsDir : '',
-                        protectedPasswordFiles: transition.protectedPasswordFiles,
-                    }),
-                requireAuthChallenge: activeCfg.kcpp.backend === 'koboldcpp' && !transition.trustedKcppTarget,
-                ...(setupFetch ? { fetchImpl: setupFetch } : {}),
-            });
+            const probe = activeCfg.kcpp.backend === 'none'
+                ? { ok: true, reachable: false, backend: 'none', host: '', port: 0, models: [], activeModel: '' }
+                : await probeLocalEndpoint({
+                    backend: activeCfg.kcpp.backend,
+                    host: activeCfg.kcpp.host,
+                    port: activeCfg.kcpp.port,
+                    apiKey: clearPasswordFiles
+                        ? ''
+                        : resolveProbeApiKey({
+                            currentCfg: activeCfg,
+                            backend: activeCfg.kcpp.backend,
+                            host: activeCfg.kcpp.host,
+                            port: activeCfg.kcpp.port,
+                            modelsDir: activeCfg.kcpp.backend === 'koboldcpp' ? activeCfg.modelsDir : '',
+                            protectedPasswordFiles: transition.protectedPasswordFiles,
+                        }),
+                    requireAuthChallenge: activeCfg.kcpp.backend === 'koboldcpp' && !transition.trustedKcppTarget,
+                    ...(setupFetch ? { fetchImpl: setupFetch } : {}),
+                });
             return {
                 ok: true,
                 persisted,
@@ -478,6 +532,7 @@ export function registerSetupRoutes(app, {
                 const ttsPatch = {
                     backend: patch.backend,
                     ...(transition.clearSecrets ? { apiKey: '' } : {}),
+                    ...(patch.appleModels !== undefined ? { appleModels: patch.appleModels } : {}),
                     ...(patch.backend === 'openai-tts'
                         ? {
                             endpoint: patch.endpoint,
@@ -550,6 +605,7 @@ export function registerSetupRoutes(app, {
                     endpoint: activeCfg.tts.endpoint,
                     model: activeCfg.tts.model,
                     defaultVoice: activeCfg.tts.defaultVoice,
+                    appleModels: Boolean(activeCfg.tts.appleModels),
                     ready: localOpt.ttsReady,
                 },
                 painter: {
@@ -816,9 +872,321 @@ export function registerSetupRoutes(app, {
         return res.status(202).json({ ok: true, engineLaunch });
     }));
 
+    router.post('/probe-api', requireAdmin, asyncRoute(async (req, res) => {
+        if (req.headers['x-depart-try'] === '1') {
+            return res.status(409).json({ error: 'Finish or discard your active Try before testing a remote API.' });
+        }
+        if (req.gateSigned && !req.gateFresh) {
+            return res.status(403).json({
+                error: 'Confirm your passkey or password before testing a remote API.',
+                needFresh: true,
+                code: 'reauth-required',
+            });
+        }
+        if (activeApiProbes >= MAX_CONCURRENT_API_PROBES) {
+            return res.status(429).json({ error: 'A remote API test is already running. Please wait a moment.' });
+        }
+        const resolved = getConfig();
+        const parsed = validateRemoteApiInput(req.body, {
+            currentCfg: resolved,
+            privateHosts: resolved.api?.privateHosts || [],
+            forProbe: true,
+        });
+        if (!parsed.ok) {
+            return res.status(400).json({
+                error: parsed.error,
+                ...(parsed.code ? { code: parsed.code } : {}),
+                ...(parsed.suggestedHostPort ? { suggestedHostPort: parsed.suggestedHostPort } : {}),
+            });
+        }
+        const val = parsed.value;
+        const transition = computeApiTransition({ currentCfg: resolved, startupApi: initialApi, patch: val });
+        const abortCtl = new AbortController();
+        const onClose = () => { if (!res.writableEnded) abortCtl.abort(); };
+        res.once('close', onClose);
+        activeApiProbes++;
+        let tempEngine = null;
+        try {
+            tempEngine = createRemoteEngine({
+                enabled: true,
+                provider: val.provider,
+                protocol: val.protocol,
+                baseUrl: val.baseUrl,
+                apiKey: transition.resolvedApiKey,
+                model: val.model,
+                maxContext: val.maxContext,
+                privateHosts: resolved.api?.privateHosts || [],
+            }, {
+                lookupImpl: setupRemoteLookup || null,
+                transportFactory: setupRemoteTransport || null,
+            });
+            const listed = await tempEngine.listModels({ refresh: true, signal: abortCtl.signal });
+            if (res.writableEnded) return;
+            return res.json({
+                ok: listed.ok,
+                provider: val.provider,
+                protocol: val.protocol,
+                baseUrl: val.baseUrl,
+                isPrivateEndpoint: val.isPrivateEndpoint,
+                models: listed.models || [],
+                ...(listed.error ? { error: listed.error, code: listed.code || 'remote_error' } : {}),
+                ...(listed.suggestedHostPort ? { suggestedHostPort: listed.suggestedHostPort } : {}),
+            });
+        } catch (err) {
+            if (res.writableEnded) return;
+            return res.status(400).json({
+                ok: false,
+                error: String(err?.message || 'Remote API probe failed.'),
+                code: err?.code || 'remote_error',
+                ...(err?.suggestedHostPort ? { suggestedHostPort: err.suggestedHostPort } : {}),
+            });
+        } finally {
+            activeApiProbes = Math.max(0, activeApiProbes - 1);
+            res.off('close', onClose);
+            try { await tempEngine?.close?.(); } catch { /* ignore */ }
+        }
+    }));
+
+    router.post('/apply-api', requireAdmin, asyncRoute((req, res) => commitSetupChange(req, res, {
+        validate: (body) => {
+            const resolved = getConfig();
+            return validateRemoteApiInput(body, {
+                currentCfg: resolved,
+                privateHosts: resolved.api?.privateHosts || [],
+            });
+        },
+        tryError: 'Finish or discard your active Try before changing Remote API setup.',
+        busyError: 'Cannot change Remote API settings while a Try, generation, paint job, or model switch is active.',
+        logLabel: 'Remote API setup apply error',
+        failError: 'Could not apply Remote API setup.',
+        prepare(resolved, patch, hasConfigFile) {
+            const transition = computeApiTransition({ currentCfg: resolved, startupApi: initialApi, patch });
+            const nextBaseOverrides = cloneOverrides(baseOverrides);
+            delete nextBaseOverrides._resolved;
+            if (nextBaseOverrides.api) {
+                delete nextBaseOverrides.api.enabled;
+                delete nextBaseOverrides.api.provider;
+                delete nextBaseOverrides.api.protocol;
+                delete nextBaseOverrides.api.baseUrl;
+                delete nextBaseOverrides.api.model;
+                delete nextBaseOverrides.api.helperModel;
+                delete nextBaseOverrides.api.maxContext;
+                delete nextBaseOverrides.api.storyRoute;
+                delete nextBaseOverrides.api.helperRoute;
+                delete nextBaseOverrides.api.remoteTries;
+                if (transition.clearApiKey) nextBaseOverrides.api.apiKey = '';
+                else if (patch.apiKeyProvided) delete nextBaseOverrides.api.apiKey;
+            } else if (transition.clearApiKey) {
+                nextBaseOverrides.api = { apiKey: '' };
+            }
+            if (patch.disableLocal) {
+                delete nextBaseOverrides.backend;
+                if (nextBaseOverrides.kcpp) delete nextBaseOverrides.kcpp.backend;
+                delete nextBaseOverrides.painterUnloadLlm;
+                if (nextBaseOverrides.painter) delete nextBaseOverrides.painter.unloadLlm;
+            }
+            if (patch.playerName) {
+                if (hasConfigFile) {
+                    if (nextBaseOverrides.defaults) delete nextBaseOverrides.defaults.playerName;
+                } else {
+                    nextBaseOverrides.defaults = { ...(nextBaseOverrides.defaults || {}), playerName: patch.playerName };
+                }
+            }
+
+            const apiPatch = {
+                enabled: patch.enabled,
+                provider: patch.provider,
+                protocol: patch.protocol,
+                baseUrl: patch.enabled ? patch.baseUrl : '',
+                apiKey: transition.clearApiKey ? '' : transition.resolvedApiKey,
+                model: patch.model,
+                helperModel: patch.helperModel,
+                maxContext: patch.maxContext,
+                storyRoute: patch.storyRoute,
+                helperRoute: patch.helperRoute,
+                remoteTries: patch.remoteTries,
+                privateHosts: Array.isArray(resolved.api?.privateHosts) ? [...resolved.api.privateHosts] : [],
+            };
+            if (!hasConfigFile) {
+                nextBaseOverrides.api = { ...(nextBaseOverrides.api || {}), ...apiPatch };
+                if (patch.disableLocal) {
+                    nextBaseOverrides.kcpp = { ...(nextBaseOverrides.kcpp || {}), backend: 'none' };
+                    nextBaseOverrides.painter = { ...(nextBaseOverrides.painter || {}), unloadLlm: false };
+                }
+            } else {
+                // Pin any env-shadowed DEPART_API_* fields in nextBaseOverrides so subsequent
+                // /apply or /apply-addon calls never snap back to stale env secrets (e.g. DEPART_API_KEY).
+                for (const [field, envName] of API_ENV_KEYS) {
+                    if (process.env[envName] !== undefined) {
+                        nextBaseOverrides.api = { ...(nextBaseOverrides.api || {}), [field]: apiPatch[field] };
+                    }
+                }
+                if (patch.disableLocal && process.env.DEPART_LLM_BACKEND !== undefined) {
+                    nextBaseOverrides.kcpp = { ...(nextBaseOverrides.kcpp || {}), backend: 'none' };
+                }
+            }
+
+            const applyOverrides = cloneOverrides(nextBaseOverrides);
+            applyOverrides.api = { ...(applyOverrides.api || {}), ...apiPatch };
+            if (patch.disableLocal) {
+                applyOverrides.kcpp = { ...(applyOverrides.kcpp || {}), backend: 'none', protectTries: false };
+                applyOverrides.painter = { ...(applyOverrides.painter || {}), unloadLlm: false };
+            }
+            if (patch.playerName) {
+                applyOverrides.defaults = { ...(applyOverrides.defaults || {}), playerName: patch.playerName };
+            }
+
+            const previewConfigJson = hasConfigFile
+                ? JSON.stringify(buildPatchedApiConfig(resolved.configPath, patch, {
+                    platform: resolved.platform,
+                    clearApiKey: transition.clearApiKey,
+                    resolvedApiKey: transition.resolvedApiKey,
+                    apiKeyProvided: Boolean(patch.apiKeyProvided),
+                }), null, 2) + '\n'
+                : '';
+
+            return { transition, nextBaseOverrides, applyOverrides, previewConfigJson };
+        },
+        async respond(activeCfg, persisted) {
+            return {
+                ok: true,
+                persisted,
+                backend: activeCfg.kcpp.backend,
+                api: {
+                    enabled: Boolean(activeCfg.api?.enabled),
+                    provider: activeCfg.api?.provider || 'openrouter',
+                    protocol: activeCfg.api?.protocol || 'openai-chat',
+                    baseUrl: activeCfg.api?.baseUrl || '',
+                    hasApiKey: Boolean(activeCfg.api?.apiKey),
+                    model: activeCfg.api?.model || '',
+                    helperModel: activeCfg.api?.helperModel || '',
+                    maxContext: activeCfg.api?.maxContext || 32768,
+                    storyRoute: activeCfg.api?.storyRoute || 'local',
+                    helperRoute: activeCfg.api?.helperRoute || 'local',
+                    remoteTries: activeCfg.api?.remoteTries || 'auto',
+                    privateHosts: Array.isArray(activeCfg.api?.privateHosts) ? [...activeCfg.api.privateHosts] : [],
+                    isPrivateEndpoint: Boolean(activeCfg.api?.isPrivateEndpoint),
+                },
+            };
+        },
+    })));
+
+    /**
+     * Sole serialized config writer for live mid-game AI routing/model switches (`POST /api/relay/routing`).
+     * Runs under `adminOpLock` without rebuilding the relay, keeping memory + config.local.json atomic.
+     */
+    async function persistApiRouting(rawPatch = {}, { isTry = false, gateSigned = false, gateFresh = false } = {}) {
+        if (isTry) {
+            throw Object.assign(new Error('Finish or discard your active Try before changing AI routing.'), { status: 409 });
+        }
+        const raw = rawPatch && typeof rawPatch === 'object' && !Array.isArray(rawPatch) ? rawPatch : {};
+        const clean = {};
+        if (raw.storyRoute !== undefined) {
+            const v = String(raw.storyRoute).trim().toLowerCase();
+            if (!REMOTE_ROUTES.includes(v)) throw Object.assign(new Error('Invalid storyRoute.'), { status: 400 });
+            clean.storyRoute = v;
+        }
+        if (raw.helperRoute !== undefined) {
+            const v = String(raw.helperRoute).trim().toLowerCase();
+            if (!REMOTE_ROUTES.includes(v)) throw Object.assign(new Error('Invalid helperRoute.'), { status: 400 });
+            clean.helperRoute = v;
+        }
+        if (raw.model !== undefined) {
+            const v = String(raw.model || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
+            if (!v) throw Object.assign(new Error('Model ID cannot be empty.'), { status: 400 });
+            clean.model = v;
+        }
+        if (raw.helperModel !== undefined) {
+            clean.helperModel = String(raw.helperModel || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
+        }
+        if (raw.remoteTries !== undefined) {
+            const v = String(raw.remoteTries).trim().toLowerCase();
+            if (!REMOTE_TRIES_MODES.includes(v)) throw Object.assign(new Error('Invalid remoteTries mode.'), { status: 400 });
+            const localAvail = Boolean(getRelay()?.llm?.localAvailable);
+            const enablesRemoteTries = v === 'allow' || (v === 'auto' && !localAvail);
+            if (enablesRemoteTries && gateSigned && !gateFresh) {
+                throw Object.assign(new Error('Confirm your passkey or password before allowing remote Tries.'), {
+                    status: 403,
+                    needFresh: true,
+                    code: 'reauth-required',
+                });
+            }
+            clean.remoteTries = v;
+        }
+        if (!Object.keys(clean).length) {
+            throw Object.assign(new Error('No valid routing fields supplied.'), { status: 400 });
+        }
+        if (reconfiguringSetup || (adminOpLock && !adminOpLock.acquire('routing'))) {
+            throw Object.assign(new Error('Setup or server update is already in progress.'), { status: 409 });
+        }
+        try {
+            const relay = getRelay();
+            if (!relay?.llm?.apiEnabled) {
+                throw Object.assign(new Error('Remote API is not enabled on this host.'), { status: 400 });
+            }
+            if (!relay.llm.localAvailable && (clean.storyRoute === 'local' || clean.helperRoute === 'local')) {
+                throw Object.assign(new Error('No local AI engine is configured on this host.'), { status: 400 });
+            }
+            const resolved = getConfig();
+            const hasConfigFile = Boolean(resolved.configPath);
+            const nextApi = {
+                ...resolved.api,
+                ...(clean.storyRoute !== undefined ? { storyRoute: clean.storyRoute } : {}),
+                ...(clean.helperRoute !== undefined ? { helperRoute: clean.helperRoute } : {}),
+                ...(clean.model !== undefined ? { model: clean.model } : {}),
+                ...(clean.helperModel !== undefined ? { helperModel: clean.helperModel } : {}),
+                ...(clean.remoteTries !== undefined ? { remoteTries: clean.remoteTries } : {}),
+            };
+            // Persist atomically to disk BEFORE mutating live routing so a disk failure never desyncs memory vs config.
+            let persisted = false;
+            if (hasConfigFile) {
+                const patchedObj = buildPatchedApiConfig(resolved.configPath, {
+                    ...nextApi,
+                    disableLocal: false,
+                }, {
+                    platform: resolved.platform,
+                    clearApiKey: false,
+                    resolvedApiKey: '',
+                    apiKeyProvided: false,
+                });
+                atomicWriteFileSync(resolved.configPath, JSON.stringify(patchedObj, null, 2) + '\n', { mode: 0o600 });
+                persisted = true;
+            }
+            const { status } = relay.llm.updateRouting(clean);
+            const finalApi = {
+                ...resolved.api,
+                storyRoute: status.storyRoute,
+                helperRoute: status.helperRoute,
+                model: status.model,
+                helperModel: status.helperModel,
+                remoteTries: status.remoteTries,
+            };
+            setConfig({ ...resolved, api: finalApi });
+            if (!hasConfigFile) {
+                baseOverrides = cloneOverrides(baseOverrides);
+                baseOverrides.api = { ...(baseOverrides.api || {}), ...clean };
+            } else {
+                baseOverrides = cloneOverrides(baseOverrides);
+                for (const [field, envName] of API_ENV_KEYS) {
+                    if (clean[field] === undefined) continue;
+                    if (process.env[envName] !== undefined) {
+                        baseOverrides.api = { ...(baseOverrides.api || {}), [field]: finalApi[field] };
+                    } else if (baseOverrides.api) {
+                        delete baseOverrides.api[field];
+                    }
+                }
+            }
+            onConfigChanged?.();
+            return { ok: true, persisted, routing: status };
+        } finally {
+            adminOpLock?.release('routing');
+        }
+    }
+
     app.use('/api/setup', router);
 
     return {
+        persistApiRouting,
         close() {
             closed = true;
             clearEnginePoll();

@@ -215,6 +215,7 @@ export function registerChatsRoutes(router, {
                 shared: [...s.shared.keys()],
                 id: s.id,
                 saved: !!s.chat,
+                localOnly: Boolean(s.localOnly),
             }));
             return res.json({ characters, stories, tries });
         } catch (err) {

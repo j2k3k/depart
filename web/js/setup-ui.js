@@ -80,7 +80,7 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
             const cur = res?.current;
             const presets = res?.presets || [];
             if (cur) {
-                draft.backend = cur.backend || 'koboldcpp';
+                draft.backend = cur.backend === 'none' ? 'koboldcpp' : (cur.backend || 'koboldcpp');
                 draft.host = cur.host || '127.0.0.1';
                 draft.port = cur.port || 5011;
                 draft.model = cur.model || '';
@@ -197,12 +197,21 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
 
             <div class="dep-card dep-card-compact">
                 <strong>Playing on this computer? You're almost there.</strong>
-                <div class="dep-muted dep-text-xs">You only need a local AI engine and a story model. No Tailscale, passkeys, or extra services are required to play at 127.0.0.1.</div>
+                <div class="dep-muted dep-text-xs">No Tailscale, passkeys, or extra services needed — use a private local AI engine, a remote API (OpenRouter, Anthropic, OpenAI, Gemini, or a private LAN server), or both in Hybrid mode.</div>
                 <div class="dep-row-wrap dep-mt-sm">
                     <a class="dep-btn dep-btn-sm dep-btn-primary" href="/help#setup">Open Guided Setup &amp; Help Page</a>
+                    <a class="dep-btn dep-btn-sm" href="/help?step=story&amp;mode=api#setup">${status?.api?.enabled ? 'Configure Remote API' : 'Use Remote API / Hybrid'}</a>
                     <a class="dep-inline-link dep-text-xs" href="/help#quickstart" target="_blank" rel="noopener">Quick start guide</a>
                 </div>
             </div>
+
+            ${status?.api?.enabled && html`<div class="dep-card dep-card-compact">
+                <div class="dep-card-row">
+                    <strong>Remote API active</strong>
+                    <a class="dep-chip" href="/help?step=story&amp;mode=api#setup">Edit API</a>
+                </div>
+                <div class="dep-muted dep-text-xs">${status.current?.backend === 'none' ? 'API-only mode (no local LLM required)' : 'Hybrid mode (Local + Remote API)'} · ${status.api.provider} · ${status.api.model || 'model unset'}</div>
+            </div>`}
 
             <div class="dep-card dep-card-compact">
                 <div class="dep-card-row">

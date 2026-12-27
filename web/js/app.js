@@ -365,7 +365,7 @@ const sceneDrawer = createSceneDrawer({
 
 Object.assign(deps, {
     chrome, renderer, composer, library, tools, sceneDrawer,
-    voices, painter, continuity, extras, turnWork, continueBuf, turnRunner, sessionFlow, renderAll,
+    voices, painter, continuity, extras, turnWork, continueBuf, turnRunner, sessionFlow, renderAll, toast,
 });
 
 store.subscribe(['session'], (st) => {

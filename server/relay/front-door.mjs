@@ -393,7 +393,14 @@ export function createFrontDoor({
     }
 
     async function dispatchAdmitted(work, { j, user, avatar, chat, idleKey, reqGenkey, signal, pathname, telemetry: tel, crossTenant = false }) {
-        o.onGeneration?.();
+        const inferredKind = ALLOWED_TELEMETRY_KINDS.has(tel?.kind)
+            ? tel.kind
+            : (idleKey ? 'predict' : (work.memoryWork ? 'helper' : (!j.stream && (j.max_tokens === 1 || j.max_new_tokens === 1) ? 'preread' : 'story')));
+        // Voice helper completions (speaker casting, VoiceDesign inference) are part of voice playback
+        // itself — firing onGeneration() for them would abort the active cast/warmup in a self-abort loop.
+        if (inferredKind !== 'voice') {
+            o.onGeneration?.({ kind: inferredKind });
+        }
         const held = o.tryHeld?.(user, avatar, chat);
         const previous = lastWork;
         const active = lastWork = { user, avatar, chat, tryId: work.tryId || undefined, at: Date.now(), privateTry: !!work.tryId };
@@ -422,9 +429,6 @@ export function createFrontDoor({
         }
 
         const isTryRequest = !!work.tryId || !!held;
-        const inferredKind = ALLOWED_TELEMETRY_KINDS.has(tel?.kind)
-            ? tel.kind
-            : (idleKey ? 'predict' : (work.memoryWork ? 'helper' : (!j.stream && (j.max_tokens === 1 || j.max_new_tokens === 1) ? 'preread' : 'story')));
         const telemetryMeta = isTryRequest ? null : {
             kind: inferredKind,
             lane: eligible ? ENGINE_LANES.MEMORY_FLIGHT : ENGINE_LANES.STREAMING,

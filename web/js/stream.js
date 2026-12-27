@@ -56,6 +56,7 @@ export function parseSseChunk(carry, chunkText) {
     let delta = '';
     let done = false;
     let error = null;
+    let errorCode = '';
 
     for (const frame of events) {
         const payload = frame.data;
@@ -64,13 +65,15 @@ export function parseSseChunk(carry, chunkText) {
             const obj = JSON.parse(payload);
             if (obj?.error) {
                 error = typeof obj.error === 'string' ? obj.error : (obj.error.message || 'Generation error');
+                if (typeof obj.error?.code === 'string') errorCode = obj.error.code;
+                else if (typeof obj.code === 'string') errorCode = obj.code;
                 continue;
             }
             const piece = obj?.choices?.[0]?.text ?? obj?.choices?.[0]?.delta?.content ?? obj?.content ?? '';
             if (typeof piece === 'string') delta += piece;
         } catch { /* ignore partial/heartbeat line */ }
     }
-    return { delta, done, error, carry: nextCarry };
+    return { delta, done, error, errorCode, carry: nextCarry };
 }
 
 function waitForReconnectDelay(ms, sig) {
@@ -102,19 +105,46 @@ function createRelayReader({ api, getJobId, onToken, signal }) {
     let queued = false;
 
     const applyParsed = (parsed) => {
-        if (parsed.error) throw Object.assign(new Error(parsed.error), { fatalSseError: true });
         if (parsed.delta) {
             queued = false;
             rawText += parsed.delta;
             onToken?.(splitReasoning(rawText), rawText);
+        }
+        if (parsed.error) {
+            throw Object.assign(new Error(parsed.error), {
+                fatalSseError: true,
+                ...(parsed.errorCode ? { code: parsed.errorCode } : {}),
+            });
         }
         if (parsed.done) done = true;
     };
 
     async function consumeResponse(res) {
         if (!res.ok) {
-            const msg = await res.text?.().catch(() => '') || '';
-            throw new Error(msg || `Model request failed (${res.status})`);
+            const raw = await res.text?.().catch(() => '') || '';
+            let msg = raw;
+            let code = '';
+            let data = null;
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    data = parsed;
+                    if (typeof parsed.error === 'string' && parsed.error) msg = parsed.error;
+                    else if (typeof parsed.error?.message === 'string' && parsed.error.message) msg = parsed.error.message;
+                    if (typeof parsed.code === 'string') code = parsed.code;
+                    else if (typeof parsed.error?.code === 'string') code = parsed.error.code;
+                }
+            } catch { /* plain text error */ }
+            const nonRetryable = [400, 402, 403, 404, 409, 410, 422, 429].includes(res.status)
+                || code.startsWith('remote_')
+                || code === 'remote-tries-blocked'
+                || code === 'prompt_expired';
+            throw Object.assign(new Error(msg || `Model request failed (${res.status})`), {
+                status: res.status,
+                ...(code ? { code } : {}),
+                ...(data ? { data } : {}),
+                ...(nonRetryable ? { fatalSseError: true } : {}),
+            });
         }
         if (!res.body) return;
         const reader = res.body.getReader();
@@ -147,7 +177,12 @@ function createRelayReader({ api, getJobId, onToken, signal }) {
             throw Object.assign(initialErr || new Error('Generation interrupted'), { relayMissing: true });
         }
         if (st.state === 'error') {
-            throw Object.assign(new Error(st.error || 'Generation error'), { fatalSseError: true, relayBytes: Number(st.bytes) || 0 });
+            throw Object.assign(new Error(st.error || 'Generation error'), {
+                fatalSseError: true,
+                relayBytes: Number(st.bytes) || 0,
+                ...(st.code ? { code: st.code } : {}),
+                ...(st.status ? { status: st.status } : {}),
+            });
         }
         if (st.state === 'done' && st.delivered && receivedBytes < (st.bytes || 0)) {
             throw Object.assign(new Error('Turn was already delivered on another device.'), { alreadyDelivered: true });

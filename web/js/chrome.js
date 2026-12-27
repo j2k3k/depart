@@ -14,8 +14,8 @@ export function collectShellElements() {
         app: $('app'), storyScroll: $('storyScroll'), storyList: $('storyList'),
         turnAnnouncer: $('turnAnnouncer'), emptyState: $('emptyState'), emptySetupBanner: $('emptySetupBanner'),
         btnLatest: $('btnLatest'), storyTitle: $('storyTitle'), btnUndo: $('btnUndo'), btnRedo: $('btnRedo'),
-        btnLibNew: $('btnLibNew'), btnScene: $('btnScene'), btnTools: $('btnTools'), btnTryKeep: $('btnTryKeep'),
-        tryBar: $('tryBar'), tryTurns: $('tryTurns'), unfinishedTryBanner: $('unfinishedTryBanner'),
+        btnLibNew: $('btnLibNew'), btnScene: $('btnScene'), btnTools: $('btnTools'), btnToolsBadge: $('btnToolsBadge'), btnTryKeep: $('btnTryKeep'),
+        tryBar: $('tryBar'), tryTurns: $('tryTurns'), tryApiNotice: $('tryApiNotice'), unfinishedTryBanner: $('unfinishedTryBanner'),
         statusBanner: $('statusBanner'), statusBannerText: $('statusBannerText'), btnStatusStart: $('btnStatusStart'),
         readProgress: $('readProgress'), readProgressLabel: $('readProgressLabel'), readProgressTime: $('readProgressTime'),
         moreMenu: $('moreMenu'), menuParentBtn: $('menuParentBtn'), menuDeleteForkBtn: $('menuDeleteForkBtn'),
@@ -48,6 +48,24 @@ export function createChromeController({
     let prevGeneratingActive = false;
     let lastAnnouncedGen = -1;
     let lastSyncedModelId = '';
+    let prevStoryWasRemote = false;
+
+    function shortRemoteModel(id) {
+        const s = String(id || '').trim();
+        if (!s) return 'model unset';
+        const parts = s.split('/');
+        return parts.length > 1 ? parts.slice(-1)[0] : s;
+    }
+
+    function isStoryEffectivelyRemote(st) {
+        const r = st.models?.routing;
+        if (!r?.apiEnabled) return false;
+        if (st.session?.tryId) {
+            if (st.session.tryLocalOnly || r.effectiveTryMode === 'local') return false;
+            return r.remoteTries === 'allow' ? r.storyRoute === 'api' : !r.localAvailable;
+        }
+        return r.storyRoute === 'api';
+    }
 
     function applyAppearance({ themeOverride = '', persistThemeHint = true } = {}) {
         const s = store.activeSettings();
@@ -113,6 +131,23 @@ export function createChromeController({
         }
         syncSidePanel();
 
+        const routing = store.state.models?.routing || null;
+        const storyRemote = isStoryEffectivelyRemote(store.state);
+        if (els.btnToolsBadge) {
+            els.btnToolsBadge.hidden = !storyRemote;
+            if (storyRemote) {
+                els.btnToolsBadge.textContent = routing.isPrivateEndpoint ? 'LAN' : 'API';
+                els.btnToolsBadge.classList.toggle('is-lan', Boolean(routing.isPrivateEndpoint));
+            }
+        }
+        if (els.btnTools) {
+            const label = storyRemote
+                ? `Story Tools (${routing.isPrivateEndpoint ? 'Private LAN' : 'External API'}: ${routing.providerLabel || routing.provider}${routing.model ? ` · ${shortRemoteModel(routing.model)}` : ''})`
+                : 'Story Tools';
+            els.btnTools.title = label;
+            els.btnTools.setAttribute('aria-label', label);
+        }
+
         els.tryBar.hidden = !session.tryId;
         if (els.btnTryKeep) els.btnTryKeep.disabled = turnBusy;
         if (session.tryId) {
@@ -121,6 +156,33 @@ export function createChromeController({
                 .slice(startCount)
                 .filter(m => m && !m.is_user && !m.is_system && String(m.mes || '').trim().length > 0).length;
             els.tryTurns.textContent = `${turns} turn${turns === 1 ? '' : 's'}`;
+        }
+        if (els.tryApiNotice) {
+            if (!session.tryId || !routing?.apiEnabled) {
+                els.tryApiNotice.hidden = true;
+                els.tryApiNotice.className = 'dep-try-notice';
+                els.tryApiNotice.textContent = '';
+            } else {
+                const lockedLocal = Boolean(session.tryLocalOnly || routing.effectiveTryMode === 'local');
+                const anyRemoteRoute = routing.storyRoute === 'api' || routing.helperRoute === 'api';
+                if (lockedLocal) {
+                    if (anyRemoteRoute) {
+                        els.tryApiNotice.hidden = false;
+                        els.tryApiNotice.className = 'dep-try-notice is-local';
+                        els.tryApiNotice.textContent = `Local only · Running on host’s local model (not sent to ${routing.providerLabel || 'remote API'}).`;
+                    } else {
+                        els.tryApiNotice.hidden = true;
+                    }
+                } else if (routing.isPrivateEndpoint) {
+                    els.tryApiNotice.hidden = false;
+                    els.tryApiNotice.className = 'dep-try-notice is-lan';
+                    els.tryApiNotice.textContent = `Private LAN API: Not saved on this device; prompts go to ${routing.providerLabel || 'Private server'} (${shortRemoteModel(routing.model)}).`;
+                } else {
+                    els.tryApiNotice.hidden = false;
+                    els.tryApiNotice.className = 'dep-try-notice is-warn';
+                    els.tryApiNotice.textContent = `External API: Not saved on this device, but prompts go to ${routing.providerLabel || routing.provider} (${shortRemoteModel(routing.model)}).`;
+                }
+            }
         }
 
         const hasOpen = !!(session.avatar && session.file);
@@ -165,7 +227,13 @@ export function createChromeController({
         }
         const health = await api.relayHealth().catch(() => null);
         const rec = health?.frontDoor?.recovery;
-        if (rec) {
+        const routing = health?.routing || store.state.models?.routing || null;
+        const suppressLocalOffline = Boolean(
+            routing?.apiEnabled
+            && routing.storyRoute === 'api'
+            && !(store.state.session?.tryId && (store.state.session.tryLocalOnly || routing.effectiveTryMode === 'local')),
+        );
+        if (rec && !suppressLocalOffline) {
             const info = describeRecoveryStatus(rec.reason);
             store.state.ui.recoveryReason = info.reason;
             if (!store.state.ui.engineStarting) {
@@ -198,8 +266,23 @@ export function createChromeController({
     function syncEmptySetupBanner(st) {
         const isMember = st.account?.isAdmin === false;
         const el = els.emptySetupBanner;
-        const noModel = !!(st.models.checked && !st.models.list?.length && !st.models.current && !st.models.loadedName);
-        if (el) el.hidden = isMember || !noModel;
+        const routing = st.models?.routing || null;
+        const apiReady = Boolean(routing?.apiEnabled && routing.model);
+        const noModel = !!(st.models.checked && !apiReady && !st.models.list?.length && !st.models.current && !st.models.loadedName);
+        if (el) {
+            el.hidden = isMember || !noModel;
+            if (!el.hidden) {
+                const msgSpan = el.querySelector('span');
+                const setupBtn = $('btnEmptySetup');
+                if (routing?.apiEnabled && !routing.model) {
+                    if (msgSpan) msgSpan.textContent = 'Remote API enabled — select a model to start playing.';
+                    if (setupBtn) setupBtn.textContent = 'Configure Remote API';
+                } else {
+                    if (msgSpan) msgSpan.textContent = 'No local AI backend connected yet.';
+                    if (setupBtn) setupBtn.textContent = 'Setup Local AI';
+                }
+            }
+        }
 
         const setupLink = $('btnEmptySetupLink');
         const setupSep = $('emptySetupSep');
@@ -210,7 +293,13 @@ export function createChromeController({
         const pillText = $('emptyStatusText');
         if (pill && pillText) {
             const activeName = formatSplashModelLabel(st.models.loadedName || st.models.current);
-            if (activeName && !/^protected-model$/i.test(activeName)) {
+            if (routing?.apiEnabled && routing.storyRoute === 'api') {
+                pill.dataset.state = routing.model ? 'ready' : 'offline';
+                const kind = routing.isPrivateEndpoint ? 'Private LAN' : 'External API';
+                pillText.textContent = routing.model
+                    ? `Ready · ${kind} (${routing.providerLabel || shortRemoteModel(routing.model)})`
+                    : `${kind} connected — select a model in Setup`;
+            } else if (activeName && !/^protected-model$/i.test(activeName)) {
                 pill.dataset.state = 'ready';
                 pillText.textContent = `Ready · ${activeName}`;
             } else if (st.models.list?.length) {
@@ -219,10 +308,10 @@ export function createChromeController({
                 pillText.textContent = `Local AI ready · ${n} ${n === 1 ? 'model' : 'models'}`;
             } else if (!st.models.checked) {
                 pill.dataset.state = 'checking';
-                pillText.textContent = 'Connecting to local AI…';
+                pillText.textContent = 'Connecting to AI…';
             } else {
                 pill.dataset.state = 'offline';
-                pillText.textContent = 'No local AI connected yet';
+                pillText.textContent = 'No AI model connected yet';
             }
         }
     }
@@ -231,13 +320,33 @@ export function createChromeController({
 
     store.subscribe(['models', 'account'], (st) => {
         syncEmptySetupBanner(st);
-        const curId = `${st.models.current || ''}|${st.models.loadedName || ''}`;
+        if (!st.models.checked) {
+            renderHeader();
+            return;
+        }
+        const r = st.models?.routing || null;
+        const curId = [
+            st.models.current || '',
+            st.models.loadedName || '',
+            r?.storyRoute || '',
+            r?.helperRoute || '',
+            r?.model || '',
+            r?.helperModel || '',
+            r?.effectiveTryMode || '',
+        ].join('|');
+        const nowStoryRemote = isStoryEffectivelyRemote(st);
         if (lastSyncedModelId && curId !== lastSyncedModelId) {
             st.session.lastStoryPromptToken = '';
             st.session.nameBreakersKey = '';
             onModelSwitched?.();
+            getDeps().continueBuf?.reset?.();
+            if (nowStoryRemote && !prevStoryWasRemote && !r?.isPrivateEndpoint) {
+                getDeps().toast?.(`Story switched to External API (${r.providerLabel || r.provider})`, 'info');
+            }
         }
+        prevStoryWasRemote = nowStoryRemote;
         lastSyncedModelId = curId;
+        renderHeader();
     });
 
     function toggleToolsPanel() {

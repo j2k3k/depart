@@ -600,12 +600,65 @@ export async function runHelperCompletion({
     capabilities: knownCaps = null,
     apiType: knownApiType = '',
     totalSlots: knownTotalSlots = 0,
+    jsonMode = false,
 } = {}) {
     if (!engine?.complete) return helperFail(503, 'Engine unavailable');
     const combinedSignal = timeoutMs > 0
         ? anySignal([signal, AbortSignal.timeout(timeoutMs)])
         : signal;
     if (combinedSignal?.aborted) return helperFail(499, 'Aborted');
+
+    const normalizedCtx = {
+        user: String(ctx.user || ''),
+        role: ctx.role === 'admin' ? 'admin' : 'member',
+        avatar: String(ctx.avatar || ''),
+        chat: String(ctx.chat || ctx.file || ''),
+        tryId: String(ctx.tryId || ''),
+    };
+
+    // Unified remote-API helper path (covers /api/depart/helper, voice/cast.mjs, and voice/design.mjs).
+    if (engine.isRemote) {
+        const userText = String(prompt || '').trim();
+        const sysText = String(systemPrompt || '').trim();
+        const remoteRes = await engine.complete({
+            body: {
+                system: sysText,
+                systemStable: Boolean(sysText),
+                messages: [{ role: 'user', content: userText || 'Respond briefly.' }],
+                max_tokens: responseLength,
+                temperature,
+                stream: false,
+                jsonMode: Boolean(jsonMode || grammar),
+                ...(knownModelName ? { model: knownModelName } : {}),
+            },
+            ctx: normalizedCtx,
+            priority: 'bg',
+            signal: combinedSignal,
+        });
+        if (!remoteRes?.ok || combinedSignal?.aborted) {
+            const errJson = await remoteRes?.json?.().catch(() => null);
+            const errText = errJson?.error || remoteRes?.errorText || remoteRes?.statusText || 'Helper failed';
+            remoteRes?.drain?.();
+            return helperFail(
+                combinedSignal?.aborted ? 499 : (remoteRes?.status || 502),
+                errText,
+                { code: errJson?.code || remoteRes?.code || '' },
+            );
+        }
+        const data = await remoteRes.json().catch(() => null);
+        const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? '';
+        return {
+            ok: true,
+            status: remoteRes.status,
+            data,
+            rawText,
+            text: splitReasoning(rawText).text.trim(),
+            restored: false,
+            usedGrammar: false,
+            fellBack: false,
+            errorText: '',
+        };
+    }
 
     let modelName = knownModelName;
     let body = rawBody;
@@ -645,14 +698,6 @@ export async function runHelperCompletion({
         };
     }
 
-    const normalizedCtx = {
-        user: String(ctx.user || ''),
-        role: ctx.role === 'admin' ? 'admin' : 'member',
-        avatar: String(ctx.avatar || ''),
-        chat: String(ctx.chat || ctx.file || ''),
-        tryId: String(ctx.tryId || ''),
-    };
-
     const { response, usedGrammar, fellBack } = await completeWithGrammar(engine, {
         body,
         ctx: normalizedCtx,
@@ -678,7 +723,7 @@ export async function runHelperCompletion({
     }
 
     const data = await response.json().catch(() => null);
-    const rawText = data?.choices?.[0]?.text ?? data?.results?.[0]?.text ?? '';
+    const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.results?.[0]?.text ?? '';
     return {
         ok: true,
         status: response.status,

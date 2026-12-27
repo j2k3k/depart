@@ -2336,6 +2336,32 @@ test('Graphical Setup & Add-on API: loopback probes, zero-restart TTS/painter ho
     assert.equal(patchedTts.kcpp.port, 11434, 'patching TTS must preserve kcpp config');
     assert.equal(patchedTts.tts.apiKey, undefined, 'changing TTS endpoint must clear old apiKey');
     assert.equal(patchedTts.tts.voiceMap.female, 'af_heart', 'Kokoro setup must seed default voiceMap');
+    assert.equal(patchedTts.tts.appleModels, undefined, 'appleModels must remain omitted when not enabled');
+
+    // tts.appleModels opt-in validation, patching, and config resolution (off by default)
+    assert.equal(validateAddonSetupInput({ kind: 'tts', backend: 'mlx', appleModels: true }).value.appleModels, true);
+    assert.equal(validateAddonSetupInput({ kind: 'tts', backend: 'mlx', appleModels: false }).value.appleModels, false);
+    const patchedAppleOn = buildPatchedAddonConfig(cfgPath, { kind: 'tts', backend: 'mlx', appleModels: true }, { platform: 'darwin' });
+    assert.equal(patchedAppleOn.tts.appleModels, true, 'explicit appleModels opt-in persists true');
+    fs.writeFileSync(cfgPath, JSON.stringify(patchedAppleOn, null, 2));
+    const resolvedAppleOn = resolveConfig({ configPath: cfgPath, platform: 'darwin', env: {} });
+    assert.equal(resolvedAppleOn.tts.appleModels, true);
+    assert.deepEqual(resolvedAppleOn.configWarnings, [], 'tts.appleModels must be a known config key without warnings');
+    const patchedAppleOff = buildPatchedAddonConfig(cfgPath, { kind: 'tts', backend: 'mlx', appleModels: false }, { platform: 'darwin' });
+    assert.equal(patchedAppleOff.tts.appleModels, undefined, 'disabling appleModels clears it back to clean default');
+    const resolvedDefaultOff = resolveConfig({ ignoreConfigFile: true, platform: 'darwin', env: {} });
+    assert.equal(resolvedDefaultOff.tts.appleModels, false, 'tts.appleModels must default to false on macOS');
+    const resolvedEnvOn = resolveConfig({ ignoreConfigFile: true, platform: 'darwin', env: { DEPART_TTS_APPLE_MODELS: '1' } });
+    assert.equal(resolvedEnvOn.tts.appleModels, true, 'DEPART_TTS_APPLE_MODELS=1 enables opt-in');
+    // Restore cfgPath for live server test below
+    fs.writeFileSync(cfgPath, JSON.stringify({
+        dataRoot: path.join(tmp, 'data'),
+        modelsDir: path.join(tmp, 'models'),
+        kcpp: { backend: 'openai-compat', host: '127.0.0.1', port: 11434, model: 'qwen3:8b', protectTries: false },
+        tts: { backend: 'openai-tts', endpoint: 'http://127.0.0.1:8002', apiKey: 'secret-old-tts' },
+        painter: { provider: 'sd-webui', endpoint: 'http://127.0.0.1:7861', apiKey: 'secret-old-paint' },
+        gate: { enabled: false },
+    }, null, 2));
 
     const patchedPaint = buildPatchedAddonConfig(cfgPath, {
         kind: 'painter',

@@ -248,6 +248,7 @@ export function installSecurityMiddleware(app, {
         { match: (p) => isAdminControlPath(p), guard: rejectSignedGate, parser: jsonTight },
         { match: (p) => p === '/api/setup' || p.startsWith('/api/setup/'), guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === '/api/update' || p.startsWith('/api/update/'), guard: requireAdmin, parser: jsonTight },
+        { match: (p) => p === `${lowerRelayPrefix}/routing` || p === `${lowerRelayPrefix}/remote-models`, guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === '/api/settings/save' || p === '/api/depart/world-rules/packs', guard: null, parser: jsonMedium },
         { match: (p) => p === '/api/images/upload', guard: null, parser: jsonMemory },
         { match: (p) => p === `${lowerRelayPrefix}/memory` || p.startsWith(`${lowerRelayPrefix}/memory/`), guard: null, parser: jsonMemory },

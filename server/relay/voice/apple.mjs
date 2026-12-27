@@ -1,8 +1,9 @@
 /**
- * Layer 2: Apple on-device FoundationModels helpers (`voice-cast`, `voice-tone`),
+ * Layer 2: Optional Apple on-device FoundationModels helpers (`voice-cast`, `voice-tone`),
  * tone/continuity projection, and single-model cast sharing queue.
  *
- * Runs off KoboldCpp's GPU lock on macOS 26+; gracefully degrades to lexical mode on other OSes.
+ * Apple FoundationModels helpers are opt-in (`tts.appleModels: true`, off by default)
+ * and macOS 26+ only; Depart uses cross-platform local Story AI casting by default.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,9 +16,25 @@ import { anySignal, raceAbort } from '../llm-backend.mjs';
 /* ================================================================== */
 /* Apple On-Device Speaker Casting (`voice-cast`)                     */
 /* ================================================================== */
-export function castBackend(root = DEFAULT_TTS_ROOT) {
-    if (process.platform !== 'darwin') return 'lexical';
-    return fs.existsSync(path.join(root || DEFAULT_TTS_ROOT, 'voice-cast')) ? 'apple' : 'lexical';
+export function hasAppleVoiceModels(root = DEFAULT_TTS_ROOT, {
+    platform = process.platform,
+    exists = fs.existsSync,
+} = {}) {
+    if (platform !== 'darwin') return { cast: false, tone: false };
+    const dir = root || DEFAULT_TTS_ROOT;
+    return {
+        cast: Boolean(exists(path.join(dir, 'voice-cast'))),
+        tone: Boolean(exists(path.join(dir, 'voice-tone'))),
+    };
+}
+
+export function castBackend(root = DEFAULT_TTS_ROOT, {
+    appleModels = false,
+    platform = process.platform,
+    exists = fs.existsSync,
+} = {}) {
+    if (!appleModels || platform !== 'darwin') return 'lexical';
+    return exists(path.join(root || DEFAULT_TTS_ROOT, 'voice-cast')) ? 'apple' : 'lexical';
 }
 
 export function castOnDevice(request, signal, root = DEFAULT_TTS_ROOT) {

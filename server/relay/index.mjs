@@ -11,6 +11,8 @@ import { isSameLoopbackEndpoint } from '../security/boundary.mjs';
 import { isPathUnderParent, createKcppAuth, readRegularSecret } from '../util.mjs';
 import { recoverCommits } from '../commit-files.mjs';
 import { createEngine, availableMemoryGB } from './engine.mjs';
+import { createRemoteEngine } from './remote-api.mjs';
+import { createLlmRouter } from './llm-router.mjs';
 import { createPainter } from './painter.mjs';
 import { castBackend } from './voice/apple.mjs';
 import { createVoiceRelay } from './voice/index.mjs';
@@ -36,10 +38,13 @@ const matchesTry = (story, id) => (story?.isolated || id ? !!story && story.id =
 function normalizeRelayConfig(options = {}) {
     const modelsDir = options.modelsDir || DEFAULT_MODELS;
     const k = options.kcpp || {};
+    const a = options.api || {};
     const p = options.painter || {};
     const r = options.relay || {};
     const backend = k.backend || 'koboldcpp';
     const provider = p.provider || 'mflux';
+    const apiEnabled = Boolean(a.enabled);
+    const defaultRoute = (backend === 'none' && apiEnabled) ? 'api' : 'local';
     return {
         modelsDir,
         imageModelsDir: options.imageModelsDir || p.imageModelsDir || path.join(modelsDir, 'image_models'),
@@ -65,12 +70,27 @@ function normalizeRelayConfig(options = {}) {
                 useMlock: k.useMlock,
             } : null,
         },
+        api: {
+            enabled: apiEnabled,
+            provider: String(a.provider || 'openrouter').trim().toLowerCase(),
+            protocol: a.protocol === 'anthropic' ? 'anthropic' : 'openai-chat',
+            baseUrl: String(a.baseUrl || '').trim(),
+            apiKey: String(a.apiKey || '').trim(),
+            model: String(a.model || '').trim(),
+            helperModel: String(a.helperModel || '').trim(),
+            maxContext: Number(a.maxContext || 32768),
+            storyRoute: a.storyRoute || defaultRoute,
+            helperRoute: a.helperRoute || defaultRoute,
+            remoteTries: a.remoteTries || 'auto',
+            privateHosts: Array.isArray(a.privateHosts) ? [...a.privateHosts] : [],
+            isPrivateEndpoint: Boolean(a.isPrivateEndpoint),
+        },
         painter: {
             provider,
             endpoint: p.endpoint ?? '',
             apiKey: p.apiKey ?? '',
             remoteModel: p.remoteModel ?? '',
-            unloadLlm: p.unloadLlm ?? (provider === 'mflux'),
+            unloadLlm: p.unloadLlm ?? (provider === 'mflux' && backend === 'koboldcpp'),
             python: p.python || defaultPainterPythonPath(),
             script: p.script || path.join(HERE, 'painter.py'),
             model: p.model || path.join(modelsDir, 'zimage', 'mflux-4bit'),
@@ -108,6 +128,8 @@ export async function createRelay(router, options = {}) {
     const listDirs = options.directoriesList || (options.userDirs ? () => [options.userDirs] : () => []);
 
     let engine = null;
+    let remoteEngine = null;
+    let llm = null;
     let painter = null;
     let models = null;
     let voices = null;
@@ -115,6 +137,7 @@ export async function createRelay(router, options = {}) {
     let tidyTimer = null;
     let tryReapTimer = null;
 
+    const hasLocalBackend = cfg.kcpp.backend !== 'none';
     const readAdminPassword = () => (cfg.kcpp.backend === 'koboldcpp' ? readRegularSecret(cfg.kcpp.adminPasswordFile) : '');
 
     function stopWorkFor(file, finished, avatar = undefined, user = null, tryId = undefined) {
@@ -139,44 +162,73 @@ export async function createRelay(router, options = {}) {
         return { replies, painting, cleanup };
     }
 
-    engine = createEngine({
-        backend: cfg.kcpp.backend,
-        configuredModel: cfg.kcpp.configuredModel,
-        kcppHost: cfg.kcpp.host,
-        kcppPort: cfg.kcpp.port,
-        adminPassword: readAdminPassword,
-        apiKey: () => cfg.kcpp.apiKey || kcppAuth.resolveKey(),
-        protectTries: cfg.kcpp.protectTries,
-        passwordFile: cfg.kcpp.adminPasswordFile,
-        modelProfiles,
-        modelProfilesPath: cfg.modelProfilesPath,
-        minFreeGB: cfg.kcpp.minFreeGB,
-        kvBorrow: cfg.relay.kvBorrow,
-        tryActive: (user, avatar, chat, id) => memory.get(user, chat, avatar)?.id === id,
-        tryHeld: (user, avatar, chat) => !!memory.get(user, chat, avatar),
-        admitPrediction: (key) => turns.admitPrediction(key),
-        cancelPrediction: () => turns.cancelPrediction(),
-        onBeforeUnload: async () => {
-            await turns?.cancelPrediction?.();
-            voices?.pause?.();
+    if (hasLocalBackend) {
+        engine = createEngine({
+            backend: cfg.kcpp.backend,
+            configuredModel: cfg.kcpp.configuredModel,
+            kcppHost: cfg.kcpp.host,
+            kcppPort: cfg.kcpp.port,
+            adminPassword: readAdminPassword,
+            apiKey: () => cfg.kcpp.apiKey || kcppAuth.resolveKey(),
+            protectTries: cfg.kcpp.protectTries,
+            passwordFile: cfg.kcpp.adminPasswordFile,
+            modelProfiles,
+            modelProfilesPath: cfg.modelProfilesPath,
+            minFreeGB: cfg.kcpp.minFreeGB,
+            kvBorrow: cfg.relay.kvBorrow,
+            tryActive: (user, avatar, chat, id) => memory.get(user, chat, avatar)?.id === id,
+            tryHeld: (user, avatar, chat) => !!memory.get(user, chat, avatar),
+            admitPrediction: (key) => turns.admitPrediction(key),
+            cancelPrediction: () => turns.cancelPrediction(),
+            onBeforeUnload: async () => {
+                await turns?.cancelPrediction?.();
+                voices?.pause?.();
+            },
+            onGeneration: () => voices?.beforeGeneration(),
+            onReady: () => {
+                if (!engine?.capabilities?.canSwitch) return;
+                const owner = engine;
+                models?.detectCurrent().then(({ id }) => {
+                    if (id && owner === engine) owner.setRestoreTarget(models.ensureConfig(id));
+                }).catch(() => {});
+            },
+            log,
+        });
+    }
+
+    if (cfg.api.enabled && cfg.api.baseUrl) {
+        try {
+            remoteEngine = createRemoteEngine(cfg.api, {
+                lookupImpl: options.remoteLookup || null,
+                transportFactory: options.remoteTransportFactory || null,
+                log,
+            });
+        } catch (err) {
+            log(`Remote API disabled (invalid configuration): ${err?.message || err}`);
+            remoteEngine = null;
+        }
+    }
+
+    llm = createLlmRouter({
+        localEngine: engine,
+        remoteEngine,
+        hasLocal: hasLocalBackend && Boolean(engine),
+        apiConfig: cfg.api,
+        onChanged: () => {
+            turns?.clearTokenCache?.();
+            models?.clearBreakerCache?.();
+            publishEvent('model-changed', { action: 'routing' });
         },
-        onGeneration: () => voices?.beforeGeneration(),
-        onReady: () => {
-            if (!engine?.capabilities?.canSwitch) return;
-            const owner = engine;
-            models?.detectCurrent().then(({ id }) => {
-                if (id && owner === engine) owner.setRestoreTarget(models.ensureConfig(id));
-            }).catch(() => {});
-        },
-        log,
     });
+
     turns = createTurnRelay({
         engine,
+        llm,
         userKey,
         memory,
         promptCache,
         audioAhead: (turn, chunks) => voices?.prepareAudio(turn, chunks),
-        canPredict: () => !!engine?.door.listening && !engine.door.active && !engine.door.holding && !painter?.busy && !models?.busy,
+        canPredict: () => !llm.isStoryRemote && !!engine?.door.listening && !engine.door.active && !engine.door.holding && !painter?.busy && !models?.busy,
     });
     for (const dirs of await listDirs()) {
         recoverCommits(dirs.root);
@@ -187,7 +239,7 @@ export async function createRelay(router, options = {}) {
     });
 
     const painterTargetsSameKcpp = Boolean(
-        engine.capabilities.canUnload
+        engine?.capabilities?.canUnload
         && cfg.painter.endpoint
         && isSameLoopbackEndpoint(
             cfg.painter.endpoint,
@@ -245,6 +297,7 @@ export async function createRelay(router, options = {}) {
 
     models = createModelSwitch({
         engine,
+        llm,
         backend: cfg.kcpp.backend,
         modelsDir: cfg.modelsDir,
         adminDir: cfg.kcpp.adminDir,
@@ -258,28 +311,40 @@ export async function createRelay(router, options = {}) {
         log: (m) => console.info(`[depart-relay] ${m}`),
     });
 
-    if (await engine.listen()) {
-        painter.startPruneTimer();
-        console.info(`[depart-relay] Engine gateway ready -> ${engine.capabilities.label} on ${cfg.kcpp.host}:${cfg.kcpp.port}`);
-    } else {
-        console.warn(`[depart-relay] Engine gateway could not initialize for ${engine.capabilities.label} on ${cfg.kcpp.host}:${cfg.kcpp.port}`);
+    painter.startPruneTimer();
+    if (engine) {
+        if (await engine.listen()) {
+            console.info(`[depart-relay] Engine gateway ready -> ${engine.capabilities.label} on ${cfg.kcpp.host}:${cfg.kcpp.port}`);
+        } else {
+            console.warn(`[depart-relay] Engine gateway could not initialize for ${engine.capabilities.label} on ${cfg.kcpp.host}:${cfg.kcpp.port}`);
+        }
+    } else if (remoteEngine) {
+        console.info(`[depart-relay] Remote API mode ready -> ${remoteEngine.capabilities.label} (${remoteEngine.capabilities.providerHost})`);
     }
 
-    router.get('/ping', (_request, response) => {
+    const voiceCastMode = () => {
+        if (castBackend(cfg.tts?.root, { appleModels: Boolean(cfg.tts?.appleModels) }) === 'apple') return 'apple';
+        const helperRoute = llm.resolve('helper');
+        return (helperRoute.ok && helperRoute.engine?.complete) ? 'llm' : 'lexical';
+    };
+
+    router.get('/ping', (request, response) => {
+        const { isAdmin } = tenantContext(request);
         response.json({
             ok: true,
             version: PROTOCOL_VERSION,
-            backend: engine.capabilities.backend,
-            voiceCast: castBackend(cfg.tts?.root),
-            tryGuard: engine.capabilities.supportsTryGuard,
+            backend: engine ? engine.capabilities.backend : 'none',
+            routing: llm.getStatus({ isAdmin }),
+            voiceCast: voiceCastMode(),
+            tryGuard: Boolean(engine?.capabilities?.supportsTryGuard),
             voiceReplay: true,
             audioAhead: true,
             audioReadyAtTap: true,
             audioWindow: true,
-            predict: true,
+            predict: !llm.isStoryRemote && Boolean(engine),
             idleBudget: true,
-            memoryCache: engine.capabilities.canBorrowKv,
-            tryCache: engine.capabilities.canBorrowKv && !!readAdminPassword(),
+            memoryCache: Boolean(engine?.capabilities?.canBorrowKv),
+            tryCache: Boolean(engine?.capabilities?.canBorrowKv && readAdminPassword()),
         });
     });
 
@@ -290,12 +355,15 @@ export async function createRelay(router, options = {}) {
         response.json({
             ok: true,
             version: PROTOCOL_VERSION,
-            backend: engine.capabilities.backend,
-            voiceCast: castBackend(cfg.tts?.root),
-            tryGuard: engine.capabilities.supportsTryGuard,
+            backend: engine ? engine.capabilities.backend : 'none',
+            routing: llm.getStatus({ isAdmin }),
+            voiceCast: voiceCastMode(),
+            tryGuard: Boolean(engine?.capabilities?.supportsTryGuard),
             frontDoor: isAdmin
                 ? door
                 : (door ? { backend: door.backend, listening: door.listening, holding: door.holding } : null),
+            remoteActive: remoteEngine?.activeCount || 0,
+            turnsActive: turns?.activeCount?.() || 0,
             kvTelemetry: isAdmin ? (engine?.getKvTelemetry?.() || null) : null,
             painterAvailable: problems.length === 0,
             painterProblems: isAdmin
@@ -309,14 +377,20 @@ export async function createRelay(router, options = {}) {
 
     const replayFree = createAvailableBytes(availableMemoryGB);
     replayFree.refresh();
-    // Separate ttsBusy from llmBusy so openai-tts runs independently of local LLM GPU,
-    // while LLM-backed voice casting & voice design still respect active story turns/painting.
-    const llmBusy = () => !!(painter?.gpuExclusiveBusy || models?.busy || engine?.busy || engine?.door.active || engine?.door.holding || !engine?.door.listening);
-    const ttsBusy = () => (cfg.tts?.backend === 'openai-tts' ? false : llmBusy());
+    // Separate ttsBusy from llmBusy so openai-tts and remote-API mode never stall on missing localEngine,
+    // while local-GPU LLM casting & voice design still respect active local turns/painting.
+    const localGpuBusy = () => !!(
+        painter?.gpuExclusiveBusy
+        || models?.busy
+        || (engine && (engine.busy || engine.door.active || engine.door.holding || !engine.door.listening))
+    );
+    const llmBusy = () => (engine ? localGpuBusy() : false);
+    const ttsBusy = () => (cfg.tts?.backend === 'openai-tts' ? false : localGpuBusy());
     voices = createVoiceRelay({
         memory,
         userKey,
         engine,
+        llm,
         storyEvents,
         tts: cfg.tts,
         canPrime: async () => (await availableMemoryGB()) >= 6,
@@ -326,12 +400,77 @@ export async function createRelay(router, options = {}) {
     });
     router.post('/voices', voices.handle);
 
+    const adminGuard = typeof options.requireAdmin === 'function'
+        ? options.requireAdmin
+        : ((req, res, next) => (tenantContext(req).isAdmin
+            ? next()
+            : res.status(403).json({ error: 'Admin permission required.' })));
+
+    router.get('/remote-models', adminGuard, async (request, response) => {
+        if (!remoteEngine) {
+            return response.status(400).json({ error: 'Remote API is not enabled on this host.' });
+        }
+        const refresh = request.query?.refresh === '1' || request.query?.refresh === 'true';
+        const abortCtl = new AbortController();
+        const onClose = () => { if (!response.writableFinished) abortCtl.abort(); };
+        response.once('close', onClose);
+        try {
+            const res = await remoteEngine.listModels({ refresh, signal: abortCtl.signal });
+            if (response.writableEnded) return;
+            return response.status(res.ok ? 200 : (res.status || 502)).json({
+                ok: res.ok,
+                models: res.models || [],
+                cached: Boolean(res.cached),
+                provider: remoteEngine.capabilities.provider,
+                providerLabel: remoteEngine.capabilities.providerHost,
+                ...(res.error ? { error: res.error, code: res.code || 'remote_error' } : {}),
+            });
+        } finally {
+            response.off('close', onClose);
+        }
+    });
+
+    router.post('/routing', adminGuard, async (request, response) => {
+        if (request.headers['x-depart-try'] === '1') {
+            return response.status(409).json({ error: 'Finish or discard your active Try before changing AI routing.' });
+        }
+        const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
+        const reqTries = String(body.remoteTries || '').trim().toLowerCase();
+        const enablesRemoteTries = reqTries === 'allow' || (reqTries === 'auto' && !llm.localAvailable);
+        if (enablesRemoteTries && request.gateSigned && !request.gateFresh) {
+            return response.status(403).json({
+                error: 'Confirm your passkey or password before allowing Tries on a remote API.',
+                needFresh: true,
+                code: 'reauth-required',
+            });
+        }
+        try {
+            if (typeof options.persistApiRouting === 'function') {
+                const result = await options.persistApiRouting(body, {
+                    isTry: false,
+                    gateSigned: Boolean(request.gateSigned),
+                    gateFresh: Boolean(request.gateFresh),
+                });
+                return response.json(result);
+            }
+            const { status } = llm.updateRouting(body);
+            return response.json({ ok: true, persisted: false, routing: status });
+        } catch (err) {
+            return response.status(err?.status || 400).json({
+                error: String(err?.message || 'Could not update AI routing.'),
+                ...(err?.code ? { code: err.code } : {}),
+                ...(err?.needFresh ? { needFresh: true } : {}),
+            });
+        }
+    });
+
     models.registerRoutes(router, { userKey, requireAdmin: options.requireAdmin });
     turns.registerRoutes(router);
     registerPaintRoutes(router, { painter, engine, memory, userKey, matchesTry, staleTry });
     registerMemoryRoutes(router, {
         memory,
         voices,
+        llm,
         userKey,
         matchesTry,
         staleTry,
@@ -351,6 +490,7 @@ export async function createRelay(router, options = {}) {
     eviction.onEvictUser((user) => voices?.evictUser?.(user));
     eviction.onEvictUser((user) => models?.clearBreakerCacheForUser?.(user));
     eviction.onEvictUser((user) => engine?.evictUser?.(user));
+    eviction.onEvictUser((user) => remoteEngine?.evictUser?.(user));
     eviction.onEvictUser((user, userRoot) => {
         if (userRoot) tidyStates.delete(userRoot);
         for (const [root, rec] of [...tidyStates]) {
@@ -395,6 +535,10 @@ export async function createRelay(router, options = {}) {
         promptCache.clear();
         eviction.clear();
         await turns.shutdown();
+        if (remoteEngine) {
+            await remoteEngine.close();
+            remoteEngine = null;
+        }
         if (engine) {
             await engine.close({ beforeRelease: () => painter?.killActiveChildren() });
         } else if (painter) {
@@ -408,6 +552,8 @@ export async function createRelay(router, options = {}) {
         memory,
         promptCache,
         engine,
+        remoteEngine,
+        llm,
         painter,
         models,
         voices,
@@ -415,7 +561,7 @@ export async function createRelay(router, options = {}) {
         stopWorkFor,
         evictUser: eviction.evictUser,
         onEvictUser: eviction.onEvictUser,
-        backend: engine.capabilities.backend,
+        backend: engine ? engine.capabilities.backend : 'none',
         reapIdleTries,
         close,
     };

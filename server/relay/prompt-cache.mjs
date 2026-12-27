@@ -21,7 +21,21 @@ export function createPromptCache({ memory = null } = {}) {
         }
     }
 
-    function put({ prompt, stablePrefixEnd = null, user, avatar = '', chat = '', tryId = '' }) {
+    function put({
+        prompt = '',
+        stablePrefixEnd = null,
+        messages = null,
+        system = '',
+        systemStable = false,
+        stablePrefixMsgCount = 0,
+        routeMode = 'local',
+        model = '',
+        routeEpoch = 0,
+        user,
+        avatar = '',
+        chat = '',
+        tryId = '',
+    }) {
         const now = Date.now();
         sweep(now);
         const owner = String(user || '');
@@ -40,6 +54,13 @@ export function createPromptCache({ memory = null } = {}) {
         entries.set(token, {
             prompt: String(prompt ?? ''),
             stablePrefixEnd: cleanPrefix,
+            messages: Array.isArray(messages) ? messages : null,
+            system: String(system || ''),
+            systemStable: Boolean(systemStable),
+            stablePrefixMsgCount: Number.isInteger(stablePrefixMsgCount) && stablePrefixMsgCount > 0 ? stablePrefixMsgCount : 0,
+            routeMode: routeMode === 'api' ? 'api' : 'local',
+            model: String(model || ''),
+            routeEpoch: Number.isInteger(routeEpoch) ? routeEpoch : 0,
             user: owner,
             avatar: String(avatar || ''),
             chat: String(chat || ''),
@@ -65,7 +86,17 @@ export function createPromptCache({ memory = null } = {}) {
             entries.delete(token);
             return null;
         }
-        return { prompt: entry.prompt, stablePrefixEnd: entry.stablePrefixEnd };
+        return {
+            prompt: entry.prompt,
+            stablePrefixEnd: entry.stablePrefixEnd,
+            messages: entry.messages,
+            system: entry.system,
+            systemStable: entry.systemStable,
+            stablePrefixMsgCount: entry.stablePrefixMsgCount,
+            routeMode: entry.routeMode,
+            model: entry.model,
+            routeEpoch: entry.routeEpoch,
+        };
     }
 
     function resolvePrompt(token, scope) {

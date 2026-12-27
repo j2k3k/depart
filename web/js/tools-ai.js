@@ -1,16 +1,62 @@
 /**
- * Story Tools — Tab 4: AI (Story Model, Read Aloud, Scene Painting, Reading & Rules).
+ * Story Tools — Tab 4: AI (Story Model, Remote API Routing, Read Aloud, Scene Painting, Reading & Rules).
  */
 import { escapeHtml } from '../../shared/lib/text.js';
 import { DEFAULT_RULES, LENGTH_HINTS, SAMPLER_PRESETS, QWEN4_PROFILES } from '../../shared/prompt-presets.mjs';
+import { getRemoteProvider } from '../../shared/lib/remote-providers.js';
 import { PAINT_STYLES } from './painter.js';
 import { renderDisplaySection } from './tools-display.js';
 import { bindSettingControls } from './tools.js';
 
+const MODEL_PICKER_CAP = 40;
+const remoteMru = []; // RAM-only tab-session MRU (zero localStorage writes)
+
+function recordRemoteMru(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return;
+    const idx = remoteMru.indexOf(clean);
+    if (idx >= 0) remoteMru.splice(idx, 1);
+    remoteMru.unshift(clean);
+    if (remoteMru.length > 4) remoteMru.length = 4;
+}
+
+export function filterRemoteModels(models, query, { cap = MODEL_PICKER_CAP } = {}) {
+    const list = Array.isArray(models) ? models : [];
+    const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matched = tokens.length
+        ? list.filter((m) => {
+            const hay = `${m.id || ''} ${m.name || ''}`.toLowerCase();
+            return tokens.every(tok => hay.includes(tok));
+        })
+        : list;
+    return {
+        items: matched.slice(0, cap),
+        totalMatched: matched.length,
+        totalAll: list.length,
+    };
+}
+
+function formatCtxPill(ctx) {
+    const n = Number(ctx) || 0;
+    if (n <= 0) return '';
+    return `${Math.round(n / 1024)}k`;
+}
+
 export function renderAiTab(ctx) {
-    const { bodyEl, store, api, toast, voices, painter, onSaveSettings, onRefreshModels, onSwitchModel, onOpenSetup, onOpenUpdate, state } = ctx;
+    const {
+        bodyEl, store, api, toast, openModal, voices, painter,
+        onSaveSettings, onRefreshModels, onSwitchModel, onOpenSetup, onOpenUpdate, state,
+    } = ctx;
     const s = store.activeSettings();
     const { models } = store.state;
+    const routing = models.routing || null;
+    const apiEnabled = Boolean(routing?.apiEnabled);
+    const localAvailable = routing ? Boolean(routing.localAvailable) : (models.backend !== 'none');
+    const isHybrid = apiEnabled && localAvailable;
+    const isApiOnly = apiEnabled && !localAvailable;
+    const storyIsApi = apiEnabled && routing.storyRoute === 'api';
+    const helperIsApi = apiEnabled && routing.helperRoute === 'api';
+    const inTry = Boolean(store.state.session?.tryId);
     const imgModels = painter?.imageModels || { standard: [], nsfw: [] };
     const rerender = () => renderAiTab(ctx);
     const rulesVal = state.aiRulesDraft !== null ? state.aiRulesDraft : (s.rules || DEFAULT_RULES);
@@ -18,10 +64,196 @@ export function renderAiTab(ctx) {
     const isAdmin = store.state.account?.isAdmin !== false;
     const canSwitch = isAdmin && models.canSwitch !== false;
     const activeModelName = models.list?.find(m => m.active)?.name || models.loadedName || models.current || '';
-    const isQwen4 = !models.switching && (models.capabilities?.promptFormat
+    const isQwen4 = !storyIsApi && !models.switching && (models.capabilities?.promptFormat
         ? models.capabilities.promptFormat === 'qwen4'
         : /^qwen4(?:[-_.]|$)/i.test(String(activeModelName || '').replace(/^koboldcpp\//i, '').trim()));
-    const modelCards = isAdmin
+
+    const providerMeta = routing ? getRemoteProvider(routing.provider) : null;
+    const providerLabel = routing?.providerLabel || providerMeta?.label || 'Remote API';
+    const remoteCtxK = Math.round((routing?.effectiveContext || routing?.maxContext || store.state.nCtx || 32768) / 1024);
+
+    async function applyRoutingPatch(patch, successMsg = 'AI routing updated') {
+        if (inTry) {
+            toast('Exit Try to change AI routing or models.', 'info');
+            return false;
+        }
+        try {
+            const res = await api.updateRouting(patch);
+            if (res?.routing) {
+                store.state.models = { ...store.state.models, routing: res.routing };
+                if (res.routing.storyRoute === 'api' && res.routing.effectiveContext) {
+                    store.state.nCtx = res.routing.effectiveContext;
+                }
+            }
+            if (patch.model) recordRemoteMru(patch.model);
+            if (patch.helperModel) recordRemoteMru(patch.helperModel);
+            await onRefreshModels?.();
+            toast(store.state.generating?.active ? `${successMsg} — applies to next turn` : successMsg, 'ok');
+            if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') rerender();
+            return true;
+        } catch (err) {
+            toast(err?.message || 'Could not update AI routing', 'error');
+            if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') rerender();
+            return false;
+        }
+    }
+
+    function openRemoteModelPicker(target = 'story') {
+        if (!openModal || inTry) return;
+        const isHelper = target === 'helper';
+        const currentVal = isHelper ? (routing?.helperModel || '') : (routing?.model || '');
+        const starters = (providerMeta?.starterModels || []).map(id => ({ id, name: id, contextLength: 0 }));
+        const catalogKey = `${routing?.provider || ''}|${routing?.protocol || ''}|${routing?.providerLabel || ''}`;
+        if (state.remoteModelsCatalogKey !== catalogKey) {
+            state.remoteModelsCatalogKey = catalogKey;
+            state.remoteModelsCatalog = null;
+        }
+        let catalog = Array.isArray(state.remoteModelsCatalog) ? state.remoteModelsCatalog : [];
+        let loading = catalog.length === 0;
+        let loadErr = '';
+        let query = '';
+        let modalBody = null;
+        let closeFn = null;
+
+        const renderPickerList = () => {
+            if (!modalBody) return;
+            const listEl = modalBody.querySelector('#remotePickerList');
+            const metaEl = modalBody.querySelector('#remotePickerMeta');
+            if (!listEl || !metaEl) return;
+
+            const typed = query.trim();
+            const rows = [];
+            if (isHelper) {
+                const defaultLabel = storyIsApi
+                    ? `Same as story model (${routing?.model || 'default'})`
+                    : `Default remote model (${routing?.model || 'unset'})`;
+                rows.push(`
+                    <button type="button" class="dep-model-picker-row ${!currentVal ? 'is-active' : ''}" data-pick-remote="">
+                        <span class="dep-model-picker-id">${escapeHtml(defaultLabel)}</span>
+                        <span class="dep-model-picker-ctx">Default</span>
+                    </button>`);
+            }
+            const exactInCatalog = typed && catalog.some(m => m.id.toLowerCase() === typed.toLowerCase());
+            if (typed && !exactInCatalog) {
+                rows.push(`
+                    <button type="button" class="dep-model-picker-row" data-pick-remote="${escapeHtml(typed)}">
+                        <span class="dep-model-picker-id">Use "${escapeHtml(typed)}"</span>
+                        <span class="dep-model-picker-ctx">Custom ID</span>
+                    </button>`);
+            }
+
+            if (!typed) {
+                const pinnedIds = [...new Set([
+                    currentVal,
+                    routing?.model,
+                    routing?.helperModel,
+                    ...remoteMru,
+                    ...starters.map(s => s.id),
+                ].filter(Boolean))];
+                const byId = new Map(catalog.map(m => [m.id, m]));
+                for (const id of pinnedIds.slice(0, 8)) {
+                    const hit = byId.get(id);
+                    const ctxPill = formatCtxPill(hit?.contextLength);
+                    rows.push(`
+                        <button type="button" class="dep-model-picker-row ${id === currentVal ? 'is-active' : ''}" data-pick-remote="${escapeHtml(id)}">
+                            <span class="dep-model-picker-id">${escapeHtml(id)}</span>
+                            <span class="dep-model-picker-ctx">${escapeHtml(ctxPill || (remoteMru.includes(id) ? 'Recent' : 'Suggested'))}</span>
+                        </button>`);
+                }
+            }
+
+            const filtered = filterRemoteModels(catalog, typed, { cap: MODEL_PICKER_CAP });
+            const seenInPinned = !typed ? new Set([
+                currentVal, routing?.model, routing?.helperModel, ...remoteMru, ...starters.map(s => s.id),
+            ].filter(Boolean)) : new Set();
+
+            for (const m of filtered.items) {
+                if (seenInPinned.has(m.id)) continue;
+                const ctxPill = formatCtxPill(m.contextLength);
+                rows.push(`
+                    <button type="button" class="dep-model-picker-row ${m.id === currentVal ? 'is-active' : ''}" data-pick-remote="${escapeHtml(m.id)}">
+                        <span class="dep-model-picker-id" title="${escapeHtml(m.id)}">${escapeHtml(m.id)}</span>
+                        ${ctxPill ? `<span class="dep-model-picker-ctx">${escapeHtml(ctxPill)}</span>` : ''}
+                    </button>`);
+            }
+
+            if (loading) {
+                metaEl.textContent = `Loading models from ${providerLabel}…`;
+            } else if (loadErr) {
+                metaEl.textContent = `${loadErr} — type any model ID above to use it.`;
+            } else if (filtered.totalMatched > MODEL_PICKER_CAP) {
+                metaEl.textContent = `Showing ${MODEL_PICKER_CAP} of ${filtered.totalMatched} matching models — refine search to narrow.`;
+            } else if (catalog.length > 0) {
+                metaEl.textContent = `${filtered.totalMatched} of ${catalog.length} models`;
+            } else {
+                metaEl.textContent = 'Type any model ID to select it.';
+            }
+
+            listEl.innerHTML = rows.join('') || '<div class="dep-muted dep-text-xs">No matching models. Type a model ID above.</div>';
+            listEl.querySelectorAll('[data-pick-remote]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const picked = btn.dataset.pickRemote ?? '';
+                    closeFn?.();
+                    await applyRoutingPatch(
+                        isHelper ? { helperModel: picked } : { model: picked },
+                        isHelper ? (picked ? `Helper model set to ${picked}` : 'Helper model set to match story model') : `Story model set to ${picked}`,
+                    );
+                });
+            });
+        };
+
+        const loadCatalog = async (refresh = false) => {
+            loading = true;
+            loadErr = '';
+            renderPickerList();
+            try {
+                const res = await api.listRemoteModels({ refresh });
+                if (res?.ok && Array.isArray(res.models)) {
+                    catalog = res.models;
+                    state.remoteModelsCatalog = catalog;
+                } else {
+                    loadErr = res?.error || 'Could not load model list';
+                }
+            } catch (err) {
+                loadErr = err?.message || 'Could not load model list';
+            } finally {
+                loading = false;
+                renderPickerList();
+            }
+        };
+
+        openModal({
+            title: isHelper ? 'Choose Remote Helper Model' : 'Choose Remote Story Model',
+            bodyHtml: `
+                <div class="dep-row" style="gap:6px;">
+                    <input id="remotePickerSearch" class="dep-input dep-mono" type="search" style="font-size:16px;" placeholder="Search or type model ID…" value="" autocomplete="off" autocapitalize="off" spellcheck="false" />
+                    <button id="btnRemotePickerRefresh" type="button" class="dep-chip dep-no-shrink">Refresh</button>
+                </div>
+                <div id="remotePickerMeta" class="dep-muted dep-text-2xs" style="margin-top:6px;"></div>
+                <div id="remotePickerList" class="dep-model-picker-list"></div>`,
+            onMount: (body, { close } = {}) => {
+                modalBody = body;
+                closeFn = close;
+                const searchEl = body.querySelector('#remotePickerSearch');
+                searchEl?.addEventListener('input', (e) => {
+                    query = e.target.value;
+                    renderPickerList();
+                });
+                body.querySelector('#btnRemotePickerRefresh')?.addEventListener('click', () => {
+                    void loadCatalog(true);
+                });
+                renderPickerList();
+                if (!catalog.length) void loadCatalog(false);
+            },
+            onClose: () => {
+                modalBody = null;
+                closeFn = null;
+            },
+            buttons: [{ label: 'Close', onClick: (close) => close() }],
+        });
+    }
+
+    const localModelCards = isAdmin
         ? (models.list?.length
             ? models.list.map(m => `
             <button type="button" class="dep-chip ${m.active ? 'is-active' : ''}" data-model="${escapeHtml(m.id)}" title="${escapeHtml((m.name || m.id) + (m.active ? ' (active)' : ''))}" ${models.switching || !m.available || !canSwitch ? 'disabled' : ''}>
@@ -31,9 +263,111 @@ export function renderAiTab(ctx) {
         : (activeModelName
             ? `<span class="dep-muted">Story model: <strong>${escapeHtml(activeModelName)}</strong> · managed by host</span>`
             : `<span class="dep-muted">${models.checked ? "The host hasn't finished setting up Depart yet." : 'Loading story model…'}</span>`);
-    const backendNote = isAdmin && models.backend === 'openai-compat'
-        ? '<div class="dep-muted dep-text-xs">Backend: OpenAI-compatible local server</div>'
-        : '';
+
+    const memberTryNote = () => {
+        if (!routing?.apiEnabled) return '';
+        if (routing.effectiveTryMode === 'local') return 'Tries stay local on the host.';
+        if (routing.effectiveTryMode === 'api-blocked') return 'Tries are disabled on this host while using remote API.';
+        return routing.isPrivateEndpoint
+            ? `Tries use ${providerLabel} (not saved on this device).`
+            : `Tries send prompts to ${providerLabel} (not saved on this device).`;
+    };
+
+    const buildStoryModelCardContent = () => {
+        if (!apiEnabled) {
+            // Pure Local mode: 100% identical to pre-Remote-API layout (zero clutter).
+            return `
+                <div class="dep-row-wrap">${localModelCards}</div>
+                ${isAdmin && models.backend === 'openai-compat' ? '<div class="dep-muted dep-text-xs">Backend: OpenAI-compatible local server</div>' : ''}
+                ${models.capabilities ? `<div class="dep-muted dep-text-xs">Format: ${escapeHtml(models.capabilities.label || models.capabilities.promptFormat)} · ${models.capabilities.kvBorrow && models.backend !== 'openai-compat' ? 'KV cache borrow enabled' : 'KV cache borrow off'}${models.capabilities.nCtx ? ` · ${Math.round(models.capabilities.nCtx / 1024)}k ctx` : ''}</div>` : ''}
+                ${models.switching ? `<div class="dep-muted">Switching model (${escapeHtml(models.phase || 'working')})…</div>` : ''}`;
+        }
+
+        if (!isAdmin) {
+            const shownModel = storyIsApi ? (routing.model || 'Configured model') : (activeModelName || 'Local model');
+            const originTag = storyIsApi
+                ? (routing.isPrivateEndpoint ? `via ${providerLabel}` : `via ${providerLabel} (External API)`)
+                : 'local on host';
+            return `
+                <div class="dep-muted">Story model: <strong>${escapeHtml(shownModel)}</strong> · ${escapeHtml(originTag)} · managed by host</div>
+                <div class="dep-muted dep-text-xs" style="margin-top:4px;">${escapeHtml(memberTryNote())}</div>`;
+        }
+
+        const routeDisabled = inTry ? 'disabled' : '';
+        const noticeHtml = (storyIsApi || helperIsApi)
+            ? `<div class="dep-api-notice ${routing.isPrivateEndpoint ? 'is-lan' : ''}">${routing.isPrivateEndpoint
+                ? `Private LAN API · ${escapeHtml(providerLabel)}`
+                : `External API · Prompts sent to ${escapeHtml(providerLabel)}`}</div>`
+            : '';
+        const hybridSwitches = isHybrid ? `
+            <div class="dep-seg-row">
+                <span class="dep-text-xs">Story turns</span>
+                <div class="dep-seg" role="group" aria-label="Story turns route">
+                    <button type="button" class="dep-seg-btn ${!storyIsApi ? 'is-active' : ''}" data-story-route="local" ${routeDisabled}>Local</button>
+                    <button type="button" class="dep-seg-btn ${storyIsApi ? 'is-active' : ''}" data-story-route="api" ${routeDisabled}>Remote API</button>
+                </div>
+            </div>
+            <div class="dep-seg-row">
+                <span class="dep-text-xs">Helpers (memory, cards, cast)</span>
+                <div class="dep-seg" role="group" aria-label="Helpers route">
+                    <button type="button" class="dep-seg-btn ${!helperIsApi ? 'is-active' : ''}" data-helper-route="local" ${routeDisabled}>Local (Free)</button>
+                    <button type="button" class="dep-seg-btn ${helperIsApi ? 'is-active' : ''}" data-helper-route="api" ${routeDisabled}>Remote API</button>
+                </div>
+            </div>` : '';
+
+        const storyProviderDisplay = (routing.provider === 'custom' || routing.isPrivateEndpoint)
+            ? providerLabel
+            : (providerMeta?.label || providerLabel);
+        const storyPickerHtml = storyIsApi ? `
+            <div class="dep-card-row">
+                <div class="dep-minw-0">
+                    <div class="dep-muted dep-text-2xs">Remote story model</div>
+                    <div class="dep-mono dep-text-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(routing.model || 'Not selected')}</div>
+                </div>
+                <button id="btnChangeRemoteStory" type="button" class="dep-chip dep-no-shrink" ${routeDisabled}>Change…</button>
+            </div>
+            <div class="dep-muted dep-text-xs">${escapeHtml(storyProviderDisplay)} · ${remoteCtxK}k ctx · Pre-read off</div>`
+            : `
+            <div class="dep-row-wrap">${localModelCards}</div>
+            ${models.capabilities ? `<div class="dep-muted dep-text-xs">Format: ${escapeHtml(models.capabilities.label || models.capabilities.promptFormat)} · ${models.capabilities.kvBorrow && models.backend !== 'openai-compat' ? 'KV cache borrow enabled' : 'KV cache borrow off'}${models.capabilities.nCtx ? ` · ${Math.round(models.capabilities.nCtx / 1024)}k ctx` : ''}</div>` : ''}
+            ${models.switching ? `<div class="dep-muted">Switching model (${escapeHtml(models.phase || 'working')})…</div>` : ''}`;
+
+        const defaultHelperDisplay = storyIsApi
+            ? 'Same as story model'
+            : (routing.model ? `${routing.model} (default)` : 'Not selected');
+        const helperPickerHtml = helperIsApi ? `
+            <div class="dep-card-row" style="padding-top:4px;border-top:1px solid var(--dep-border-faint);">
+                <div class="dep-minw-0">
+                    <div class="dep-muted dep-text-2xs">Remote helper model</div>
+                    <div class="dep-mono dep-text-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(routing.helperModel || defaultHelperDisplay)}</div>
+                </div>
+                <button id="btnChangeRemoteHelper" type="button" class="dep-chip dep-no-shrink" ${routeDisabled}>Change…</button>
+            </div>` : '';
+
+        const tryToggleHtml = isHybrid
+            ? `<label class="dep-toggle-row" style="margin-top:2px;">
+                <span>Keep Tries local only</span>
+                <input id="aiKeepTriesLocal" type="checkbox" ${routing.remoteTries !== 'allow' ? 'checked' : ''} ${routeDisabled} />
+               </label>
+               <div class="dep-muted dep-text-2xs">${routing.remoteTries !== 'allow'
+                   ? 'Tries always stay on your local model — nothing is sent to the remote API.'
+                   : 'Tries follow your active Story/Helper route and show an external API warning.'}</div>`
+            : `<label class="dep-toggle-row" style="margin-top:2px;">
+                <span>Block Tries on remote API</span>
+                <input id="aiBlockRemoteTries" type="checkbox" ${routing.remoteTries === 'block' ? 'checked' : ''} ${routeDisabled} />
+               </label>
+               <div class="dep-muted dep-text-2xs">${routing.remoteTries === 'block'
+                   ? 'Tries are disabled until you allow remote Tries or add a local AI model.'
+                   : 'Tries stay off disk locally and show an external API warning banner.'}</div>`;
+
+        return `
+            ${inTry ? '<div class="dep-muted dep-text-xs">Exit Try to change AI routing or models.</div>' : ''}
+            ${noticeHtml}
+            ${hybridSwitches}
+            ${storyPickerHtml}
+            ${helperPickerHtml}
+            ${tryToggleHtml}`;
+    };
 
     const activeLen = Object.hasOwn(LENGTH_HINTS, s.length) ? s.length : 'auto';
     const upd = store.state.update || {};
@@ -55,23 +389,20 @@ export function renderAiTab(ctx) {
             </label>
             <div class="dep-muted dep-text-xs">${upd.autoCheck
                 ? 'Checks GitHub once a day and shows patch notes before you choose whether to install.'
-                : 'Offline by default — Depart makes no outbound connections unless you click Update Depart or enable daily checks.'}</div>
+                : 'Offline by default — Depart makes no outbound update checks unless you click Update Depart or enable daily checks.'}</div>
         </div>` : '';
 
     const existingVoiceBox = bodyEl.querySelector?.('#voiceSettingsSlot')?.querySelector?.('details.dep-voice-settings') || null;
     bodyEl.innerHTML = `
         <div class="dep-card">
             <div class="dep-card-row">
-                <strong>Story Model</strong>
+                <strong>${isApiOnly ? 'Story Model (Remote API)' : 'Story Model'}</strong>
                 <div class="dep-row dep-no-shrink">
                     ${isAdmin ? '<button id="btnOpenSetup" type="button" class="dep-chip">Setup</button>' : ''}
                     <button id="btnRefreshModels" type="button" class="dep-chip">Refresh</button>
                 </div>
             </div>
-            <div class="dep-row-wrap">${modelCards}</div>
-            ${backendNote}
-            ${models.capabilities ? `<div class="dep-muted dep-text-xs">Format: ${escapeHtml(models.capabilities.label || models.capabilities.promptFormat)} · ${models.capabilities.kvBorrow && models.backend !== 'openai-compat' ? 'KV cache borrow enabled' : 'KV cache borrow off'}${models.capabilities.nCtx ? ` · ${Math.round(models.capabilities.nCtx / 1024)}k ctx` : ''}</div>` : ''}
-            ${models.switching ? `<div class="dep-muted">Switching model (${escapeHtml(models.phase || 'working')})…</div>` : ''}
+            ${buildStoryModelCardContent()}
             ${isQwen4 ? `<div class="dep-field" style="margin-top:4px;">
                 <label for="aiQwen4Profile">Qwen4 prompt &amp; sampling profile</label>
                 <select id="aiQwen4Profile" class="dep-select">
@@ -156,6 +487,43 @@ export function renderAiTab(ctx) {
 
     bodyEl.querySelector('#btnOpenSetup')?.addEventListener('click', () => onOpenSetup?.());
     bodyEl.querySelector('#btnOpenUpdate')?.addEventListener('click', () => onOpenUpdate?.());
+    bodyEl.querySelectorAll('[data-story-route]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const next = btn.dataset.storyRoute;
+            if (!next || next === routing?.storyRoute) return;
+            void applyRoutingPatch({ storyRoute: next }, next === 'api' ? 'Story turns switched to Remote API' : 'Story turns switched to Local AI');
+        });
+    });
+    bodyEl.querySelectorAll('[data-helper-route]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const next = btn.dataset.helperRoute;
+            if (!next || next === routing?.helperRoute) return;
+            void applyRoutingPatch({ helperRoute: next }, next === 'api' ? 'Background helpers switched to Remote API' : 'Background helpers switched to Local AI');
+        });
+    });
+    bodyEl.querySelector('#btnChangeRemoteStory')?.addEventListener('click', () => openRemoteModelPicker('story'));
+    bodyEl.querySelector('#btnChangeRemoteHelper')?.addEventListener('click', () => openRemoteModelPicker('helper'));
+    bodyEl.querySelector('#aiKeepTriesLocal')?.addEventListener('change', async (e) => {
+        const cb = e.target;
+        const nextMode = cb.checked ? 'auto' : 'allow';
+        cb.disabled = true;
+        const ok = await applyRoutingPatch({ remoteTries: nextMode }, nextMode === 'auto' ? 'Tries locked to Local AI' : 'Remote API Tries enabled');
+        if (!ok) {
+            cb.checked = !cb.checked;
+            cb.disabled = false;
+        }
+    });
+    bodyEl.querySelector('#aiBlockRemoteTries')?.addEventListener('change', async (e) => {
+        const cb = e.target;
+        const nextMode = cb.checked ? 'block' : 'auto';
+        cb.disabled = true;
+        const ok = await applyRoutingPatch({ remoteTries: nextMode }, nextMode === 'block' ? 'Tries blocked on Remote API' : 'Remote API Tries allowed with warning');
+        if (!ok) {
+            cb.checked = !cb.checked;
+            cb.disabled = false;
+        }
+    });
+
     bodyEl.querySelector('#aiAutoCheckUpdates')?.addEventListener('change', async (e) => {
         const cb = e.target;
         const nextVal = Boolean(cb.checked);

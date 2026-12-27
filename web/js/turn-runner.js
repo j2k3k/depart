@@ -267,6 +267,34 @@ export function createTurnRunner({
         }
     }
 
+    function isEffectiveStoryRemote() {
+        const r = store.state.models?.routing;
+        if (!r?.apiEnabled) return false;
+        if (store.state.session?.tryId) {
+            if (store.state.session.tryLocalOnly) return false;
+            return r.remoteTries === 'allow' ? r.storyRoute === 'api' : !r.localAvailable;
+        }
+        return r.storyRoute === 'api';
+    }
+
+    function isEffectiveHelperRemote() {
+        const r = store.state.models?.routing;
+        if (!r?.apiEnabled) return false;
+        if (store.state.session?.tryId) {
+            if (store.state.session.tryLocalOnly) return false;
+            return r.remoteTries === 'allow' ? r.helperRoute === 'api' : !r.localAvailable;
+        }
+        return r.helperRoute === 'api';
+    }
+
+    function waitingLabelForCurrentRoute() {
+        if (isEffectiveStoryRemote()) {
+            const label = store.state.models?.routing?.providerLabel || 'remote API';
+            return `Waiting for ${label}…`;
+        }
+        return "Waiting for the host's GPU…";
+    }
+
     async function buildTurnPromptPayload({ chatForPrompt, generationType, retryNote = '', signal, coldStoryOverride = null, includeChat = false }) {
         if (!includeChat) {
             await flushPersist();
@@ -418,11 +446,12 @@ export function createTurnRunner({
 
             const onQueued = () => {
                 if (!store.isCurrent(gen) || gotFirstToken) return;
-                readProgressLabelEl.textContent = "Waiting for the host's GPU…";
+                const waitMsg = waitingLabelForCurrentRoute();
+                readProgressLabelEl.textContent = waitMsg;
                 readProgressEl.hidden = false;
                 if (!announcedQueued && turnAnnouncerEl) {
                     announcedQueued = true;
-                    turnAnnouncerEl.textContent = "Waiting for the host's GPU.";
+                    turnAnnouncerEl.textContent = waitMsg.replace(/…$/, '.');
                 }
             };
             const onToken = ({ text, inThought }) => {
@@ -456,6 +485,13 @@ export function createTurnRunner({
 
             let result = null;
             let recoveryAttempt = 0;
+            let routeRebuildAttempt = 0;
+            const prevColdOpen = session.coldOpen;
+            const prevCardPosition = session.cardPosition;
+            const metaBeforeAttempt = store.getMeta();
+            const prevWindowPin = metaBeforeAttempt.windowPin;
+            const prevPromptSummary = metaBeforeAttempt.promptSummary;
+            const prevWindowStats = session.windowStats;
             while (true) {
                 try {
                     const built = await buildTurnPromptPayload({
@@ -510,6 +546,25 @@ export function createTurnRunner({
                     });
                     break;
                 } catch (err) {
+                    // Seamless 1x silent rebuild when an admin toggled AI route in the 100ms window between build-prompt and /start.
+                    if (!gotFirstToken && routeRebuildAttempt < 1 && (err?.status === 410 || err?.code === 'prompt_expired')) {
+                        routeRebuildAttempt++;
+                        session.coldOpen = prevColdOpen;
+                        session.cardPosition = prevCardPosition;
+                        session.windowStats = prevWindowStats;
+                        const metaRestore = store.getMeta();
+                        metaRestore.windowPin = prevWindowPin;
+                        metaRestore.promptSummary = prevPromptSummary;
+                        metaRestore.windowStats = prevWindowStats;
+                        predictionKey = '';
+                        store.state.generating.relayStarted = false;
+                        await refreshModels().catch(() => {});
+                        if (combinedSignal.aborted || !store.isCurrent(gen)) throw err;
+                        activeJobId = makeTurnJobId();
+                        store.state.generating.jobId = activeJobId;
+                        voices?.bindTurn(activeJobId);
+                        continue;
+                    }
                     const interruptedByBackground = Boolean(
                         globalThis.document?.hidden || isAppLocked() || sawBackground,
                     );
@@ -538,7 +593,7 @@ export function createTurnRunner({
                         store.state.generating.jobId = pending.id;
                         store.state.generating.relayStarted = true;
                         voices?.bindTurn(pending.id);
-                        beginProgress(pending.state === 'queued' ? "Waiting for the host's GPU…" : 'Catching up…');
+                        beginProgress(pending.state === 'queued' ? waitingLabelForCurrentRoute() : 'Catching up…');
                         const resumed = await resumePendingTurn({
                             api,
                             id: pending.id,
@@ -586,8 +641,9 @@ export function createTurnRunner({
                 voices?.stop?.();
                 return;
             }
+            const remoteStoryNow = isEffectiveStoryRemote();
             const canSchedulePostTurn = store.isCurrent(gen) && !combinedSignal.aborted && !isSwipe && !isExtend && combined.trim();
-            if (canSchedulePostTurn) {
+            if (canSchedulePostTurn && !remoteStoryNow) {
                 continueBuf?.completed(result.relayJobId || activeJobId, owner, combinedSignal, result.prepared, 'normal');
             }
             if (voiceOwner && voiceTag && store.isCurrent(gen)) {
@@ -599,7 +655,9 @@ export function createTurnRunner({
                 session.kvDirty = false;
                 turnWork?.schedule({
                     current: () => store.isCurrent(gen) && !store.state.generating.active && !painter.isPainting,
-                    refresh: async () => { await refreshNameBreakers(); },
+                    refresh: async () => {
+                        if (!isEffectiveStoryRemote()) await refreshNameBreakers();
+                    },
                     remember: async () => {
                         await continuity.runAutoMemory({
                             maxBlocks: 2,
@@ -608,7 +666,7 @@ export function createTurnRunner({
                         });
                     },
                     preRead: async () => {
-                        if (!session.lastStoryPromptToken) return;
+                        if (isEffectiveStoryRemote() || !session.lastStoryPromptToken) return;
                         const res = await api.preRead({
                             promptToken: session.lastStoryPromptToken,
                             lastStoryText: session.lastStoryText || '',
@@ -635,7 +693,9 @@ export function createTurnRunner({
                     },
                     settle: async () => { await Promise.allSettled([...activeHelpers].map(h => h.promise)); },
                     predict: async (live) => {
+                        if (isEffectiveStoryRemote()) return;
                         const eligible = (o) => live()
+                            && !isEffectiveStoryRemote()
                             && !store.state.generating.active
                             && !painter.isPainting
                             && (!store.state.composerOpen || store.activeSettings().mode === '')
@@ -643,7 +703,7 @@ export function createTurnRunner({
                             && !document.hidden
                             && store.state.session.generation === o.generation;
                         await continueBuf?.prepare(async (still) => {
-                            if (!still()) return null;
+                            if (!still() || isEffectiveStoryRemote()) return null;
                             const nextBuilt = await buildTurnPromptPayload({
                                 chatForPrompt: store.state.session.lines.slice(1),
                                 generationType: 'normal',
@@ -667,13 +727,16 @@ export function createTurnRunner({
             } else {
                 if (!globalThis.document?.hidden && !isAppLocked()) clearPendingUserTurn();
                 if (!combinedSignal.aborted) {
-                    if (session.tryId && err?.status === 409) {
+                    const errCode = err?.code || err?.data?.code || '';
+                    if (errCode === 'remote-tries-blocked') {
+                        toast(err.message || 'Tries are disabled while using a remote API.', 'error', 6000);
+                    } else if (session.tryId && err?.status === 409) {
                         const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
                         store.state.ui.offlineMessage = msg;
                         toast(msg, 'error', 6000);
                     } else {
                         toast(err.message || 'Generation failed', 'error');
-                        if (err?.status === 503 && store.state.account?.isAdmin !== false) {
+                        if (err?.status === 503 && store.state.account?.isAdmin !== false && !isEffectiveStoryRemote()) {
                             void deps().chrome?.checkRelayRecovery?.();
                         }
                     }
@@ -783,7 +846,7 @@ export function createTurnRunner({
             ...(store.state.models.capabilities && !store.state.models.switching ? { capabilities: store.state.models.capabilities } : {}),
             apiType: store.state.models.backend === 'openai-compat' ? 'openai-compat' : 'koboldcpp',
         }, signal).then((res) => {
-            if (res?.restored !== true) session.kvDirty = true;
+            if (res?.restored !== true && !isEffectiveHelperRemote()) session.kvDirty = true;
             return String(res?.text || '').trim();
         }).finally(() => {
             activeHelpers.delete(entry);
@@ -799,6 +862,7 @@ export function createTurnRunner({
             current: data.current || data.models?.find(m => m.active)?.id || '',
             loadedName: data.loadedName || '',
             capabilities: data.capabilities || null,
+            routing: data.routing || null,
             backend: data.backend || 'koboldcpp',
             canSwitch: data.canSwitch !== false,
             checked: true,

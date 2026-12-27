@@ -82,7 +82,7 @@ async function waitUntilCondition(ready, { signal, timeoutMs, sources = [], fall
 }
 
 export function createVoiceRelay({
-    memory, userKey, engine = null, storyEvents = null, tts = {},
+    memory, userKey, engine = null, llm = null, storyEvents = null, tts = {},
     busy = () => false,
     llmBusy = busy,
     canPrime,
@@ -98,13 +98,37 @@ export function createVoiceRelay({
     const resolveCatalog = catalog || ((worldRules) => presetCatalog.presets(worldRules));
     const anchors = createAnchorRegistry({ storybookDir: tts?.storybookDir, accentsDir: tts?.accentsDir });
     const ttsRootDir = tts?.root || DEFAULT_TTS_ROOT;
-    const appleCast = castBackend(ttsRootDir) === 'apple';
-    // LLM-backed speaker casting ALWAYS respects llmBusy even when tts.backend === 'openai-tts'.
-    const llmCast = cast === undefined && !appleCast && engine?.complete ? createLlmCaster({ engine, busy: llmBusy }) : null;
+    const useAppleModels = Boolean(tts?.appleModels) && process.platform === 'darwin';
+    const appleCast = useAppleModels && castBackend(ttsRootDir, { appleModels: true }) === 'apple';
+    const resolveHelperEngine = () => {
+        if (llm) {
+            const route = llm.resolve('helper');
+            return route.ok ? route.engine : null;
+        }
+        return engine;
+    };
+    const helperBusy = () => {
+        const target = resolveHelperEngine();
+        if (target?.isRemote) return false;
+        return llmBusy();
+    };
+    // Speaker casting defaults to the configured Story/Helper AI across all operating systems.
+    // When Apple FoundationModels is explicitly opted in (tts.appleModels: true on macOS 26+),
+    // LLM casting still serves as an automatic uncensored fallback if Apple refuses a passage.
+    const hasLlmCap = Boolean(engine?.complete || llm?.apiEnabled);
+    const llmCast = cast === undefined && hasLlmCap
+        ? createLlmCaster({ engine, resolveEngine: resolveHelperEngine, busy: helperBusy })
+        : null;
     const castImpl = cast !== undefined
         ? cast
-        : (appleCast ? (req, sig) => castOnDevice(req, sig, ttsRootDir) : llmCast);
-    const castKind = appleCast ? 'apple' : (llmCast ? 'llm' : 'lexical');
+        : appleCast
+            ? async (req, sig, opts) => {
+                const res = await castOnDevice(req, sig, ttsRootDir);
+                if (res || !llmCast || sig?.aborted || opts?.isTry || opts?.tryId) return res;
+                return llmCast(req, sig, opts);
+            }
+            : llmCast;
+    const currentCastKind = () => (appleCast ? 'apple' : (resolveHelperEngine()?.complete ? 'llm' : 'lexical'));
     const contexts = new Map();
     const budget = createReplayBudget({ free: replayFree });
     const ahead = createVoiceAhead(worker);
@@ -241,7 +265,8 @@ export function createVoiceRelay({
 
     async function tryCast(ctx, request, controller, lifetime, warmBase) {
         const until = anySignal([controller.signal, lifetime]);
-        const deadline = setTimeout(() => controller.abort(), 4500);
+        const deadlineMs = llmCast ? 9000 : 4500;
+        const deadline = setTimeout(() => controller.abort(), deadlineMs);
         try {
             if (warmBase) worker.prepareBase?.(until)?.catch(() => {});
             const result = await raceAbort(
@@ -262,7 +287,9 @@ export function createVoiceRelay({
         pendingCastByUser.set(ctx.user, job);
         const lifetime = anySignal([job.stop.signal, signal, ctx.lifetime.signal]);
         const end = Date.now() + 25000;
-        const castBusy = appleCast ? busy : llmBusy;
+        const castBusy = appleCast ? busy : helperBusy;
+        const MAX_GEN_RETRIES = 6;
+        let genRetries = 0;
         try {
             for (;;) {
                 const waited = !!job.attempt;
@@ -278,9 +305,13 @@ export function createVoiceRelay({
                 lifetime.throwIfAborted();
                 if (!current()) throw new SpeechError('voice_passage');
                 job.attempt = new AbortController();
+                const attemptStart = Date.now();
                 const result = await tryCast(ctx, request, job.attempt, lifetime, warmBase);
                 if (job.attempt.signal.reason !== generating || lifetime.aborted) return result;
-                if (Date.now() >= end) throw new SpeechError('voice_busy');
+                if (++genRetries > MAX_GEN_RETRIES || Date.now() >= end) throw new SpeechError('voice_busy');
+                if (Date.now() - attemptStart < 50) {
+                    await delay(50, undefined, { signal: lifetime, ref: false }).catch(() => {});
+                }
             }
         } finally {
             if (pendingCastByUser.get(ctx.user) === job) pendingCastByUser.delete(ctx.user);
@@ -289,6 +320,7 @@ export function createVoiceRelay({
 
     function predict(ctx, plan, jobs) {
         if (ctx.held || !jobs.length || busy()) return;
+        if (!classify && !useAppleModels) return;
         pendingToneByUser.get(ctx.user)?.abort();
         const controller = new AbortController();
         pendingToneByUser.set(ctx.user, controller);
@@ -560,7 +592,7 @@ export function createVoiceRelay({
                 turns: body.turns ?? options.silenceTurns,
                 available: worker.available(),
                 player: player?.id,
-                capabilities: { cast: castKind },
+                capabilities: { cast: currentCastKind(), appleModels: useAppleModels },
             };
         }
         if (action === 'cancel') {
@@ -569,10 +601,11 @@ export function createVoiceRelay({
         }
         const preferred = id => preferredFor(ctx, rows, choices, id);
         const ask = async (input, abort = signal) => {
-            // VoiceDesign LLM inference ALWAYS respects llmBusy even with openai-tts.
-            if (ctx.held || llmBusy() || (!engine && infer === localInference)) return null;
+            // VoiceDesign LLM inference skips Tries unconditionally and respects local GPU busy when local.
+            const targetEngine = resolveHelperEngine();
+            if (ctx.held || helperBusy() || (!targetEngine && infer === localInference)) return null;
             try {
-                return await infer(engine, ctx, input, anySignal([abort, ctx.lifetime.signal]));
+                return await infer(targetEngine, ctx, input, anySignal([abort, ctx.lifetime.signal]));
             } catch { return null; }
         };
         const worldDefaultAccent = worldRules?.voiceArchetypes?.defaultAccent || '';

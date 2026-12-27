@@ -28,6 +28,7 @@ function requestAvatar(request) {
 export function registerMemoryRoutes(router, {
     memory,
     voices,
+    llm = null,
     userKey,
     matchesTry,
     staleTry,
@@ -179,16 +180,31 @@ export function registerMemoryRoutes(router, {
         const filePath = tryResolveChatPath(request.user.directories, avatar, file);
         if (!filePath) return response.sendStatus(400);
         if (fs.existsSync(filePath)) return response.status(409).json({ error: 'A story with this name already exists', exists: true });
+        const tryMode = llm ? llm.effectiveTryMode() : 'local';
+        if (tryMode === 'unavailable') {
+            return response.status(503).json({
+                error: 'No AI engine is configured on this host.',
+                code: 'no_engine',
+            });
+        }
+        if (tryMode === 'api-blocked') {
+            return response.status(409).json({
+                error: 'Tries are disabled while using a remote API. Allow remote Tries in Story Tools -> AI or configure a local model.',
+                code: 'remote-tries-blocked',
+            });
+        }
+        const localOnly = llm ? tryMode === 'local' : false;
         try {
             const story = memory.create(userKey(request), {
                 file,
                 avatar,
                 isolated: true,
+                localOnly,
                 parent: String(request.body?.parent || ''),
                 book: String(request.body?.book || ''),
                 character: sanitize(String(request.body?.character || '').trim()) || 'Depart',
             });
-            response.json({ ok: true, id: story.id });
+            response.json({ ok: true, id: story.id, localOnly: Boolean(story.localOnly) });
         } catch (error) {
             response.status(409).json({ error: String(error.message || error) });
         }
@@ -204,6 +220,7 @@ export function registerMemoryRoutes(router, {
             shared: [...s.shared.keys()],
             id: s.id,
             saved: !!s.chat,
+            localOnly: Boolean(s.localOnly),
         })));
     });
 

@@ -51,14 +51,28 @@ export function loopbackUrl(host, port, routePath = '') {
 export function relayBusySummary(healthJson) {
     const d = healthJson || {};
     const tries = Number(d.triesInMemory) || 0;
-    const active = Number(d.frontDoor?.active) || 0;
+    const localActive = Number(d.frontDoor?.active) || 0;
+    const remoteActive = Number(d.remoteActive) || 0;
+    const turnsActive = Number(d.turnsActive) || 0;
+    const active = Math.max(localActive + remoteActive, turnsActive);
     const waiting = Number(d.frontDoor?.waiting) || 0;
     const painting = d.painterBusy ? 1 : 0;
     const switching = d.modelSwitching ? 1 : 0;
-    return { tries, active, waiting, painting, switching, total: tries + active + waiting + painting + switching };
+    return {
+        tries,
+        active,
+        remoteActive,
+        waiting,
+        painting,
+        switching,
+        total: tries + active + waiting + painting + switching,
+    };
 }
 
 export async function probeLlmBackend(cfg, { apiKey = '', timeoutMs = 2500 } = {}) {
+    if (cfg?.kcpp?.backend === 'none') {
+        return { running: false, loadedModel: null, disabled: true };
+    }
     const key = apiKey || resolveProbeApiKey({
         currentCfg: cfg,
         backend: cfg.kcpp.backend,
@@ -181,7 +195,19 @@ export async function runDoctor(argv) {
             binaryFound: !!cfg.kcpp.binary,
             running: llmProbe.running,
             loadedModel: llmProbe.loadedModel,
-            endpoint: loopbackUrl(cfg.kcpp.host, cfg.kcpp.port),
+            endpoint: cfg.kcpp.backend === 'none' ? '' : loopbackUrl(cfg.kcpp.host, cfg.kcpp.port),
+        },
+        remoteApi: {
+            enabled: Boolean(cfg.api?.enabled),
+            provider: cfg.api?.enabled ? cfg.api.provider : '',
+            protocol: cfg.api?.enabled ? cfg.api.protocol : '',
+            model: cfg.api?.enabled ? (cfg.api.model || '') : '',
+            helperModel: cfg.api?.enabled ? (cfg.api.helperModel || '') : '',
+            storyRoute: cfg.api?.storyRoute || 'local',
+            helperRoute: cfg.api?.helperRoute || 'local',
+            remoteTries: cfg.api?.remoteTries || 'auto',
+            isPrivateEndpoint: Boolean(cfg.api?.isPrivateEndpoint),
+            privateHostsCount: Array.isArray(cfg.api?.privateHosts) ? cfg.api.privateHosts.length : 0,
         },
         server: {
             running: appProbe.ok,
@@ -223,8 +249,19 @@ export async function runDoctor(argv) {
         console.log(`Model tip      : No .gguf models yet. Recommended for ${report.runtime.totalMemoryGB} GB RAM: ${rec.primary.label} (${rec.primary.quant}, ~${rec.primary.sizeGB} GB) — see ${report.server.endpoint}/help#models`);
     }
     console.log(`LLM Backend    : ${cfg.kcpp.backend}`);
-    console.log(`${llmLabel.padEnd(14)} : ${report.koboldcpp.running ? `RUNNING (${report.koboldcpp.loadedModel || 'connected'})` : (cfg.kcpp.backend === 'koboldcpp' ? (report.koboldcpp.binaryFound ? 'installed (stopped)' : 'not found yet — run "node bin/depart.mjs setup" or Setup Local AI in browser') : 'not reachable yet')} [${report.koboldcpp.endpoint}]`);
-    console.log(`Depart server  : ${report.server.running ? `RUNNING (pid=${report.server.pid ?? '?'}, frontDoor=${report.server.frontDoorListening ? 'UP' : 'DOWN'}, tries=${report.server.triesInMemory})` : 'stopped'} [${report.server.endpoint}]`);
+    if (cfg.kcpp.backend !== 'none') {
+        console.log(`${llmLabel.padEnd(14)} : ${report.koboldcpp.running ? `RUNNING (${report.koboldcpp.loadedModel || 'connected'})` : (cfg.kcpp.backend === 'koboldcpp' ? (report.koboldcpp.binaryFound ? 'installed (stopped)' : 'not found yet — run "node bin/depart.mjs setup" or Setup Local AI in browser') : 'not reachable yet')} [${report.koboldcpp.endpoint}]`);
+    }
+    if (report.remoteApi.enabled) {
+        const helperInfo = report.remoteApi.helperRoute === 'api'
+            ? `helpers=${report.remoteApi.helperModel || report.remoteApi.model || 'unset'}`
+            : 'helpers=local';
+        console.log(`Remote API     : ENABLED (${report.remoteApi.provider}/${report.remoteApi.protocol}, story=${report.remoteApi.storyRoute === 'api' ? (report.remoteApi.model || 'unset') : 'local'}, ${helperInfo})`);
+    }
+    const serverDetail = cfg.kcpp.backend === 'none'
+        ? `pid=${report.server.pid ?? '?'}, mode=API-only, tries=${report.server.triesInMemory}`
+        : `pid=${report.server.pid ?? '?'}, frontDoor=${report.server.frontDoorListening ? 'UP' : 'DOWN'}, tries=${report.server.triesInMemory}`;
+    console.log(`Depart server  : ${report.server.running ? `RUNNING (${serverDetail})` : 'stopped'} [${report.server.endpoint}]`);
     console.log(`Optional TTS   : ${report.optionalModules.ttsReady ? `ready (${cfg.tts.backend})` : `not configured (optional — set up anytime at ${report.server.endpoint}/help?step=voices#setup)`}`);
     console.log(`Optional Paint : ${report.optionalModules.painterReady ? `ready (${cfg.painter.provider})` : `not configured (optional — set up anytime at ${report.server.endpoint}/help?step=painting#setup)`}`);
     console.log(`Remote Gate    : ${cfg.gate.enabled ? (report.optionalModules.tailscaleFound ? `enabled (${report.optionalModules.tailscaleHost || 'Tailscale ready'})` : 'enabled (Tailscale CLI not found)') : 'not configured (optional — only needed for phone/tablet access)'}`);
@@ -253,8 +290,22 @@ export async function runStatus(argv) {
         backend: health.json?.backend || cfg.kcpp.backend,
         llmRunning: llm.running,
         loadedModel: llm.loadedModel,
+        remoteApi: health.json?.routing?.apiEnabled ? {
+            provider: health.json.routing.provider,
+            model: health.json.routing.model,
+            storyRoute: health.json.routing.storyRoute,
+            helperRoute: health.json.routing.helperRoute,
+        } : (cfg.api?.enabled ? {
+            provider: cfg.api.provider,
+            model: cfg.api.model,
+            storyRoute: cfg.api.storyRoute,
+            helperRoute: cfg.api.helperRoute,
+        } : null),
         frontDoorListening: !!health.json?.frontDoor?.listening,
-        activeRequests: Number(health.json?.frontDoor?.active || 0),
+        activeRequests: Math.max(
+            (Number(health.json?.frontDoor?.active) || 0) + (Number(health.json?.remoteActive) || 0),
+            Number(health.json?.turnsActive) || 0,
+        ),
         triesInMemory: Number(health.json?.triesInMemory || 0),
         painterAvailable: !!health.json?.painterAvailable,
     };
@@ -263,8 +314,13 @@ export async function runStatus(argv) {
         console.log(JSON.stringify(status, null, 2));
     } else if (status.running) {
         console.log(`Depart is RUNNING at ${status.endpoint}${status.pid ? ` (PID ${status.pid})` : ''}`);
-        console.log(`  Backend    : ${status.backend} (${status.llmRunning ? (status.loadedModel || 'connected') : 'offline'})`);
-        console.log(`  Front door : ${status.frontDoorListening ? 'UP' : 'DOWN'} (active=${status.activeRequests}, tries=${status.triesInMemory})`);
+        if (status.backend === 'none') {
+            console.log(`  Backend    : Remote API (${status.remoteApi?.provider || 'unconfigured'}: ${status.remoteApi?.model || 'model not set'})`);
+            console.log(`  Activity   : active=${status.activeRequests}, tries=${status.triesInMemory}`);
+        } else {
+            console.log(`  Backend    : ${status.backend} (${status.llmRunning ? (status.loadedModel || 'connected') : 'offline'})${status.remoteApi ? ` + Remote API (${status.remoteApi.provider}: story=${status.remoteApi.storyRoute}, helpers=${status.remoteApi.helperRoute})` : ''}`);
+            console.log(`  Front door : ${status.frontDoorListening ? 'UP' : 'DOWN'} (active=${status.activeRequests}, tries=${status.triesInMemory})`);
+        }
     } else {
         console.log(`Depart is STOPPED (${status.endpoint})`);
     }
