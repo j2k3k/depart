@@ -278,6 +278,14 @@ node bin/depart.mjs doctor            # check setup and optional add-ons</code><
           <li><strong>llama-server</strong> (port <code>8080</code>): start it with your <code>.gguf</code> file.</li>
         </ul>
         <p>If your model is slow or runs out of memory, lower <code>kcpp.contextSize</code> (for example to <code>16384</code> or <code>8192</code>) in <code>config.local.json</code>, or move down one tier.</p>
+
+        <h3 id="remote-api">Optional: Remote LLM API &amp; Hybrid mode</h3>
+        <p>Prefer to use a cloud API or a second PC on your LAN instead of (or alongside) a local model? Open <a class="dep-inline-link" href="?step=story&amp;mode=api#setup">Guided Setup Step 1 (Remote API / Hybrid)</a> to choose:</p>
+        <ul>
+          <li><strong>Remote API Only</strong> (<code>kcpp.backend: "none"</code>): plays with zero local LLM installed while keeping local Read Aloud and Scene Painting working. Supports <strong>OpenAI Chat Completions</strong> (OpenRouter, OpenAI, Gemini, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Custom HTTPS) and native <strong>Anthropic Messages</strong> (Claude, with automatic prompt caching).</li>
+          <li><strong>Hybrid Mode:</strong> keeps your local AI engine alongside a Remote API so you can toggle <strong>Story turns</strong> and background <strong>Helpers</strong> (memory, Story Cards, speaker casting) live in <strong>Story Tools -&gt; AI</strong>, or pair a frontier story model with a cheaper <strong>Helper Model</strong>.</li>
+          <li><strong>Private LAN / Tailscale servers:</strong> to connect a keyless <code>http://</code> LLM server on another PC, add its exact <code>host:port</code> to <code>"privateHosts": ["192.168.1.50:11434"]</code> inside <code>"api"</code> in <code>config.local.json</code> (config/env-only for SSRF safety), then restart Depart.</li>
+        </ul>
       </section>
 
       <!-- ============================================================ -->

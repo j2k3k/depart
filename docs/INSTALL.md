@@ -1,8 +1,8 @@
 # Installing & Playing Depart
 
-Depart runs 100% locally on **macOS, Windows, and Linux**, with zero cloud calls. Most people are playing within about five minutes.
+Depart runs 100% locally on **macOS, Windows, and Linux** by default, with zero cloud calls — and optionally supports external **Remote LLM APIs** (OpenRouter, Anthropic Claude, OpenAI, Google Gemini, DeepSeek, Groq, or an allowlisted LAN/Tailscale server) in **API-Only** or **Hybrid** mode. Most people are playing within about five minutes.
 
-> **To play in your browser on this computer, you need two things:** a local AI engine and a story model. You don't need Tailscale, passkeys, Depart Gate, Read Aloud, or Scene Painting. Those are [optional add-ons](#4-optional-add-ons) you can skip now and turn on anytime later.
+> **To play in your browser on this computer, pick either:** a local AI engine + story model, **or** an optional Remote LLM API (no local LLM required). You don't need Tailscale, passkeys, Depart Gate, Read Aloud, or Scene Painting. Those are [optional add-ons](#4-optional-add-ons) you can skip now and turn on anytime later.
 >
 > Once Depart is running, open **`http://127.0.0.1:8000/help`** for the built-in **Setup & Help** page: a graphical 5-step walkthrough (Story AI, Read Aloud, Scene Painting, Phone & Tablet, Ready — with **Skip for now** on optional steps), a searchable **Common Questions & Answers** FAQ, and all reference guides in one place.
 
@@ -68,7 +68,7 @@ The lighter options make Depart usable on modest laptops. They are not part of t
 
 ---
 
-## 3. Connect Your Local AI
+## 3. Connect Your Story AI (Local, Remote API, or Hybrid)
 
 ### Option A: KoboldCpp (recommended & live-verified)
 
@@ -116,6 +116,44 @@ If you prefer to configure it by hand, here are `config.local.json` examples:
 
 *(Leaving `"model": ""` auto-detects the active model from `/v1/models`. In `openai-compat` mode, Try KV-cache scrubbing is best-effort via `/slots` erase where `llama-server` supports it. KoboldCpp admin mode provides the full crash-proof Try Guard.)*
 
+### Option C: Remote LLM API or Hybrid Mode (optional)
+
+Don't have enough RAM/VRAM for a large local model, or want to mix a frontier API with a local model? Open **`http://127.0.0.1:8000/help?step=story&mode=api#setup`** and pick one of two optional modes:
+
+- **Remote API Only (`kcpp.backend: "none"`):** Plays with zero local LLM installed while keeping local Read Aloud (TTS) and Scene Painting working.
+- **Hybrid Mode:** Keeps your local AI engine alongside a Remote API. Toggle **Story turns** and **Helpers** (memory, Story Cards, speaker casting) independently mid-story in **Story Tools -> AI**, or pair a frontier story model with a cheaper **Helper Model**.
+
+Supported protocols (zero external npm packages):
+
+- **OpenAI Chat Completions (`/chat/completions`):** Built-in presets for **OpenRouter**, **OpenAI**, **Google Gemini**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together AI**, **Fireworks AI**, and **Custom HTTPS**.
+- **Anthropic Messages (`/messages`):** Native **Anthropic (Claude)** support with automatic 2-breakpoint `ephemeral` prompt caching.
+
+**Cost & privacy safeguards built in:**
+- Speculative pre-read, idle prediction, and tokenizer name-breakers automatically turn off on remote routes to avoid wasted token bills, and remote context defaults to a `32k` cap (`api.maxContext`).
+- Your API key stays strictly on the host (`0600` `config.local.json` or `DEPART_API_KEY`), is never sent to the browser, and is automatically cleared if you switch hosts or protocols.
+- In **Hybrid** mode, Private **Tries** stay strictly local by default (`remoteTries: "auto"`, stamped `localOnly` when created). In **API-Only** mode, Tries display an external-API warning banner or can be blocked completely (`remoteTries: "block"`).
+
+**Connecting a second PC on your LAN or Tailscale (`api.privateHosts`):**
+Public API endpoints require `https://` and an API key. To allow a keyless `http://` server on your private LAN or Tailscale (such as Ollama, vLLM, or `llama-server` on another computer), add its exact `host:port` to `api.privateHosts` in `config.local.json` (or `DEPART_API_PRIVATE_HOSTS`) — this allowlist is **config/env-only** and cannot be edited over HTTP for SSRF protection:
+
+```json
+{
+  "kcpp": { "backend": "none" },
+  "api": {
+    "enabled": true,
+    "provider": "custom",
+    "protocol": "openai-chat",
+    "baseUrl": "http://192.168.1.50:11434/v1",
+    "model": "qwen3:32b",
+    "maxContext": 32768,
+    "storyRoute": "api",
+    "helperRoute": "api",
+    "remoteTries": "auto",
+    "privateHosts": ["192.168.1.50:11434"]
+  }
+}
+```
+
 ### Everyday commands
 
 ```bash
@@ -154,6 +192,8 @@ Depart works fully without any of these. You don't need to edit JSON by hand: op
   }
   ```
   `voiceMap` maps a character name, preset ID, or archetype ID (or a word in the voice description) to a server voice. If nothing matches, it falls back to the `female`, `male`, `britishFemale`, `britishMale`, and `deepMale` keys. The same setup also works with OpenedAI-Speech, Speaches, AllTalk, or a local Qwen3-TTS HTTP server.
+
+  **Speaker casting (cross-platform by default):** When dialogue doesn't name its speaker explicitly, Depart casts speakers using your active Story/Helper AI so behavior is identical on macOS, Windows, and Linux without external platform guardrails. Optional macOS 26+ Apple FoundationModels voice helpers are **off by default** (`"tts": { "appleModels": false }`, or `DEPART_TTS_APPLE_MODELS=1` / Guided Setup -> Read Aloud -> Advanced to opt in).
 
 Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
 

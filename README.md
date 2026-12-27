@@ -2,7 +2,7 @@
 
 **Depart** is a free, open-source interactive fiction studio and cross-device web app.
 
-Play, direct, listen to, and illustrate living stories entirely on your own hardware (**macOS, Windows, and Linux**) — zero cloud accounts, zero subscriptions, zero lock-in.
+Play, direct, listen to, and illustrate living stories entirely on your own hardware (**macOS, Windows, and Linux**) — zero cloud accounts, zero subscriptions, zero lock-in — or optionally connect an external **Remote LLM API** (OpenRouter, Anthropic Claude, OpenAI, Google Gemini, DeepSeek, Groq, or a self-hosted LAN/Tailscale server) in **API-Only** or **Hybrid** mode.
 
 ---
 
@@ -47,7 +47,7 @@ curl -fsSLO https://raw.githubusercontent.com/j2k3k/depart/main/scripts/install.
 | **4. Opens Depart** | Places an uninstaller right in your Depart folder (`Uninstall_Depart.bat` / `Uninstall_Depart.command` / `Uninstall_Depart.sh`), creates a **Depart** icon on your Desktop (`Depart.lnk` on Windows, `Depart.app` on macOS, `Depart.desktop` on Linux), and opens your chosen setup or play page in your browser. Visit **`http://127.0.0.1:8000/help`** anytime to revisit the walkthrough, search Common Questions & Answers, or view uninstall instructions. |
 
 <details>
-<summary><strong>Manual install, everyday CLI commands, and Ollama / LM Studio setup</strong></summary>
+<summary><strong>Manual install, everyday CLI commands, Ollama / LM Studio, and Remote API / Hybrid setup</strong></summary>
 
 #### Already cloned or extracted Depart?
 Run the same script right inside your Depart folder (it skips re-downloading Depart):
@@ -100,6 +100,33 @@ Start your server and click **Setup Local AI** in the browser, or set `config.lo
 Or via environment variables:
 `DEPART_LLM_BACKEND=openai-compat DEPART_KCPP_PORT=11434 DEPART_LLM_MODEL=qwen3:8b node bin/depart.mjs start`
 
+#### Optional Remote LLM API & Hybrid Mode (OpenRouter, Anthropic, OpenAI, Gemini, or Private LAN)
+Depart stays **100% offline local by default** (`api.enabled: false`). To use a cloud provider or a self-hosted server on another PC on your LAN/Tailscale, open **`http://127.0.0.1:8000/help?step=story&mode=api#setup`** and pick **Remote API Only** (no local LLM needed) or **Hybrid** (keep a local model alongside a Remote API and toggle Story turns or background Helpers live in **Story Tools -> AI**).
+
+Or configure `config.local.json` directly (e.g. API-only with Anthropic + Haiku helper, or OpenRouter):
+```json
+{
+  "kcpp": { "backend": "none" },
+  "api": {
+    "enabled": true,
+    "provider": "openrouter",
+    "protocol": "openai-chat",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "apiKey": "sk-or-v1-...",
+    "model": "anthropic/claude-sonnet-4.6",
+    "helperModel": "openai/gpt-4.1-mini",
+    "maxContext": 32768,
+    "storyRoute": "api",
+    "helperRoute": "api",
+    "remoteTries": "auto"
+  }
+}
+```
+For a self-hosted server on your LAN/Tailscale (e.g. Ollama or vLLM on a second PC), add its exact `host:port` to `api.privateHosts` (config/env-only for SSRF safety, never editable over HTTP):
+```json
+"privateHosts": ["192.168.1.50:11434"]
+```
+
 </details>
 
 ---
@@ -111,13 +138,14 @@ Or via environment variables:
 - **Ephemeral Tries:** Branch any story into a sandboxed **Try** held in memory so you can experiment freely and either discard cleanly or choose **Save as fork** to keep it as a saved branch.
 - **Full-Cast Read Aloud & Voice Studio:** Optional local TTS with automatic speaker casting, character-specific voices, emotional delivery cues, and an in-app **Voice Studio** to audition and attach voices to your cast. Clicking **Read last passage** before TTS is configured offers a one-click jump to the graphical voice setup step.
 - **Scene Painting & Portraits:** Optional local image generation via **See** mode for inline scene illustrations and Story Card portraits, with Portrait Tweaks (including A/B/C picks and deriving style from another character), batch Expression portraits, Size & plain-English Mood words, live Cast & Mood preview in **See**, style presets, reference consistency, selectable local image models, and guided setup if unconfigured.
+- **Optional Remote LLM API & Hybrid Routing:** Stay 100% offline local by default, or opt in to **OpenAI Chat Completions** (OpenRouter, OpenAI, Google Gemini, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Custom HTTPS), native **Anthropic Messages** (Claude, with automatic 2-breakpoint prompt caching), or an allowlisted private LAN/Tailscale server (`api.privateHosts`). Run **Remote API Only** (`kcpp.backend: "none"`, keeping local Read Aloud and Scene Painting working) or **Hybrid Mode** to toggle Story turns and background Helpers (memory, Story Cards, speaker casting) live mid-story, pair a cheaper `helperModel`, and protect Private Tries with Hybrid local-only locking and external API indicators.
 - **Cross-Device PWA, Guided Setup & Offline-First Updates:** Phone-first responsive UI installable on iOS, Android, iPad, and desktop with 5 themes (`Default`, `Dark`, `Grimoire`, `Chronicle`, `Light`, plus `Auto`), a unified **Setup & Help** page (`/help`) with graphical step-by-step setup and searchable FAQ, opt-in in-app updates with full patch notes before accepting, and an optional invite-only remote **Gate** (`server/gate`) over Tailscale HTTPS supporting Passkeys / Face ID, Username + Password sign-in, and isolated per-user workspaces.
 
 ---
 
 ## Story Models & Requirements
 
-**KoboldCpp** is recommended and live-verified across macOS, Windows, and Linux (unlocking in-app model hot-switching, KV-slot borrowing, scene painter unload/reload, and crash-proof Try Guard). Loopback **Ollama**, **LM Studio**, and **`llama-server`** are also supported (beta).
+**KoboldCpp** is recommended and live-verified across macOS, Windows, and Linux (unlocking in-app model hot-switching, KV-slot borrowing, scene painter unload/reload, and crash-proof Try Guard). Loopback **Ollama**, **LM Studio**, and **`llama-server`** are also supported (beta). Don't want to run a local LLM? Switch Step 1 of Guided Setup (`/help?step=story&mode=api#setup`) to **Remote API Only** (`kcpp.backend: "none"`) or **Hybrid** to use OpenRouter, Anthropic Claude, OpenAI, Gemini, DeepSeek, Groq, or an allowlisted LAN/Tailscale server.
 
 | System Memory | Recommended Model | Format / Size | Notes |
 |---|---|---|---|
@@ -149,14 +177,20 @@ Depart resolves configuration in priority order: CLI overrides > `DEPART_*` env 
 | Models directory | `DEPART_MODELS_DIR` | `./models` |
 | Image models directory | `DEPART_IMAGE_MODELS_DIR` | `<modelsDir>/image_models` |
 | Default player name | `DEPART_PLAYER_NAME` | `Traveler` |
-| LLM backend mode | `DEPART_LLM_BACKEND` | `koboldcpp` (`koboldcpp` or `openai-compat`) |
+| LLM backend mode | `DEPART_LLM_BACKEND` | `koboldcpp` (`koboldcpp`, `openai-compat`, or `none` for API-only) |
 | LLM server port | `DEPART_KCPP_PORT` | `5011` |
 | LLM explicit model ID | `DEPART_LLM_MODEL` | Auto-detected from backend (`/v1/models`) |
 | KoboldCpp binary | `DEPART_KCPP_BIN` | Auto-discovered per OS/arch |
 | Default GGUF model | `DEPART_DEFAULT_MODEL` | First available `.gguf` in `modelsDir` |
 | Context size / threads | `DEPART_CONTEXT_SIZE`, `DEPART_KCPP_THREADS` | `32768` / half CPU cores (2–8) |
+| Remote API enable / provider / protocol | `DEPART_API_ENABLED`, `DEPART_API_PROVIDER`, `DEPART_API_PROTOCOL` | `false` / `openrouter` / `openai-chat` (`openai-chat` or `anthropic`) |
+| Remote API endpoint & key | `DEPART_API_BASE_URL`, `DEPART_API_KEY` | Provider default / empty (host-only `0600`, never sent to browser) |
+| Remote API story & helper models | `DEPART_API_MODEL`, `DEPART_API_HELPER_MODEL` | Empty (pick in Guided Setup or Story Tools -> AI) |
+| Remote API routing & context cap | `DEPART_API_STORY_ROUTE`, `DEPART_API_HELPER_ROUTE`, `DEPART_API_MAX_CONTEXT` | `local` (or `api` when backend is `none`) / `32768` |
+| Remote API Try privacy & LAN allowlist | `DEPART_API_REMOTE_TRIES`, `DEPART_API_PRIVATE_HOSTS` | `auto` (`auto`/`allow`/`block`) / `[]` (config/env-only `host:port` list) |
 | Model profiles JSON | `DEPART_MODEL_PROFILES` | `server/relay/model-profiles.json` |
 | Voice presets folder | `DEPART_VOICE_PRESETS_DIR` | `<dataRoot>/voice-presets` |
+| Apple FoundationModels voice helpers | `DEPART_TTS_APPLE_MODELS` | `false` (off by default; cross-platform LLM casting used instead) |
 | Gate password min length | `DEPART_GATE_PASSWORD_MIN_LENGTH` | `12` (`4`–`128`, configurable by host admin) |
 | Daily update check | `DEPART_UPDATE_AUTO_CHECK` | `false` (offline by default; opt-in via Story Tools -> AI) |
 
