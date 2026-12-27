@@ -255,8 +255,10 @@ export function openPortraitStudio(ctx) {
     let unhook = null;
     let progress = { done: 0, total: 1, etaSeconds: 0 };
     const src = () => all.find(s => s.id === draft.sourceId) || all[0];
-    const title = ctx.mode === 'derive' ? `Match another character — ${name}`
-        : (slot ? `Tweak ${shortLabel(slot.label)} — ${name}` : `Tweak portrait — ${name}`);
+    const modalTitle = () => (src().other
+        ? `Match another character — ${name}`
+        : (slot ? `Tweak ${shortLabel(slot.label)} — ${name}` : `Tweak portrait — ${name}`));
+    const title = modalTitle();
     const progressText = () => {
         const eta = progress.etaSeconds > 0 ? ` (~${progress.etaSeconds}s)` : '';
         return progress.total > 1 ? `Painting version ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…${eta}` : `Painting…${eta}`;
@@ -290,7 +292,7 @@ export function openPortraitStudio(ctx) {
                 <select id="psSource" class="dep-select">${own.map(opt)}${others.length ? html`<optgroup label="Another character">${others.map(opt)}</optgroup>` : ''}</select></div>
             <div class="dep-field"><label for="psRequest">${s.other ? 'Anything else? (optional)' : 'What should change?'}</label>
                 <textarea id="psRequest" class="dep-input" rows="2" maxlength="300" placeholder="e.g. add round glasses, shorter hair, warmer smile">${draft.request}</textarea>
-                ${s.other ? html`<small class="dep-muted">Matches ${s.owner}'s species &amp; art style; ${name}'s Appearance sets the details.</small>` : ''}
+                ${s.other ? html`<small class="dep-muted">Matches ${s.owner}'s species &amp; art style; ${name}'s Appearance sets the base details (notes here take priority).</small>` : ''}
                 <small><a class="dep-inline-link" href="/guide#portrait-tweak" target="_blank" rel="noopener">Learn more</a></small></div>
             <div class="dep-field"><label id="psVersionsLbl">Versions</label>
                 <div class="dep-row-wrap dep-cand-actions" role="radiogroup" aria-labelledby="psVersionsLbl">${[1, 3].map(n => html`<button type="button" class="dep-chip${draft.count === n ? ' is-active' : ''}" role="radio" aria-checked="${draft.count === n ? 'true' : 'false'}" data-ps-count="${n}">${n === 1 ? '1 version' : '3 to compare'}</button>`)}</div></div>
@@ -336,6 +338,7 @@ export function openPortraitStudio(ctx) {
     }
     function render() {
         if (!bodyEl || closed) return;
+        ui?.setTitle?.(modalTitle());
         scrub(bodyEl);
         bodyEl.innerHTML = String(step === 'compose' ? composeHtml()
             : step === 'painting' ? html`<div class="dep-stack-sm"><div class="dep-cand-stage is-busy">${pic(src().url, 'dep-cand-hero', '')}<span class="dep-update-spinner"></span></div><div class="dep-muted dep-text-xs" id="psProgress" aria-live="polite">${progressText()}</div></div>`

@@ -833,6 +833,20 @@ function normalizeLoraRule(raw, index) {
     };
 }
 
+const IDENTITY_RELATION_TAIL_RE = /(?:,\s*|\s+)(?:who|whom|whose|which|serving|caring\s+for|playing\s+with|living\s+with|companion\s+to|servant\s+(?:of|to)|pet\s+(?:of|to)|owned\s+by|raised\s+by|employed\s+by|hired\s+by|bound\s+to)\b[\s\S]*$/i;
+
+function trimIdentityRelationTail(sentence) {
+    const clean = String(sentence || '').trim();
+    if (!clean) return '';
+    const m = IDENTITY_RELATION_TAIL_RE.exec(clean);
+    if (!m || m.index <= 0) return clean;
+    const head = clean.slice(0, m.index).replace(/[,;:\s]+$/, '').trim();
+    if (!head) return clean;
+    const words = head.split(/\s+/).filter(Boolean).length;
+    // Keep appositive openings like "Clara, who is a frost-sprite..." intact; only trim trailing clauses after an identity predicate.
+    return (words >= 3 || /\b(?:is|was|are|were)\b/i.test(head)) ? head : clean;
+}
+
 export function entryIdentityText(e) {
     if (!e) return '';
     const parts = [];
@@ -840,7 +854,7 @@ export function entryIdentityText(e) {
     if (looks) parts.push(looks);
     const content = String(e.content || '').trim();
     if (content) {
-        const firstLine = content.split(/(?<=[.!?])\s+|\r?\n/)[0] || '';
+        const firstLine = trimIdentityRelationTail(content.split(/(?<=[.!?])\s+|\r?\n/)[0] || '');
         if (firstLine) parts.push(firstLine);
         for (const m of content.matchAll(/(?:^|\n)\s*(?:race|species|kind|creature|type)\s*:\s*[^\n.]{1,80}/gi)) {
             parts.push(m[0].trim());

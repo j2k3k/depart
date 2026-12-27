@@ -888,6 +888,20 @@ test('Cast & Portrait Studio: constants, mood word compiler JS+Python ReDoS pari
     assert.equal(ordered[5].key, 'ref_sulky');
 
     assert.match(entryIdentityText({ depart_looks: 'brass goggles', content: 'A clockwork tinker.\nSpecies: sprite' }), /brass goggles[\s\S]*Species: sprite/);
+    // entryIdentityText trims trailing relative/companion clauses so mentioning another species in sentence 1 never leaks
+    const companionIdentity = entryIdentityText({
+        depart_looks: 'fluffy puffling with warm amber eyes',
+        content: 'Pip is a juvenile puffling, twelve inches tall, who serves as a companion to the hearth-sprites Mira and Rook. He loves chasing dust motes.',
+    });
+    assert.match(companionIdentity, /juvenile puffling/i);
+    assert.equal(/hearth-sprite/i.test(companionIdentity), false, 'trailing relative clause must not leak companion species');
+    assert.equal(/puffling/i.test(entryIdentityText({
+        depart_looks: 'small hearth-sprite toddler with amber eyes',
+        content: 'Pipkin is a loyal hearth-sprite living with the pufflings in the kitchen.',
+    })), false, 'living-with companion clause must not leak another species');
+    assert.match(entryIdentityText({
+        content: 'Clara, who is a frost-sprite weaver, guards the glass bridge.',
+    }), /frost-sprite/i, 'appositive opening "Name, who is a <species>" must stay intact');
 
     const safeLongTag = formatRefTag('Lady [Mira=The] Archivist of the Eastern Clocktower Guild', '/user/images/mira.jpg');
     assert.match(safeLongTag, /^\[ref: [^=[\]]{1,40} = user\/images\/mira\.jpg\]$/);

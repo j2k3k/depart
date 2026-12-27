@@ -738,15 +738,27 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
         else:
             target_name = str(refs[0].get("name") or "").strip() or f"the {prof['subject_noun']}"
         if mode == "tweak":
+            extra_refs = [
+                f"{_img_tag(idx)} shows {str(r.get('name') or 'the reference character').strip()}"
+                for idx, r in enumerate(refs[1:], 2)
+            ]
+            if extra_refs:
+                ref_note = "; ".join(extra_refs)
+                return (
+                    f"Edit and transform the character portrait in {tag}: {text}. "
+                    f"For visual reference, {ref_note} — borrow only the traits requested from them and apply every requested change strongly and noticeably to the character in {tag}, "
+                    f"reshaping age, face, skin texture, hair, expression, or clothing wherever requested while keeping the rest consistent with {tag}."
+                )
             return (
-                f"{text}. Edit the character portrait in {tag} to apply only the requested change "
-                f"while keeping the exact same face, colouring, hair, outfit, pose, framing, lighting, and background from {tag}."
+                f"Edit and transform the character portrait in {tag}: {text}. "
+                f"Apply every requested change strongly and noticeably — visibly reshaping age, face, skin texture, hair, expression, or clothing wherever the request calls for it — "
+                f"while keeping the unaffected parts and rendering style consistent with {tag}."
             )
         if mode == "derive":
             return (
-                f"{text}. Match the exact rendering style, lighting, proportions, and species anatomy of the reference character in {tag}, "
-                f"while giving {target_name} their own distinct individual face, colouring, hair, and clothing from this description "
-                f"(do not copy the individual identity or outfit from {tag})."
+                f"Using {tag} only as a reference for rendering style and species anatomy, paint a brand-new distinct character: {text}. "
+                f"Match the rendering style and species anatomy of {tag}, while giving {target_name} their own distinct individual face, colouring, hair, and clothing, "
+                f"with a fresh pose, expression, lighting, and simple neutral background matching the requested framing."
             )
         return (
             f"{text}. {target_name} has the exact same face, colouring, hair, species features, outfit, and art style as the character in {tag}, "
@@ -933,7 +945,8 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
     if edit_mode and raw.get("refs") is not False:
         raw_people = tagged_people(raw)
         item = dict(raw, prompt=prompt, refs=True, _people=raw_people, _other_people=False)
-        refs = klein_refs(item, (), can_edit, prof, max_refs=1)
+        ref_cap = min(max(1, int(max_refs or 4)), 3) if edit_mode == "tweak" else 1
+        refs = [p for p in raw_people if p.get("ref") is not None][:ref_cap] if can_edit else []
         return dict(
             item,
             _pose_id=None,
@@ -1241,7 +1254,7 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
         picture = None
         try:
             edit_mode = _edit_mode_of(item)
-            ref_cap = 1 if edit_mode else max_refs
+            ref_cap = min(max_refs, 3) if edit_mode == "tweak" else (1 if edit_mode else max_refs)
             active_refs = (item.get("_refs") or [])[:ref_cap] if supports_refs else []
             prompt = (
                 klein_prompt(item["prompt"], active_refs, rules, profile, ref_tag_style=ref_tag_style, edit_mode=edit_mode or None)

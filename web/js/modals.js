@@ -194,7 +194,12 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
         modalBackdropEl.hidden = false;
         globalThis.document?.body?.classList?.add('dep-modal-open');
         setBackgroundInert(true);
-        onMount?.(modalBodyEl, { footerEl: modalFooterEl, setButtons, close: (opts) => closeModal(opts) });
+        onMount?.(modalBodyEl, {
+            footerEl: modalFooterEl,
+            setTitle: (nextTitle) => { modalTitleEl.textContent = String(nextTitle ?? ''); },
+            setButtons,
+            close: (opts) => closeModal(opts),
+        });
         syncCloseBtn();
         const active = globalThis.document?.activeElement;
         if (!modalBackdropEl.contains?.(active)) {

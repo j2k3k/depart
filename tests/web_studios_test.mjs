@@ -2815,6 +2815,7 @@ test('Cast & Portrait Studio (Phase 3A): member-4 batch chunking, single activeJ
         assert.equal(paintStarts.length, startCountBefore + 1);
         assert.equal(paintStarts.at(-1).items.length, 3);
         assert.equal(paintStarts.at(-1).items[0].edit_mode, 'tweak');
+        assert.ok(paintStarts.at(-1).items[0].prompt.startsWith('add round brass spectacles'), 'tweak prompt must lead directly with user request (no style boilerplate wall)');
         assert.ok(paintStarts.at(-1).items[0].prompt.includes('head-and-shoulders'));
         assert.ok(modalBodyEl.innerHTML.includes('Edit request'));
         assert.ok(modalBodyEl.innerHTML.includes('·</span> <button'), 'middle dot must stay inside muted quote span so wrapped Edit request never starts with a dot');
@@ -2847,6 +2848,95 @@ test('Cast & Portrait Studio (Phase 3A): member-4 batch chunking, single activeJ
         assert.ok(toasts.some(t => t.m === 'Portrait updated' && t.k === 'ok'));
 
         // Derive mode: Match another character -> enabled immediately without request, sends edit_mode: 'derive'
+        // Also verify switching Start from in Tweak mode updates modal title dynamically and derive puts request ahead of depart_looks without leaking backstory species
+        store.state.rawSettings = {
+            pictureCards: [
+                { id: 'pc-sprite', name: 'Hearth-sprite', keys: ['hearth-sprite', 'hearth sprite'], looks: 'tiny barefoot sprite with large tapered ears and ruffled tunic', note: 'hearth-sprite species note' },
+                { id: 'pc-puffling', name: 'Puffling', keys: ['puffling', 'pufflings'], looks: 'kitten-sized fluffy creature with pug muzzle and cottontail puff', note: 'puffling species note' },
+            ],
+        };
+        store.state.session.bookData.entries[2] = {
+            uid: 2,
+            comment: 'Bram',
+            key: ['Bram'],
+            depart_type: 'character',
+            depart_looks: 'A hearth-sprite toddler with wide amber eyes.',
+            content: 'Bram is the eldest child of Rook and Clara, a hearth-sprite toddler living in the loft. Initially curious, Bram befriended Pipkin and played with the pufflings.',
+        };
+        store.state.session.bookData.entries[3] = {
+            uid: 3,
+            comment: 'Clara',
+            key: ['Clara'],
+            depart_type: 'character',
+            depart_looks: 'A gaunt female sprite with silver braids.',
+            content: 'Clara is a scarred hearth-sprite who arrived at the estate with her children.',
+        };
+
+        // Solo paintPortrait on Bram matches Hearth-sprite ONLY (zero Puffling bleed from sentence 2)
+        await painter.paintPortrait(2, () => {});
+        const bramSolo = paintStarts.at(-1).items[0].prompt;
+        assert.ok(bramSolo.includes('Hearth-sprite:'), 'solo portrait must still attach character own species Picture Card');
+        assert.equal(bramSolo.includes('Puffling'), false, 'solo portrait must NOT leak species mentioned later in biography');
+        assert.equal(bramSolo.includes('pug muzzle'), false);
+        assert.equal(bramSolo.includes('puffling species note'), false);
+
+        // Solo paintPortrait on Clara (depart_looks omits "hearth-sprite", sentence 1 has it before "who arrived...") still matches Hearth-sprite cleanly
+        await painter.paintPortrait(3, () => {});
+        assert.ok(paintStarts.at(-1).items[0].prompt.includes('Hearth-sprite:'), 'card with species in sentence 1 must match Hearth-sprite');
+
+        // Derive on Bram from Pipkin with request: omits generic species wall/hints & backstory species, places user request ahead of depart_looks
+        const deriveOut = await painter.paintPortraitVariants({
+            cardUid: 2,
+            source: { owner: 'Pipkin', url: 'user/images/Narrator/pipkin.jpg' },
+            mode: 'derive',
+            request: 'younger, brown eyes, more rugged',
+            count: 1,
+            framing: 'chest-up',
+        });
+        assert.equal(deriveOut.results.length, 1);
+        const bramDerivePrompt = paintStarts.at(-1).items[0].prompt;
+        assert.equal(bramDerivePrompt.includes('Puffling'), false, 'derive prompt must NOT leak backstory species');
+        assert.equal(bramDerivePrompt.includes('barefoot'), false, 'derive prompt must omit generic species Picture Card boilerplate that breaks chest-up framing');
+        assert.equal(bramDerivePrompt.includes('hearth-sprite species note'), false, 'derive prompt must omit redundant generic species hints');
+        const reqIdx = bramDerivePrompt.indexOf('younger, brown eyes, more rugged');
+        const looksIdx = bramDerivePrompt.indexOf('A hearth-sprite toddler with wide amber eyes');
+        assert.ok(reqIdx > 0 && looksIdx > reqIdx, 'derive prompt must place explicit user request BEFORE card depart_looks');
+        painter.discardStaged(deriveOut.results.map(r => r.url));
+
+        // Tweak naming another character with a portrait attaches them as secondary [ref:] AFTER primary portrait
+        const multiTweak = await painter.paintPortraitVariants({
+            cardUid: 0,
+            source: { owner: 'Mira', url: 'user/images/Narrator/mira.jpg' },
+            mode: 'tweak',
+            request: 'make her look much younger like Pipkin',
+            count: 1,
+            framing: 'chest-up',
+        });
+        assert.equal(multiTweak.results.length, 1);
+        const multiPrompt = paintStarts.at(-1).items[0].prompt;
+        const miraRefIdx = multiPrompt.indexOf('[ref: Mira = user/images/Narrator/mira.jpg]');
+        const pipRefIdx = multiPrompt.indexOf('[ref: Pipkin = user/images/Narrator/pipkin.jpg]');
+        assert.ok(miraRefIdx > 0 && pipRefIdx > miraRefIdx, 'tweak mentioning Pipkin must keep primary [ref: Mira] ahead of secondary [ref: Pipkin]');
+        painter.discardStaged(multiTweak.results.map(r => r.url));
+
+        // Tweak modal switching Start from -> another character updates modalTitle dynamically
+        reqInputVal = '';
+        openPortraitStudio({
+            openModal: dialogs.openModal,
+            painter,
+            store,
+            toast: (m, k) => toasts.push({ m, k }),
+            card: store.state.session.bookData.entries[0],
+            cardUid: 0,
+            bookName: '',
+            mode: 'tweak',
+            onUpdated: () => {},
+        });
+        assert.equal(modalTitleEl.textContent, 'Tweak portrait — Mira');
+        modalBodyEl.dispatch('change', { target: { id: 'psSource', value: 'card::1' } });
+        assert.equal(modalTitleEl.textContent, 'Match another character — Mira', 'switching Start from to another character must update modal title');
+        dialogs.closeModal({ force: true });
+
         reqInputVal = '';
         openPortraitStudio({
             openModal: dialogs.openModal,

@@ -1897,18 +1897,34 @@ assert 'mira_tok' not in item_tweak['_paint']
 batches, klein_items, _ref_spec = mod.plan_batches({'model': sys.argv[2], 'items': [raw_tweak]}, rules, True, True, prof)
 assert len(batches) == 0 and len(klein_items) == 1 and klein_items[0]['id'] == 'tw-1'
 
-# 4G. Distinct klein_prompt templates for tweak / derive / pose (all omit line 704!)
+# 4G. Distinct klein_prompt templates for tweak (1-ref & multi-ref) / derive / pose (all omit line 704!)
 p_tweak = mod.klein_prompt(item_tweak['prompt'], item_tweak['_refs'], rules, prof, ref_tag_style='angle', edit_mode='tweak')
-assert '<image1>' in p_tweak
-assert 'keeping the exact same face, colouring, hair, outfit, pose, framing, lighting, and background from <image1>' in p_tweak
+assert p_tweak.startswith('Edit and transform the character portrait in <image1>: Add round brass glasses.')
+assert 'Apply every requested change strongly and noticeably' in p_tweak
+assert 'keeping the exact same face, colouring, hair, outfit' not in p_tweak
 assert 'show only how they look' not in p_tweak
+
+# 4G1. Multi-ref tweak preserves primary <image1> tag order even when secondary ref name appears first in prompt text
+raw_tweak_multi = {
+    'id': 'tw-multi',
+    'prompt': 'Make her look younger like Pipkin, chest-up character portrait of Mira [ref: Mira = user/images/m.png] [ref: Pipkin = user/images/p.png]',
+    'refs': True,
+    'edit_mode': 'tweak',
+    'ref_images': {'user/images/m.png': sys.argv[6], 'user/images/p.png': sys.argv[6]},
+}
+item_tweak_multi = mod.prepare_item(raw_tweak_multi, rules, True, prof)
+assert [r['name'] for r in item_tweak_multi['_refs']] == ['Mira', 'Pipkin'], 'tweak must preserve primary <image1> before secondary <image2>'
+p_tweak_multi = mod.klein_prompt(item_tweak_multi['prompt'], item_tweak_multi['_refs'], rules, prof, ref_tag_style='angle', edit_mode='tweak')
+assert p_tweak_multi.startswith('Edit and transform the character portrait in <image1>:')
+assert '<image2> shows Pipkin' in p_tweak_multi
 
 p_derive = mod.klein_prompt(
     'Chest-up character portrait of Pipkin, silver fur and blue vest [ref: Mira = api/relay/paint/staged/0123456789abcdef0123456789abcdef.png]',
     [{'name': 'Mira', 'person': True}], rules, prof, ref_tag_style='image', edit_mode='derive',
 )
-assert 'image 1' in p_derive
+assert p_derive.startswith('Using image 1 only as a reference for rendering style and species anatomy, paint a brand-new distinct character:')
 assert 'while giving Pipkin their own distinct individual face, colouring, hair, and clothing' in p_derive
+assert 'fresh pose, expression, lighting, and simple neutral background' in p_derive
 assert 'the same face, colouring and build' not in p_derive
 assert 'show only how they look' not in p_derive
 

@@ -1133,21 +1133,25 @@ export function createPainterController({
         return () => sessionHooks.delete(fn);
     }
 
-    function resolveCardPortraitLooks(entry) {
+    function resolveCardPortraitLooks(entry, { includeSpeciesCards = true } = {}) {
         const name = String(entry.comment || 'Character').trim();
-        const cardLooks = String(entry.depart_looks || '').replace(/\s+/g, ' ').trim();
+        const trimTrail = (t) => String(t || '').replace(/\s+/g, ' ').replace(/[.,;:\s]+$/, '').trim();
+        const cardLooks = trimTrail(entry.depart_looks);
+        const identity = entryIdentityText(entry);
+        // Match Picture Cards only against appearance + opening identity/species lines (never full backstory)
+        // so mentioning pets or companions of another species never contaminates a solo portrait.
         const matchedPic = matchPictureCards(
             applicablePictureCards(),
-            [name, cardLooks, entry.content].filter(Boolean).join('\n'),
+            [name, identity].filter(Boolean).join('\n'),
             name,
-        );
+        ).filter(c => includeSpeciesCards || c.named);
         const picLookText = matchedPic
-            .map(c => c.line.replace(new RegExp(`^${escapeRegex(name)}:\\s*`, 'i'), '').trim())
+            .map(c => trimTrail(c.line.replace(new RegExp(`^${escapeRegex(name)}:\\s*`, 'i'), '')))
             .filter(Boolean)
             .join('; ');
         // Solo portraits intentionally omit depart_scale / depart_scale_note so tiny characters fill the frame.
         const looks = [cardLooks, picLookText].filter(Boolean).join('; ')
-            || String(entry.content || '').replace(/\s+/g, ' ').trim();
+            || trimTrail(identity);
         const hints = matchedPic.map(c => c.hint).filter(Boolean);
         return { name, looks, hints };
     }
@@ -1617,7 +1621,8 @@ export function createPainterController({
         }
         const gen = session.generation;
         if (!(await checkPaintReady(gen))) return empty;
-        if (!refCaps({ mature: false }).refsEnabled) {
+        const caps = refCaps({ mature: false });
+        if (!caps.refsEnabled) {
             toast(NON_REF_MODEL_COPY, 'info');
             return empty;
         }
@@ -1625,23 +1630,45 @@ export function createPainterController({
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
         const steps = Number(s.paintSteps) > 0 ? Number(s.paintSteps) : undefined;
-        const { name, looks, hints } = resolveCardPortraitLooks(entry);
+        const { name, looks, hints } = resolveCardPortraitLooks(entry, { includeSpeciesCards: editMode !== 'derive' });
         const refOwner = String(source.owner || name).trim() || name;
         const srcUrl = String(source.url).replace(/^\/+/, '');
-        const cleanReq = String(request || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const cleanReq = String(request || '').replace(/\s+/g, ' ').replace(/[.,;:\s]+$/, '').trim().slice(0, 300);
         const framed = formatPortraitFraming(framing, name);
         let body;
         if (editMode === 'derive') {
-            body = [framed, looks, cleanReq].filter(Boolean).join(', ') + ', neutral uncluttered background, sharp focus on face';
+            body = [framed, cleanReq, looks].filter(Boolean).join(', ') + ', neutral uncluttered background, sharp focus on face';
         } else {
-            const slotClause = slot?.label ? `, ${slot.paintPrompt || slot.label}` : '';
-            body = `${framed}${slotClause}${cleanReq ? `, ${cleanReq}` : ''}`;
+            const slotClause = slot?.label ? (slot.paintPrompt || slot.label) : '';
+            body = [cleanReq, slotClause, framed].filter(Boolean).join(', ');
+        }
+        // In Tweak mode, if the user explicitly names another character who has a portrait (e.g. "younger like Pipkin"),
+        // attach their portrait as a secondary visual reference right after the primary portrait being edited.
+        const extraRefTags = [];
+        if (editMode === 'tweak' && cleanReq && caps.maxRefs > 1) {
+            const maxExtra = Math.min(2, caps.maxRefs - 1);
+            const seenNames = new Set([refOwner.toLowerCase(), name.toLowerCase()]);
+            for (const row of allEntryRows()) {
+                if (extraRefTags.length >= maxExtra) break;
+                const e = row?.entry;
+                if (!e || e.disable || e.depart_type === 'location') continue;
+                if (Number(e.uid) === Number(cardUid) && (row.book || '') === bookName) continue;
+                const otherName = String(e.comment || '').trim();
+                const otherUrl = String(getCardPortrait(e)?.url || '').replace(/^\/+/, '');
+                if (!otherName || otherName.length < 2 || !otherUrl || otherUrl === srcUrl) continue;
+                if (seenNames.has(otherName.toLowerCase())) continue;
+                if (wordBoundaryRegex([otherName], 'iu').test(cleanReq)) {
+                    seenNames.add(otherName.toLowerCase());
+                    const tag = formatRefTag(otherName, otherUrl);
+                    if (tag) extraRefTags.push(tag);
+                }
+            }
         }
         const prompt = assemblePaintPrompt({
-            stylePrefix: style.prefix,
+            stylePrefix: editMode === 'tweak' ? '' : style.prefix,
             body,
             hints: editMode === 'derive' ? hints : [],
-            refs: [formatRefTag(refOwner, srcUrl)].filter(Boolean),
+            refs: [formatRefTag(refOwner, srcUrl), ...extraRefTags].filter(Boolean),
             maxLen: 2950,
         });
         const total = count === 3 ? 3 : 1;
