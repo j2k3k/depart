@@ -674,7 +674,20 @@ export function createEngine(o) {
             if (closing) return;
             closing = true;
             await front.close({ beforeRelease });
-            if (pumpPromise) await Promise.race([pumpPromise.catch(() => {}), new Promise(r => setTimeout(r, T.load + 5000))]);
+            if (pumpPromise) {
+                let closeTimer = null;
+                try {
+                    await Promise.race([
+                        pumpPromise.catch(() => {}),
+                        new Promise((r) => {
+                            closeTimer = setTimeout(r, T.load + 5000);
+                            closeTimer.unref?.();
+                        }),
+                    ]);
+                } finally {
+                    clearTimeout(closeTimer);
+                }
+            }
             if (door.listening && !front.hasRecovery() && llm.capabilities.canUnload && o.adminPassword?.()) {
                 const name = await llm.modelName();
                 if (name !== null && !llm.isLoaded(name)) await llm.restoreModel({ allowDuringClose: true }).catch(() => false);

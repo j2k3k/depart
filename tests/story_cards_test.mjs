@@ -246,3 +246,137 @@ test('Wave 2 Pillar 6 regression: preventRecursion cards still count against tok
     assert.doesNotMatch(res.worldInfoBefore, /Ancient harbour stone masonry/, 'oversized preventRecursion card must still respect token cap');
     assert.match(res.worldInfoBefore, /SECOND_CARD_SHOULD_SKIP/, 'skipping oversized preventRecursion card must leave budget for fitting cards');
 });
+
+test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale projection, narratorCard stripping, and world-rules moodWords/starterCards', async () => {
+    const { CARD_CAST_FIELDS, sanitizeCardCastFields, narratorCard } = await import('../shared/lib/cards.js');
+    const { cardTextWithLooks } = await import('../shared/lib/pictures.js');
+    const { normalizeWorldRules, summarizeWorldRules } = await import('../shared/lib/world-rules.js');
+
+    assert.deepEqual(CARD_CAST_FIELDS, ['depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words']);
+
+    // 1. sanitizeCardCastFields validates limits, omits empty/invalid keys, and cleans mood words
+    const cleaned = sanitizeCardCastFields({
+        depart_scale: 'TINY',
+        depart_scale_note: "  comes up to\x07 Mira's   knee  ",
+        depart_expression_cues: '  ears flatten\nwhen upset  ',
+        depart_mood_words: {
+            ref_smiling: " chuffed, 'tis, a, i, tickled pink! ",
+            'bad key!': 'ignored',
+            constructor: 'pollute',
+            toString: 'pollute',
+            path: 'pollute',
+            ref_only: 'pollute',
+            ref_empty: 'a, !, ...',
+        },
+    });
+    assert.deepEqual(cleaned, {
+        depart_scale: 'tiny',
+        depart_scale_note: "comes up to Mira's knee",
+        depart_expression_cues: 'ears flatten when upset',
+        depart_mood_words: { ref_smiling: 'chuffed, tis, tickled pink' },
+    });
+    assert.deepEqual(sanitizeCardCastFields({ depart_scale: 'colossal', depart_scale_note: '  ', depart_mood_words: {} }), {});
+
+    // 2. cardTextWithLooks projects scale cleanly and respects omitScale for solo portraits
+    const pipEntry = {
+        uid: 10,
+        comment: 'Pipkin',
+        depart_type: 'character',
+        key: ['Pipkin'],
+        content: 'Quick-witted clockwork tinker.',
+        depart_looks: 'Emerald vest, brass goggles.',
+        depart_scale: 'tiny',
+        depart_scale_note: "comes up to Mira's knee",
+        depart_expression_cues: 'EARS_FLATTEN_PAINTER_ONLY',
+        depart_mood_words: { ref_smiling: 'chuffed' },
+    };
+    assert.equal(
+        cardTextWithLooks(pipEntry),
+        "Quick-witted clockwork tinker.\nHow Pipkin always looks: Emerald vest, brass goggles. (tiny pet-sized stature; comes up to Mira's knee)",
+    );
+    assert.equal(
+        cardTextWithLooks(pipEntry, { omitScale: true }),
+        'Quick-witted clockwork tinker.\nHow Pipkin always looks: Emerald vest, brass goggles.',
+    );
+
+    // 3. narratorCard + scanStoryCards project scale while stripping depart_expression_cues & depart_mood_words
+    const projected = narratorCard(pipEntry);
+    assert.match(projected.content, /How Pipkin always looks: Emerald vest, brass goggles\. \(tiny pet-sized stature; comes up to Mira's knee\)/);
+    assert.equal('depart_expression_cues' in projected, false);
+    assert.equal('depart_mood_words' in projected, false);
+
+    const scanRes = await scanStoryCards({
+        chat: [{ is_user: false, mes: 'Pipkin inspects the brass gears.' }],
+        coreChat: [{ is_user: false, mes: 'Pipkin inspects the brass gears.' }],
+        maxContext: 20480,
+        books: { chatBook: 'CastBook', loadBook: () => ({ entries: { 10: pipEntry } }) },
+        countTokens,
+    });
+    assert.match(scanRes.worldInfoBefore, /tiny pet-sized stature; comes up to Mira's knee/);
+    assert.doesNotMatch(scanRes.worldInfoBefore, /EARS_FLATTEN_PAINTER_ONLY/);
+    assert.doesNotMatch(scanRes.worldInfoBefore, /chuffed/);
+
+    // 4. normalizeWorldRules normalizes painter.moodWords & preserves starterCards cast fields
+    const wr = normalizeWorldRules({
+        enabled: true,
+        name: 'Brasswick Rules',
+        painter: {
+            poseStates: [
+                { id: 'safe-pose', altRefKey: 'ref_custom', matchPattern: '\\bcustom\\b' },
+                { id: 'bad-proto', altRefKey: 'constructor', matchPattern: '\\bbad\\b' },
+                { id: 'bad-path', altRefKey: 'path', matchPattern: '\\bbad\\b' },
+                { id: 'bad-html', altRefKey: '"><img src=x>', matchPattern: '\\bbad\\b' },
+            ],
+            moodWords: [
+                { key: 'ref_smiling', label: 'Ignored Override', words: 'chuffed, tickled pink' },
+                { key: 'ref_angry', label: 'Angry', words: '' }, // empty built-in preset row must be omitted
+                { label: 'Sulky', words: ['sulky', 'pouting'] }, // custom mood derives key ref_sulky
+                { key: 'constructor', label: '', words: 'bad' }, // reserved prototype key without label omitted
+                { key: 'path', label: '', words: 'bad' }, // reserved LoRA rule key omitted
+                { label: 'NoWords', words: 'a, !' }, // custom mood without valid words must be omitted
+                { key: 'ref_sulky', label: 'Duplicate', words: 'grumpy' }, // duplicate key ignored
+            ],
+        },
+        starterCards: [
+            {
+                comment: 'Pipkin',
+                depart_type: 'character',
+                key: ['Pipkin'],
+                content: 'Small tinker.',
+                depart_looks: 'Emerald vest.',
+                depart_scale: 'tiny',
+                depart_scale_note: "comes up to Mira's knee",
+                depart_expression_cues: 'ears flatten when upset',
+                depart_mood_words: { ref_smiling: 'chuffed', ref_bad: 'a' },
+            },
+            {
+                comment: 'Rook',
+                depart_type: 'character',
+                key: ['Rook'],
+                content: 'Watchman.',
+                depart_scale: 'invalid-size',
+                depart_mood_words: {},
+            },
+        ],
+    });
+    assert.equal(wr.painter.moodWords.length, 2);
+    assert.equal(wr.painter.moodWords[0].key, 'ref_smiling');
+    assert.equal(wr.painter.moodWords[0].label, 'Smiling', 'built-in preset canonical label must be enforced');
+    assert.deepEqual(wr.painter.moodWords[0].words, ['chuffed', 'tickled pink']);
+    assert.ok(wr.painter.moodWords[0].matchPattern.length > 0 && wr.painter.moodWords[0].matchPattern.length <= 800);
+    assert.equal(wr.painter.moodWords[1].key, 'ref_sulky');
+    assert.equal(wr.painter.moodWords[1].label, 'Sulky');
+    assert.deepEqual(wr.painter.moodWords[1].words, ['sulky', 'pouting']);
+    assert.equal(wr.painter.poseStates[0].altRefKey, 'ref_custom');
+    assert.equal(wr.painter.poseStates[1].altRefKey, undefined, 'poseStates altRefKey must strip reserved prototype key');
+    assert.equal(wr.painter.poseStates[2].altRefKey, undefined, 'poseStates altRefKey must strip reserved LoRA path key');
+    assert.equal(wr.painter.poseStates[3].altRefKey, undefined, 'poseStates altRefKey must strip HTML/quote chars');
+    assert.ok(summarizeWorldRules(wr).includes('Painter'));
+
+    assert.equal(wr.starterCards[0].depart_scale, 'tiny');
+    assert.equal(wr.starterCards[0].depart_scale_note, "comes up to Mira's knee");
+    assert.equal(wr.starterCards[0].depart_expression_cues, 'ears flatten when upset');
+    assert.deepEqual(wr.starterCards[0].depart_mood_words, { ref_smiling: 'chuffed' });
+    assert.equal('depart_scale' in wr.starterCards[1], false);
+    assert.equal('depart_mood_words' in wr.starterCards[1], false);
+});

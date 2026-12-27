@@ -1430,7 +1430,7 @@ try:
 except ValueError:
     exc_caught = True
 
-# 3. Unified batch planning routes custom, auto Qwen (with Z-Image fallback), auto Z-Image, and auto Klein
+# 3. Unified batch planning routes custom, auto Qwen (with Z-Image fallback), auto Z-Image, and auto ref-editor (Qwen-2.1 preferred, Klein fallback)
 batches, klein_items, klein_spec = painter.plan_batches({
     "model": "/tmp/zimage",
     "items": [
@@ -1439,6 +1439,7 @@ batches, klein_items, klein_spec = painter.plan_batches({
         {"id": "q1", "prompt": "A misty pier at dawn", "seed": 2, "width": 896, "height": 1152},
     ],
 }, [], True, True, painter._DEFAULT_PROFILE)
+_, _, fallback_ref_spec = painter.plan_batches({"model": "/tmp/zimage", "items": []}, [], True, False, painter._DEFAULT_PROFILE)
 
 # 4. Qwen dimMultiple=32 clamping + fixed_steps=8 + seed_offset
 painter.generate_with_custom(FakeModel("Q"), {"kind": "qwen-image-2.1-turbo", "fixed_steps": 8}, {"seed": 10, "width": 880, "height": 1136, "steps": 15}, "pier", seed_offset=101)
@@ -1464,6 +1465,7 @@ good_re = [
 rich_prof = painter.compile_painter_profile({
     "subjectNoun": "hearth-sprite",
     "othersPattern": long_alt,
+    "genericLookStripPattern": "every hearth-sprite looks like Bramble[^.\\\\[\\\\n]*?not humans",
     "poseStates": [{"id": "down", "trigger": "ears flat", "stripPattern": bounded_strip}],
 })
 fake_lora_a = os.path.join(${JSON.stringify(tmp)}, "a.safetensors")
@@ -1476,20 +1478,92 @@ for fp in (fake_lora_a, fake_lora_b, fake_ref_a, fake_ref_b, fake_ref_pet):
 rules_dedup = [
     {"trigger": "sprA", "name": "Pipkin", "path": fake_lora_a, "ref": fake_ref_a, "scale": 1.0, "scene_scale": 0.85, "looks": "pointed ears and ember eyes"},
     {"trigger": "sprB", "name": "Bramble", "path": fake_lora_b, "ref": fake_ref_b, "scale": 1.0, "scene_scale": 0.7, "addon_first": True},
-    {"trigger": "puffling", "ref": fake_ref_pet, "ref_only": True, "who": "the pufflings"},
+    {"trigger": "puffling", "ref": fake_ref_pet, "ref_only": True, "who": "the pufflings", "plain": "pug-faced, long-haired guinea pig", "plain_plural": "pug-faced, long-haired guinea pigs"},
 ]
 k_refs = painter.klein_refs({
-    "prompt": "sprA, Pipkin smiles beside Alex and a puffling.",
+    "prompt": "Alex smiles as sprA, Pipkin pats a puffling.",
     "_people": [
         {"name": "Alex", "ref": "alex-img", "person": True},
         {"name": "Pipkin", "ref": "dup-pipkin-img", "person": True},
     ],
 }, rules_dedup, True, rich_prof)
-k_prompt = painter.klein_prompt("sprA, Pipkin smiles beside Alex.", k_refs, rules_dedup, rich_prof)
-addon_item = painter.prepare_item({
-    "id": "addon1",
-    "prompt": "sprA, Pipkin and sprB, Bramble greet Alex. [ref: Alex = user/images/N/alex.jpg]",
+k_prompt = painter.klein_prompt(
+    "Alex stands next to Pipkin and Bramble beside Milo, a mahogany puffling, while Sunny, a golden puffling, curls nearby. The puffling curls up by Alex's boots. sprA, Pipkin the sprite. every hearth-sprite looks like Bramble: tiny, not humans. The puffling is a tiny kitten-sized creature with a tail.",
+    [
+        {"name": "Alex", "ref": "alex-img", "person": True},
+        rules_dedup[0],
+        rules_dedup[1],
+        {"name": "Milo", "ref": "milo-img", "person": True},
+    ],
+    rules_dedup,
+    rich_prof,
+)
+k_prompt_qwen = painter.klein_prompt(
+    "Alex stands next to Pipkin and Bramble beside Milo, a mahogany puffling, while Sunny, a golden puffling, curls nearby. The puffling curls up by Alex's boots. sprA, Pipkin the sprite. every hearth-sprite looks like Bramble: tiny, not humans. The puffling is a tiny kitten-sized creature with a tail.",
+    [
+        {"name": "Alex", "ref": "alex-img", "person": True},
+        rules_dedup[0],
+        rules_dedup[1],
+        {"name": "Milo", "ref": "milo-img", "person": True},
+    ],
+    rules_dedup,
+    rich_prof,
+    ref_tag_style="angle",
+)
+# When Milo (a puffling) already has a person portrait, generic ref_only puffling photo must be omitted even at max_refs=6
+k_refs_no_dup_species = painter.klein_refs({
+    "prompt": "Alex smiles as Pipkin pats Milo, a mahogany puffling, while Sunny, a golden puffling, curls nearby.",
+    "_people": [
+        {"name": "Alex", "ref": "alex-img", "person": True},
+        {"name": "Milo", "ref": "milo-img", "person": True},
+    ],
+}, rules_dedup, True, rich_prof, max_refs=6)
+# 6. Per-character poseStates matchPattern: each character picks its OWN altRefKey independently in the same scene
+fake_ref_a_scared = os.path.join(${JSON.stringify(tmp)}, "a-scared.png")
+fake_ref_b_smile = os.path.join(${JSON.stringify(tmp)}, "b-smile.png")
+for fp in (fake_ref_a_scared, fake_ref_b_smile):
+    open(fp, "wb").write(b"x")
+per_char_prof = painter.compile_painter_profile({
+    "subjectNoun": "hearth-sprite",
+    "poseStates": [
+        {"id": "scared", "matchPattern": r"\\b(?:cower|terrif|scared|frighten|ears?\\s+pinned)\\w*", "altRefKey": "ref_scared", "refLineSingle": "{name} looks frightened with ears pinned flat back."},
+        {"id": "smiling", "matchPattern": r"\\b(?:smil|grin|beam)\\w*", "altRefKey": "ref_smiling"},
+    ],
+})
+per_char_rules = [
+    {"trigger": "sprA", "name": "Pipkin", "path": fake_lora_a, "ref": fake_ref_a, "ref_scared": fake_ref_a_scared},
+    {"trigger": "sprB", "name": "Bramble", "path": fake_lora_b, "ref": fake_ref_b, "ref_smiling": fake_ref_b_smile},
+]
+pc_refs_mixed = painter.klein_refs({
+    "prompt": "Alex smiles warmly. Terrified, sprA, Pipkin cowers by the door, while sprB, Bramble watches quietly with his mouth closed.",
+    "_people": [{"name": "Alex", "ref": "alex-img", "person": True}],
+}, per_char_rules, True, per_char_prof, max_refs=6)
+pc_refs_both = painter.klein_refs({
+    "prompt": "sprA, Pipkin cowers with his ears pinned back, while sprB, Bramble gives an awkward smile up at Alex.",
+    "_people": [{"name": "Alex", "ref": "alex-img", "person": True}],
+}, per_char_rules, True, per_char_prof, max_refs=6)
+pc_prompt_mixed = painter.klein_prompt(
+    "Alex smiles warmly. Terrified, sprA, Pipkin cowers by the door, while sprB, Bramble watches quietly with his mouth closed.",
+    pc_refs_mixed, per_char_rules, per_char_prof, ref_tag_style="angle",
+)
+# Solo addon_first stays on Z-Image LoRA + translates ref_only plain species on no-ref direct/Try items
+addon_solo = painter.prepare_item({
+    "id": "addon-solo",
+    "prompt": "sprB, Bramble cleans the hearth.",
 }, rules_dedup, True, rich_prof)
+addon_direct = painter.prepare_item({
+    "id": "addon-direct",
+    "prompt": "sprA, Pipkin and sprB, Bramble greet Alex beside a puffling. [ref: Alex = user/images/N/alex.jpg]",
+    "refs": False,
+}, rules_dedup, True, rich_prof)
+# Multi-character scene with addon_first + tagged portrait ref (or ref_only) routes to FLUX.2 klein when addon_first has a ref
+orig_tagged = painter.tagged_people
+painter.tagged_people = lambda _it: [{"name": "Alex", "ref": "alex-img", "person": True}]
+addon_multi = painter.prepare_item({
+    "id": "addon-multi",
+    "prompt": "sprA, Pipkin and sprB, Bramble greet Alex beside a puffling. [ref: Alex = user/images/N/alex.jpg]",
+}, rules_dedup, True, rich_prof)
+painter.tagged_people = orig_tagged
 qwen_call = events[-1][2]
 print(json.dumps({
     "specs_match": specs_match,
@@ -1503,6 +1577,7 @@ print(json.dumps({
     "qwen_has_fallback": batches[1]["fallback_spec"]["kind"] == "z-image-turbo",
     "klein_count": len(klein_items),
     "klein_spec_kind": klein_spec["kind"],
+    "fallback_ref_spec_kind": fallback_ref_spec["kind"],
     "qwen_call": qwen_call,
     "generic_others": painter.others_in("Senator Vance is a guildmaster.", generic),
     "generic_loras": painter.lora_rules("/tmp/nonexistent/zimage", generic),
@@ -1513,9 +1588,21 @@ print(json.dumps({
     "rich_others_match": painter.others_in("A creature25 steps in.", rich_prof),
     "rich_strip_ok": rich_prof["poses"][0]["strip"] is not None,
     "klein_dedup_names": [r.get("name") or r.get("trigger") for r in k_refs],
-    "klein_uses_looks": "pointed ears and ember eyes" in k_prompt,
-    "addon_other_people": addon_item["_other_people"],
-    "addon_loras": [[os.path.basename(p), s] for p, s in addon_item["_loras"]],
+    "klein_clean_tail": ("Pipkin the sprite" not in k_prompt) and ("kitten-sized" not in k_prompt) and ("every hearth-sprite looks like" not in k_prompt) and (".." not in k_prompt),
+    "klein_keeps_narrative": "The puffling curls up by Alex's boots." in k_prompt,
+    "klein_species_link": "Milo and the other pufflings look like the pug-faced, long-haired guinea pig in image 4" in k_prompt,
+    "klein_single_img4": k_prompt.count("image 4") == 1,
+    "qwen_angle_tags": ("<image1>" in k_prompt_qwen) and ("<image4>" in k_prompt_qwen) and (k_prompt_qwen.count("<image4>") == 1),
+    "refs_omit_redundant_species": [r.get("name") or r.get("trigger") for r in k_refs_no_dup_species],
+    "pc_mixed": {r.get("name"): os.path.basename(str(r.get("ref"))) for r in pc_refs_mixed if not r.get("person")},
+    "pc_both": {r.get("name"): os.path.basename(str(r.get("ref"))) for r in pc_refs_both if not r.get("person")},
+    "pc_prompt_has_name_line": "Pipkin looks frightened with ears pinned flat back." in pc_prompt_mixed,
+    "addon_solo_refs": len(addon_solo["_refs"]),
+    "addon_solo_loras": [[os.path.basename(p), s] for p, s in addon_solo["_loras"]],
+    "addon_other_people": addon_direct["_other_people"],
+    "addon_loras": [[os.path.basename(p), s] for p, s in addon_direct["_loras"]],
+    "addon_direct_plain": "pug-faced, long-haired guinea pig" in addon_direct["_paint"],
+    "addon_multi_refs": [r.get("name") or r.get("trigger") for r in addon_multi["_refs"]],
     "pose_id": pose_id,
     "plain": plain,
     "pose_edit": pose_passes[0][0] if pose_passes else "",
@@ -1533,10 +1620,22 @@ print(json.dumps({
     assert.equal(result.good_all_ok, true, 'Python _safe_regex must accept bounded World Rules regexes');
     assert.equal(result.rich_others_match, true, 'Long othersPattern with >16 plural ? suffixes must compile and match');
     assert.equal(result.rich_strip_ok, true, 'Bounded poseState stripPattern >400 chars must compile');
-    assert.deepEqual(result.klein_dedup_names, ['Pipkin', 'Alex', 'puffling'], 'klein_refs must deduplicate Story Card ref already covered by loras.json');
-    assert.equal(result.klein_uses_looks, true, 'klein_prompt must fall back to loras.json looks field');
-    assert.equal(result.addon_other_people, true, 'prepare_item must detect non-LoRA tagged people even when addon_first disables Klein');
+    assert.deepEqual(result.klein_dedup_names, ['Alex', 'Pipkin', 'puffling'], 'klein_refs must deduplicate Story Card ref and align image order with prompt reading order');
+    assert.equal(result.klein_clean_tail, true, 'klein_prompt must strip redundant Z-Image LoRA caption, generic lookalike & definitional species note sentences cleanly');
+    assert.equal(result.klein_keeps_narrative, true, 'klein_prompt must preserve narrative action sentences starting with species nouns');
+    assert.equal(result.klein_species_link, true, 'klein_prompt must fold unpictured species members into the pictured creature member ref line with plain traits');
+    assert.equal(result.klein_single_img4, true, 'klein_prompt must mention each reference image number only once so no subject overpowers adjacent characters');
+    assert.equal(result.qwen_angle_tags, true, 'Qwen-Image 2.1 angle refTagStyle must emit single-mention <image1>..<imageN> tags');
+    assert.deepEqual(result.refs_omit_redundant_species, ['Alex', 'Milo'], 'klein_refs must omit generic ref_only species image when a named member portrait already pictures that species');
+    assert.deepEqual(result.pc_mixed, { Pipkin: 'a-scared.png', Bramble: 'b.png' }, 'Alex smiling must NOT swap quiet Bramble to ref_smiling while terrified Pipkin gets ref_scared');
+    assert.deepEqual(result.pc_both, { Pipkin: 'a-scared.png', Bramble: 'b-smile.png' }, 'Pipkin and Bramble must independently pick ref_scared and ref_smiling in the same scene');
+    assert.equal(result.pc_prompt_has_name_line, true, 'per-character poseState refLineSingle must interpolate {name} for only the matching character');
+    assert.equal(result.addon_solo_refs, 0, 'solo addon_first character must stay on Z-Image LoRA');
+    assert.deepEqual(result.addon_solo_loras, [['b.safetensors', 1.0]]);
+    assert.equal(result.addon_other_people, true, 'prepare_item must detect non-LoRA tagged people even when refs are off');
     assert.deepEqual(result.addon_loras, [['a.safetensors', 0.85], ['b.safetensors', 0.7]], 'multi-LoRA scenes with other people must use scene_scale instead of 1.0 + 1.0');
+    assert.equal(result.addon_direct_plain, true, 'no-ref Z-Image path must expand ref_only plain species description');
+    assert.deepEqual(result.addon_multi_refs, ['Pipkin', 'Bramble', 'Alex', 'puffling'], 'addon_first with ref must yield to FLUX.2 klein when other portrait/species refs are present');
     assert.equal(result.pose_id, 'wings');
     assert.equal(result.plain, 'A sprite with');
     assert.equal(result.pose_edit, "Raise the sprite's wings in {dramatic} light.", 'editPrompt with literal {} braces must not crash');
@@ -1554,7 +1653,8 @@ print(json.dumps({
     assert.deepEqual(result.batch_kinds, ['flux2-klein-4b', 'qwen-image-2.1-turbo']);
     assert.equal(result.qwen_has_fallback, true);
     assert.equal(result.klein_count, 0);
-    assert.equal(result.klein_spec_kind, 'flux2-klein-4b');
+    assert.equal(result.klein_spec_kind, 'qwen-image-2.1-turbo', 'Auto ref-editor must prefer Qwen-Image 2.1 Turbo when installed');
+    assert.equal(result.fallback_ref_spec_kind, 'flux2-klein-4b', 'Auto ref-editor must fall back to FLUX.2 klein 4B when Qwen-Image 2.1 is absent');
     assert.equal(result.qwen_call.num_inference_steps, 8);
     assert.equal(result.qwen_call.width, 864);
     assert.equal(result.qwen_call.height, 1120);
@@ -2413,4 +2513,133 @@ test('Round 2 Track C server regressions: Voice Studio early worker.available() 
     const stories = await (await fetch(`${base}/api/stories`)).json();
     const entry = stories.stories.find(s => s.file === 'Harbor Act I & Cove');
     assert.equal(entry?.title, 'Harbor: "Act I" & Cove?', 'StoryCatalog must index newly initialized depart.title immediately');
+});
+
+test('portrait upload security & photo-only painter loras: /api/images/upload validates magic bytes, blocks Try/traversal, and painter.py supports ref_always photo-only entries', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-portrait-up-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    const dataRoot = path.join(tmp, 'data');
+    const modelsDir = path.join(tmp, 'models');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const srv = await createDepartServer({ port: 0, dataRoot, modelsDir, disableRelay: true, disableTidy: true, log: () => {} });
+    const port = await srv.listen();
+    t.after(() => srv.close());
+    const base = `http://127.0.0.1:${port}`;
+    const postJson = async (p, body, headers = {}) => {
+        const r = await fetch(`${base}${p}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify(body),
+        });
+        return { status: r.status, data: await r.json() };
+    };
+
+    // Valid minimal PNG, JPEG, and WebP headers (>= 12 bytes)
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+    const webpBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+
+    // 1. Valid PNG upload succeeds with 0o600 permissions under user/images/<char>/depart-upload-*.png
+    const upPng = await postJson('/api/images/upload', {
+        character: 'Depart Narrator.png',
+        data: `data:image/png;base64,${pngBytes.toString('base64')}`,
+    });
+    assert.equal(upPng.status, 200);
+    assert.match(upPng.data.url, /^user\/images\/Depart Narrator\/depart-upload-[\w-]+\.png$/);
+    const savedDisk = path.join(dataRoot, 'default-user', ...upPng.data.url.split('/'));
+    assert.equal(fs.existsSync(savedDisk), true);
+
+    // 2. Valid WebP upload succeeds & traversal folder names are safely sanitized
+    const upWebp = await postJson('/api/images/upload', {
+        character: '../../evil',
+        data: `data:image/webp;base64,${webpBytes.toString('base64')}`,
+    });
+    assert.equal(upWebp.status, 200);
+    assert.match(upWebp.data.url, /^user\/images\/[^/]+\/depart-upload-[\w-]+\.webp$/);
+    assert.equal(upWebp.data.url.includes('..'), false);
+
+    // 3. Rejects SVG data URLs, disguised non-image bytes, and Try-header writes
+    const upSvg = await postJson('/api/images/upload', {
+        character: 'Depart',
+        data: `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64')}`,
+    });
+    assert.equal(upSvg.status, 400);
+
+    const upSpoof = await postJson('/api/images/upload', {
+        character: 'Depart',
+        data: `data:image/png;base64,${Buffer.from('<html><script>alert(1)</script></html>').toString('base64')}`,
+    });
+    assert.equal(upSpoof.status, 400);
+
+    const upTry = await postJson('/api/images/upload', {
+        character: 'Depart',
+        data: `data:image/png;base64,${pngBytes.toString('base64')}`,
+    }, { 'X-Depart-Try': '1' });
+    assert.equal(upTry.status, 409, 'Try header must fail closed on /api/images/upload');
+
+    // 4. painter.py supports photo-only character rules (ref_always: true + ref, no .safetensors path) and webp [ref: ...] tags
+    const { execFileSync } = await import('node:child_process');
+    const painterDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'server', 'relay');
+    const fakeModelDir = path.join(tmp, 'zimage', 'mflux-4bit');
+    fs.mkdirSync(fakeModelDir, { recursive: true });
+    const baseRef = path.join(tmp, 'zimage', 'mira-base.jpg');
+    const smileRef = path.join(tmp, 'zimage', 'mira-smile.jpg');
+    fs.writeFileSync(baseRef, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    fs.writeFileSync(smileRef, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    fs.writeFileSync(path.join(tmp, 'zimage', 'photo-only.json'), JSON.stringify([
+        { trigger: 'Mira', name: 'Mira', ref: baseRef, ref_smiling: smileRef, ref_always: true, is: 'the brass-goggled mechanic' },
+    ]));
+    const pyOut = execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(painterDir)})
+import painter
+prof = painter.compile_painter_profile({
+    "lorasFile": "photo-only.json",
+    "poseStates": [{"id": "smiling", "altRefKey": "ref_smiling", "matchPattern": r"\\bsmil\\w*\\b"}],
+})
+rules = painter.lora_rules(${JSON.stringify(fakeModelDir)}, prof)
+item = painter.prepare_item({"id": "p1", "prompt": "Mira smiles warmly by the workbench. [ref: Bram = user/images/N/bram.webp]", "refs": True, "ref_images": {}}, rules, True, prof, max_refs=6)
+no_ref_item = painter.prepare_item({"id": "p2", "prompt": "Mira stands alone.", "refs": False}, rules, True, prof, max_refs=6)
+print(json.dumps({
+    "ruleCount": len(rules),
+    "refPaths": [r["ref"] for r in item["_refs"]],
+    "altPose": [r.get("_alt_pose") for r in item["_refs"]],
+    "lorasWithoutPath": list(no_ref_item["_loras"]),
+    "webpTagFound": bool(painter.REF_TAG.search("[ref: Bram = user/images/N/bram.webp]")),
+}))
+`], { encoding: 'utf8' });
+    const parsed = JSON.parse(pyOut.trim());
+    assert.equal(parsed.ruleCount, 1, 'photo-only ref_always entry without .safetensors path must load');
+    assert.deepEqual(parsed.refPaths, [smileRef], 'photo-only character must switch to ref_smiling per matchPattern');
+    assert.deepEqual(parsed.altPose, ['smiling']);
+    assert.deepEqual(parsed.lorasWithoutPath, [], 'photo-only character without path must not throw in plan_loras');
+    assert.equal(parsed.webpTagFound, true, 'REF_TAG must accept .webp reference portraits');
+
+    // 5. Static genericLookStripPattern boilerplate mentioning a character ("every sprite looks like Mira ... drooping nose")
+    //    must NEVER bleed into _character_contexts() and falsely force a worried/down pose on a calm or alert character.
+    const worriedRef = path.join(tmp, 'zimage', 'mira-worried.jpg');
+    fs.writeFileSync(worriedRef, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    fs.writeFileSync(path.join(tmp, 'zimage', 'photo-only.json'), JSON.stringify([
+        { trigger: 'Mira', name: 'Mira', ref: baseRef, ref_scared: worriedRef, ref_smiling: smileRef, ref_always: true, is: 'the brass-goggled mechanic' },
+    ]));
+    const boilerOut = execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(painterDir)})
+import painter
+prof = painter.compile_painter_profile({
+    "lorasFile": "photo-only.json",
+    "genericLookStripPattern": r"every sprite looks like Mira[^.\\[\\n]*?not humans",
+    "poseStates": [
+        {"id": "down", "altRefKey": "ref_scared", "matchPattern": r"\\bears?\\b[^.;]{0,45}?\\bdroop\\w*\\b"},
+    ],
+})
+rules = painter.lora_rules(${JSON.stringify(fakeModelDir)}, prof)
+p = "Mira stands calmly by the hearth with alert ears. every sprite looks like Mira: enormous ears and a drooping nose; not humans."
+item = painter.prepare_item({"id": "p3", "prompt": p, "refs": True, "ref_images": {}}, rules, True, prof, max_refs=6)
+print(json.dumps({"refPaths": [r["ref"] for r in item["_refs"]], "altPose": [r.get("_alt_pose") for r in item["_refs"]]}))
+`], { encoding: 'utf8' });
+    const boilerParsed = JSON.parse(boilerOut.trim());
+    assert.deepEqual(boilerParsed.refPaths, [baseRef], 'genericLookStripPattern boilerplate must NOT trip worried pose on calm Mira');
+    assert.deepEqual(boilerParsed.altPose, [null]);
 });

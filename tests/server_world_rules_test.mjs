@@ -1165,3 +1165,824 @@ test('GBNF constrained decoding, HTTP 400/422 fallback, structured continuity JS
     assert.equal(voiceComp.body.id_slot, 1);
     assert.equal(voiceComp.body.cache_prompt, false);
 });
+
+test('Cast & Portrait Studio Phase 2: image model ref caps, path-scrubbed ping, RAM staging lifecycle, Try/disk guards, fallbackStd & painter.py parity', async (t) => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const express = (await import('express')).default;
+    const { buildSignedGateHeaders } = await import('../server/gate/identity.mjs');
+    const { registerPaintRoutes } = await import('../server/relay/paint-routes.mjs');
+    const { createMemoryStore, persist } = await import('../server/relay/memory.mjs');
+    const { reviewCards } = await import('../server/relay/card-share.mjs');
+    const { createEvictionRegistry, tenantContext } = await import('../server/relay/tenant.mjs');
+    const { registerMemoryRoutes } = await import('../server/relay/memory-routes.mjs');
+    const { isTryArtifact, containsTryMarker } = await import('../server/story-files.mjs');
+    const { createTinyPng } = await import('./lib/fixtures.mjs');
+
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-cast-p2-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. image_models.mjs: supportsRefs & maxRefs exposed on descriptors
+    const imgModelsDir = path.join(tmp, 'image_models');
+    for (const [folder, kind] of [
+        ['Qwen-2.1-Turbo', 'qwen-image-2.1-turbo'],
+        ['Klein-4B', 'flux2-klein-4b'],
+        ['Z-Image-Turbo', 'z-image-turbo'],
+        ['Flux-Schnell', 'flux-schnell'],
+    ]) {
+        const d = path.join(imgModelsDir, 'standard', folder);
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'model.json'), JSON.stringify({ name: folder, kind }));
+    }
+    const scannedModels = scanImageCategory(imgModelsDir, 'standard');
+    const byKind = Object.fromEntries(scannedModels.map(m => [m.kind, m]));
+    assert.equal(byKind['qwen-image-2.1-turbo'].supportsRefs, true);
+    assert.equal(byKind['qwen-image-2.1-turbo'].maxRefs, 6);
+    assert.equal(byKind['flux2-klein-4b'].supportsRefs, true);
+    assert.equal(byKind['flux2-klein-4b'].maxRefs, 4);
+    assert.equal(byKind['z-image-turbo'].supportsRefs, false);
+    assert.equal(byKind['z-image-turbo'].maxRefs, 0);
+    assert.equal(byKind['flux-schnell'].supportsRefs, false);
+    assert.equal(byKind['flux-schnell'].maxRefs, 0);
+
+    // 2. End-to-end Relay HTTP server with fake painter script, Gate multi-account headers, HF cache & loras.json
+    const modelsRoot = path.join(tmp, 'models');
+    const zimageDir = path.join(modelsRoot, 'zimage');
+    const missingDefaultModel = path.join(zimageDir, 'mflux-4bit'); // intentionally absent to verify fallbackStd fix!
+    fs.mkdirSync(zimageDir, { recursive: true });
+    const fakeLoraWeights = path.join(zimageDir, 'mira.safetensors');
+    const fakeMiraRef = path.join(zimageDir, 'mira.png');
+    const fakeMiraSmile = path.join(zimageDir, 'mira_smiling.png');
+    const fakeMiraAngry = path.join(zimageDir, 'mira_angry.png');
+    const fakeSpriteRef = path.join(zimageDir, 'sprite.png');
+    const tinyPng = createTinyPng();
+    fs.writeFileSync(fakeLoraWeights, Buffer.from('weights'));
+    fs.writeFileSync(fakeMiraRef, tinyPng);
+    fs.writeFileSync(fakeMiraSmile, tinyPng);
+    fs.writeFileSync(fakeMiraAngry, tinyPng);
+    fs.writeFileSync(fakeSpriteRef, tinyPng);
+    fs.writeFileSync(path.join(zimageDir, 'loras.json'), JSON.stringify([
+        {
+            name: 'Mira',
+            trigger: 'mira_tok',
+            path: fakeLoraWeights,
+            ref: fakeMiraRef,
+            ref_smiling: fakeMiraSmile,
+            ref_angry: fakeMiraAngry,
+            ref_missing: path.join(zimageDir, 'does_not_exist.png'),
+            addon_first: true,
+            ref_always: false,
+        },
+        {
+            trigger: 'hearth-sprite',
+            ref: fakeSpriteRef,
+            ref_only: true,
+        },
+        {
+            name: 'Ghost',
+            trigger: 'ghost_tok',
+            path: path.join(zimageDir, 'missing.safetensors'),
+            ref: path.join(zimageDir, 'missing.png'),
+        },
+    ]));
+
+    // Fake painter script that records stdin JSON and emits PNG images (with optional delay on item id "slow-2")
+    const captureLog = path.join(tmp, 'painter_stdin.jsonl');
+    const fakePainterScript = path.join(tmp, 'fake_painter.mjs');
+    fs.writeFileSync(fakePainterScript, `
+import fs from 'node:fs';
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const job = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify(job) + '\\n');
+const pngB64 = ${JSON.stringify(tinyPng.toString('base64'))};
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+emit({ event: 'loaded', seconds: 0.01 });
+for (const it of job.items) {
+    if (String(it.id).startsWith('slow-')) {
+        await new Promise(r => setTimeout(r, 1500));
+    }
+    emit({ event: 'done', id: it.id, seconds: 0.01, jpeg: pngB64, engine: 'FakePainter' });
+}
+emit({ event: 'finished', seconds: 0.02 });
+`);
+
+    const hfCache = path.join(tmp, 'hf-cache');
+    const qwenSnap = path.join(hfCache, 'models--Qwen--Qwen-Image-2.1-Turbo', 'snapshots', 'rev1', 'transformer');
+    const kleinSnap = path.join(hfCache, 'models--black-forest-labs--FLUX.2-klein-4B', 'snapshots', 'rev1', 'transformer');
+    fs.mkdirSync(qwenSnap, { recursive: true });
+    fs.mkdirSync(kleinSnap, { recursive: true });
+    const prevHfHub = process.env.HF_HUB_CACHE;
+    process.env.HF_HUB_CACHE = hfCache;
+    t.after(() => {
+        if (prevHfHub === undefined) delete process.env.HF_HUB_CACHE;
+        else process.env.HF_HUB_CACHE = prevHfHub;
+    });
+
+    const dataRoot = path.join(tmp, 'data');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    const gateSecret = 'cast-phase2-gate-secret-1234567890';
+
+    const srv = await createDepartServer({
+        port: 0,
+        dataRoot,
+        gateProxySecret: gateSecret,
+        modelsDir: modelsRoot,
+        imageModelsDir: imgModelsDir,
+        disableTidy: true,
+        log: () => {},
+        relayLog: () => {},
+        buildRelay: async () => {
+            const router = express.Router();
+            const memory = createMemoryStore();
+            const eviction = createEvictionRegistry();
+            let exQueue = Promise.resolve();
+            const mockEngine = {
+                backend: 'koboldcpp',
+                capabilities: { backend: 'koboldcpp', canUnload: true },
+                door: { listening: true, holding: false, recovery: false },
+                enqueueExclusive(task) {
+                    exQueue = exQueue.catch(() => {}).then(async () => {
+                        if (task.isCancelled?.()) return;
+                        try {
+                            await task.work();
+                        } catch (err) {
+                            task.onError?.(err);
+                        } finally {
+                            task.onFinished?.();
+                        }
+                    });
+                    return task;
+                },
+                cancelQueued: () => false,
+                hasForegroundWaiters: () => false,
+                close: async () => {},
+            };
+            const painter = createPainter({
+                engine: mockEngine,
+                adminPassword: () => 'test-admin-pw',
+                provider: 'mflux',
+                python: process.execPath,
+                script: fakePainterScript,
+                model: missingDefaultModel,
+                imageModelsDir: imgModelsDir,
+                log: () => {},
+            });
+            const userKey = req => tenantContext(req).user;
+            const matchesTry = (story, id) => (story?.isolated || id ? !!story && story.id === id : true);
+            const staleTry = res => res.status(409).json({ error: 'Stale try' });
+            registerPaintRoutes(router, { painter, engine: mockEngine, memory, userKey, matchesTry, staleTry });
+            registerMemoryRoutes(router, {
+                memory, voices: null, userKey, matchesTry, staleTry,
+                stopWorkFor: () => ({ replies: 0, painting: 0 }),
+                picturesOnTheirWay: () => false,
+                storyEvents: null, version: 5,
+            });
+            eviction.onEvictUser((u) => memory.evictUser(u));
+            eviction.onEvictUser((u) => painter.cancelAllForUser(u));
+            return {
+                router,
+                handle: {
+                    memory,
+                    engine: mockEngine,
+                    painter,
+                    evictUser: eviction.evictUser,
+                    close: async () => {
+                        eviction.clear();
+                        await painter.close();
+                    },
+                },
+            };
+        },
+    });
+    const port = await srv.listen();
+    t.after(() => srv.close());
+    const base = `http://127.0.0.1:${port}`;
+    const hostHdr = `127.0.0.1:${port}`;
+
+    const reqAs = (acct, method, urlPath, body = null, extraHeaders = {}) => {
+        const headers = {
+            ...buildSignedGateHeaders({
+                secret: gateSecret,
+                method,
+                originalUrl: urlPath,
+                account: { id: acct.id, handle: acct.handle, role: acct.role, username: acct.handle },
+                fresh: true,
+            }),
+            origin: `https://${hostHdr}`,
+            'x-depart-account': acct.handle,
+            ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
+            ...extraHeaders,
+        };
+        return fetch(`${base}${urlPath}`, {
+            method,
+            headers,
+            ...(body !== null ? { body: JSON.stringify(body) } : {}),
+        });
+    };
+    const alice = { id: 'acct-alice', handle: 'alice', role: 'admin' };
+    const bob = { id: 'acct-bob', handle: 'bob', role: 'member' };
+
+    // 2A. GET /api/relay/image-models exposes supportsRefs & maxRefs and strips host path
+    const modelsRes = await (await reqAs(alice, 'GET', '/api/relay/image-models')).json();
+    const qwenListed = modelsRes.standard.find(m => m.kind === 'qwen-image-2.1-turbo');
+    assert.equal(qwenListed?.supportsRefs, true);
+    assert.equal(qwenListed?.maxRefs, 6);
+    assert.equal('path' in qwenListed, false);
+
+    // 2B. GET /api/relay/paint/ping?lorasFile=loras.json reports capabilities & path-scrubbed loraChars
+    const pingQwen = await (await reqAs(alice, 'GET', '/api/relay/paint/ping?lorasFile=loras.json')).json();
+    assert.equal(pingQwen.provider, 'mflux');
+    assert.equal(pingQwen.autoSupportsRefs, true);
+    assert.equal(pingQwen.autoMaxRefs, 6);
+    assert.equal(pingQwen.loraChars.length, 2, 'only active loras.json rules returned');
+    const miraMeta = pingQwen.loraChars.find(c => c.name === 'Mira');
+    assert.deepEqual(miraMeta, {
+        name: 'Mira',
+        trigger: 'mira_tok',
+        hasRef: true,
+        addonFirst: true,
+        refAlways: false,
+        refOnly: false,
+        poseKeys: ['ref_smiling', 'ref_angry'],
+    });
+    const pingStr = JSON.stringify(pingQwen.loraChars);
+    assert.equal(pingStr.includes(tmp), false, 'ping loraChars must never leak host paths');
+    assert.equal(pingStr.includes('.safetensors'), false, 'ping loraChars must never leak weight filenames');
+    assert.equal(pingStr.includes('.png'), false, 'ping loraChars must never leak ref filenames');
+
+    // Oversized lorasFile (>512 KiB) must return [] without reading the file
+    fs.writeFileSync(path.join(zimageDir, 'oversized.json'), '[' + ' '.repeat(600 * 1024) + ']');
+    const pingHuge = await (await reqAs(alice, 'GET', '/api/relay/paint/ping?lorasFile=oversized.json')).json();
+    assert.deepEqual(pingHuge.loraChars, []);
+
+    // Traversal / invalid lorasFile must return [] with zero path leaks
+    const pingBad = await (await reqAs(alice, 'GET', '/api/relay/paint/ping?lorasFile=..%2Flor.json')).json();
+    assert.deepEqual(pingBad.loraChars, []);
+
+    // Remove Qwen snapshot -> falls back to Klein 4B (autoMaxRefs = 4)
+    fs.rmSync(path.join(hfCache, 'models--Qwen--Qwen-Image-2.1-Turbo'), { recursive: true, force: true });
+    const pingKlein = await (await reqAs(alice, 'GET', '/api/relay/paint/ping')).json();
+    assert.equal(pingKlein.autoSupportsRefs, true);
+    assert.equal(pingKlein.autoMaxRefs, 4);
+
+    // Remove Klein snapshot -> autoSupportsRefs = false, autoMaxRefs = 0
+    fs.rmSync(path.join(hfCache, 'models--black-forest-labs--FLUX.2-klein-4B'), { recursive: true, force: true });
+    const pingNone = await (await reqAs(alice, 'GET', '/api/relay/paint/ping')).json();
+    assert.equal(pingNone.autoSupportsRefs, false);
+    assert.equal(pingNone.autoMaxRefs, 0);
+
+    // 2C. Create a saved story for alice and bob
+    const saveStoryFor = async (acct, file) => {
+        const res = await reqAs(acct, 'POST', '/api/chats/save', {
+            avatar_url: 'Depart Narrator.png',
+            file_name: file,
+            chat: [
+                { chat_metadata: { integrity: `int-${acct.handle}-${file}`, depart: { title: file } } },
+                { is_user: false, mes: 'Mira checks the brass lantern on the pier.' },
+            ],
+        });
+        assert.equal(res.status, 200);
+    };
+    await saveStoryFor(alice, 'StudioStory');
+    await saveStoryFor(bob, 'BobStory');
+
+    const pollJob = async (acct, jobId) => {
+        for (let i = 0; i < 120; i++) {
+            const st = await (await reqAs(acct, 'GET', `/api/relay/paint/status?job=${encodeURIComponent(jobId)}`)).json();
+            if (st.phase === 'done' || st.phase === 'failed') return st;
+            await new Promise(r => setTimeout(r, 20));
+        }
+        throw new Error(`Paint job ${jobId} timed out`);
+    };
+
+    const aliceImgDir = path.join(dataRoot, 'alice', 'user', 'images');
+    const listAllFiles = (dir) => {
+        if (!fs.existsSync(dir)) return [];
+        const out = [];
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, ent.name);
+            if (ent.isDirectory()) out.push(...listAllFiles(full));
+            else out.push(full);
+        }
+        return out;
+    };
+
+    // 2D. Ephemeral 3-candidate batch writes ZERO disk files & verifies fallbackStd Auto ref preservation
+    const ephStart = await reqAs(alice, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'StudioStory',
+        character: 'Depart Narrator',
+        ephemeral: true,
+        standardModel: 'auto',
+        items: [
+            { id: 'cand-a', prompt: 'Chest-up portrait of Mira, warm cloak', seed: 11, width: 768, height: 1024, edit_mode: 'tweak', exclude_names: ['  Rook\x00\n  ', 'Rook'], pose_overrides: { 'Mira\t': 'neutral', Pipkin: 'ref_smiling', Bad: '../evil', EvilPath: 'path', OnlyFlag: 'ref_only', constructor: 'ref_smiling', toString: 'neutral' } },
+            { id: 'cand-b', prompt: 'Chest-up portrait of Mira, warm cloak', seed: 12, width: 768, height: 1024, edit_mode: 'bogus_mode' },
+            { id: 'cand-c', prompt: 'Chest-up portrait of Mira, warm cloak', seed: 13, width: 768, height: 1024, refs: false, edit_mode: 'tweak', exclude_names: ['Rook'], pose_overrides: { Mira: 'neutral' } },
+        ],
+    });
+    assert.equal(ephStart.status, 200);
+    const { job: job1 } = await ephStart.json();
+    const st1 = await pollJob(alice, job1);
+    assert.equal(st1.phase, 'done');
+    assert.equal(st1.results.length, 3);
+    for (const r of st1.results) {
+        assert.match(r.url, /^api\/relay\/paint\/staged\/[0-9a-f]{32}\.png$/);
+    }
+    assert.deepEqual(listAllFiles(aliceImgDir), [], 'ephemeral batch must write ZERO files to user/images');
+
+    // Verify cleanItems sanitization AND fallbackStd Auto ref preservation in captured stdin JSON
+    const captured1 = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim().split('\n')[0]);
+    assert.equal(captured1.model, byKind['z-image-turbo'].path, 'effectiveModel must prefer z-image-turbo from standard/ when default mflux-4bit is missing');
+    assert.equal(captured1.fallback_model?.kind, 'z-image-turbo');
+    assert.equal(captured1.fallback_model?.path, byKind['z-image-turbo'].path);
+    assert.equal(captured1.items[0].image_model, undefined, 'Auto item with refs=true must NEVER be stamped with fallbackStd image_model');
+    assert.equal(captured1.items[0].edit_mode, 'tweak');
+    assert.deepEqual(captured1.items[0].exclude_names, ['Rook']);
+    assert.deepEqual(captured1.items[0].pose_overrides, { mira: 'neutral', pipkin: 'ref_smiling' });
+    assert.equal(captured1.items[1].edit_mode, undefined, 'unrecognized edit_mode must be stripped');
+    assert.equal(captured1.items[2].edit_mode, undefined, 'edit_mode must be dropped when refs=false');
+    assert.equal(captured1.items[2].exclude_names, undefined, 'exclude_names must be dropped when refs=false');
+    assert.equal(captured1.items[2].pose_overrides, undefined, 'pose_overrides must be dropped when refs=false');
+    assert.equal(captured1.items[2].image_model, undefined, 'Auto items must NEVER be stamped with image_model in painter.mjs (painter.py uses fallback_model)');
+
+    const [urlA, urlB, urlC] = st1.results.map(r => r.url);
+
+    // 2E. GET /api/relay/paint/staged/:file security headers + cross-tenant 404 isolation
+    const getOwn = await reqAs(alice, 'GET', `/${urlB}`);
+    assert.equal(getOwn.status, 200);
+    assert.equal(getOwn.headers.get('content-type'), 'image/png');
+    assert.equal(getOwn.headers.get('cache-control'), 'no-store');
+    assert.equal(getOwn.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+    assert.equal(getOwn.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(getOwn.headers.get('referrer-policy'), 'no-referrer');
+    assert.deepEqual(Buffer.from(await getOwn.arrayBuffer()), tinyPng);
+
+    const getOther = await reqAs(bob, 'GET', `/${urlB}`);
+    assert.equal(getOther.status, 404, 'staged picture MUST be tenant-isolated (404 across accounts)');
+    const getBadExt = await reqAs(alice, 'GET', '/api/relay/paint/staged/0123456789abcdef0123456789abcdef.svg');
+    assert.equal(getBadExt.status, 404);
+
+    // 2F. In-RAM Tweak chaining resolves owning user's staged URL into ref_images; cross-tenant ref returns {}
+    const chainAlice = await reqAs(alice, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'StudioStory',
+        character: 'Depart Narrator',
+        ephemeral: true,
+        items: [{ id: 'chain-1', prompt: `Add round brass glasses [ref: Mira = ${urlA}]`, seed: 21, edit_mode: 'tweak' }],
+    });
+    assert.equal(chainAlice.status, 200);
+    const stChain = await pollJob(alice, (await chainAlice.json()).job);
+    assert.equal(stChain.phase, 'done');
+    const urlChained = stChain.results[0].url;
+    const capturedChain = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim().split('\n')[1]);
+    assert.equal(capturedChain.items[0].ref_images?.[urlA], tinyPng.toString('base64'), 'owning user staged URL must resolve directly from RAM for Tweak chaining');
+
+    const chainBob = await reqAs(bob, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'BobStory',
+        character: 'Depart Narrator',
+        ephemeral: true,
+        items: [{ id: 'bob-steal', prompt: `Copy ref [ref: Mira = ${urlA}]`, seed: 22, edit_mode: 'tweak' }],
+    });
+    assert.equal(chainBob.status, 200);
+    const stBobChain = await pollJob(bob, (await chainBob.json()).job);
+    const capturedBob = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim().split('\n')[2]);
+    assert.equal(capturedBob.items[0].ref_images, undefined, 'cross-tenant staged URL must NEVER resolve into another user ref_images');
+
+    // 2G. Fail-closed Try guards (409) & defense-in-depth disk-persist rejection
+    const tryEphHdr = await reqAs(alice, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'StudioStory',
+        ephemeral: true,
+        items: [{ id: 't1', prompt: 'Portrait of Mira' }],
+    }, { 'X-Depart-Try': '1' });
+    assert.equal(tryEphHdr.status, 409);
+
+    const tryCommitHdr = await reqAs(alice, 'POST', '/api/relay/paint/staged/commit', {
+        keepUrls: [urlB],
+        discardUrls: [urlA],
+    }, { 'X-Depart-Try': '1' });
+    assert.equal(tryCommitHdr.status, 409);
+    assert.deepEqual(listAllFiles(aliceImgDir), [], 'Try-blocked commit must write 0 files');
+
+    // Open an active Try and verify ephemeral:true against it returns 409
+    const tryCreate = await (await reqAs(alice, 'POST', '/api/relay/memory/create', {
+        avatar: 'Depart Narrator.png',
+        file: 'Depart Try aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        parent: 'StudioStory',
+        isolated: true,
+        protocol: 5,
+    })).json();
+    const tryEphActive = await reqAs(alice, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'Depart Try aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        tryId: tryCreate.id,
+        ephemeral: true,
+        items: [{ id: 't2', prompt: 'Portrait of Mira' }],
+    });
+    assert.equal(tryEphActive.status, 409);
+
+    // Defense-in-depth: story-files.mjs, card-share.mjs & memory.mjs reject staged URLs (including mixed-case & Try shared books!)
+    const mixedCaseStaged = urlB.replace('api/relay/paint/staged/', 'API/Relay/Paint/Staged/');
+    assert.equal(isTryArtifact({ serialized: JSON.stringify({ url: urlB }) }), true);
+    assert.equal(isTryArtifact({ serialized: JSON.stringify({ url: mixedCaseStaged }) }), true);
+    assert.equal(containsTryMarker({ entries: { 1: { depart_portrait: { url: urlB } } } }), true);
+    assert.equal(containsTryMarker({ entries: { 1: { depart_portrait: { url: mixedCaseStaged } } } }), true);
+    assert.equal(containsTryMarker({ [urlB]: true }), true);
+    const saveStagedChat = await reqAs(alice, 'POST', '/api/chats/save', {
+        avatar_url: 'Depart Narrator.png',
+        file_name: 'StagedLeakStory',
+        chat: [
+            { chat_metadata: { integrity: 'leak-1', depart: { portraits: { player: { url: mixedCaseStaged } } } } },
+            { is_user: false, mes: 'Leak check.' },
+        ],
+    });
+    assert.equal(saveStagedChat.status, 409, '/api/chats/save must reject mixed-case staged URLs');
+    const saveStagedBook = await reqAs(alice, 'POST', '/api/books/edit', {
+        name: 'StagedLeakBook',
+        data: { entries: { 1: { uid: 1, comment: 'Mira', depart_portrait: { url: urlB } } } },
+    });
+    assert.equal(saveStagedBook.status, 409, '/api/books/edit must reject staged URLs');
+
+    // Try shared-book Keep (`reviewCards` + `persist` replacements) must block staged URLs (including mixed-case)
+    const memStore = createMemoryStore();
+    const fakeTry = memStore.create('alice', { file: 'PersistGuardTry', avatar: 'Depart Narrator.png', isolated: true });
+    memStore.saveChat('alice', fakeTry, [
+        { chat_metadata: { depart: { tryId: fakeTry.id, forkOf: { temporary: true }, portraits: { player: { url: mixedCaseStaged } } } } },
+        { is_user: false, mes: 'Unkept staged ref.' },
+    ], true);
+    assert.throws(
+        () => persist(fakeTry, {
+            chatsDir: path.join(tmp, 'p-chats'),
+            worldsDir: path.join(tmp, 'p-worlds'),
+            imagesDir: path.join(tmp, 'p-images'),
+            userRoot: tmp,
+            sanitize: s => s,
+            isPathUnderParent: () => true,
+            title: 'Kept',
+        }),
+        /staged picture/i,
+    );
+    const sharedDir = path.join(tmp, 'shared-guard');
+    const sharedWorlds = path.join(sharedDir, 'worlds');
+    fs.mkdirSync(sharedWorlds, { recursive: true });
+    const sharedBookBase = { entries: { 1: { uid: 1, comment: 'Mira', content: 'Navigator.' } } };
+    fs.writeFileSync(path.join(sharedWorlds, 'SharedGuard.json'), JSON.stringify(sharedBookBase));
+    const sharedTry = memStore.create('alice', { file: 'SharedGuardTry', avatar: 'Depart Narrator.png', isolated: true });
+    memStore.saveChat('alice', sharedTry, [
+        { chat_metadata: { depart: { tryId: sharedTry.id, forkOf: { temporary: true } } } },
+        { is_user: false, mes: 'Clean story body.' },
+    ], true);
+    memStore.putBook('alice', sharedTry, 'SharedGuard', {
+        entries: { 1: { uid: 1, comment: 'Mira', content: 'Navigator.', depart_portrait: { url: mixedCaseStaged } } },
+    }, { shared: true, base: sharedBookBase });
+    const revOut = reviewCards(sharedTry, { root: sharedDir, worlds: sharedWorlds });
+    assert.equal(revOut.review.blocked, true, 'reviewCards must block shared-book edits containing staged URLs');
+    assert.throws(
+        () => persist(sharedTry, {
+            chatsDir: path.join(sharedDir, 'chats'),
+            worldsDir: sharedWorlds,
+            imagesDir: path.join(sharedDir, 'images'),
+            userRoot: sharedDir,
+            sanitize: s => s,
+            isPathUnderParent: () => true,
+            title: 'KeptShared',
+            replacements: [{ file: path.join(sharedWorlds, 'SharedGuard.json'), data: JSON.stringify({ url: mixedCaseStaged }), expected: 'x' }],
+        }),
+        /staged picture/i,
+    );
+
+    // 2H. POST /api/relay/paint/staged/commit persists ONLY keepUrls (0o600), zeroes & deletes keepUrls + discardUrls
+    const bobStealCommit = await reqAs(bob, 'POST', '/api/relay/paint/staged/commit', { keepUrls: [urlB] });
+    assert.equal(bobStealCommit.status, 404, 'another account must not commit alice staged pictures');
+
+    const commitRes = await reqAs(alice, 'POST', '/api/relay/paint/staged/commit', {
+        keepUrls: [urlB],
+        discardUrls: [urlA, urlC],
+    });
+    assert.equal(commitRes.status, 200);
+    const { committed } = await commitRes.json();
+    assert.ok(committed[urlB]?.startsWith('user/images/Depart Narrator/'));
+    const diskFiles = listAllFiles(aliceImgDir);
+    assert.equal(diskFiles.length, 1, 'ONLY keepUrls must be written to disk');
+    assert.deepEqual(fs.readFileSync(diskFiles[0]), tinyPng);
+    if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(diskFiles[0]).mode & 0o777, 0o600);
+    }
+    assert.equal((await reqAs(alice, 'GET', `/${urlA}`)).status, 404);
+    assert.equal((await reqAs(alice, 'GET', `/${urlB}`)).status, 404);
+    assert.equal((await reqAs(alice, 'GET', `/${urlC}`)).status, 404);
+
+    // 2I. POST /api/relay/paint/staged/discard removes & zeroes staged URLs
+    const discRes = await reqAs(alice, 'POST', '/api/relay/paint/staged/discard', { urls: [urlChained] });
+    assert.equal(discRes.status, 200);
+    assert.equal((await discRes.json()).discarded, 1);
+    assert.equal((await reqAs(alice, 'GET', `/${urlChained}`)).status, 404);
+    await reqAs(bob, 'POST', '/api/relay/paint/staged/discard', { urls: [stBobChain.results[0].url] });
+
+    // 2J. POST /api/relay/paint/cancel returns already-completed results
+    const cancelStart = await reqAs(alice, 'POST', '/api/relay/paint', {
+        avatar: 'Depart Narrator.png',
+        chat: 'StudioStory',
+        character: 'Depart Narrator',
+        ephemeral: true,
+        items: [
+            { id: 'fast-1', prompt: 'Mira smiling', seed: 31 },
+            { id: 'slow-2', prompt: 'Mira angry', seed: 32 },
+        ],
+    });
+    const { job: cancelJobId } = await cancelStart.json();
+    let seenFirst = false;
+    for (let i = 0; i < 80; i++) {
+        const st = await (await reqAs(alice, 'GET', `/api/relay/paint/status?job=${encodeURIComponent(cancelJobId)}`)).json();
+        if (st.results?.length >= 1) { seenFirst = true; break; }
+        await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(seenFirst, true);
+    const cancelRes = await (await reqAs(alice, 'POST', '/api/relay/paint/cancel', { job: cancelJobId })).json();
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.results.length, 1, 'paint/cancel must return already-completed results');
+    assert.equal(cancelRes.results[0].id, 'fast-1');
+
+    // 3. Direct stagedPictures RAM lifecycle: FIFO zero-fill eviction, maxBytes, idle TTL, onEvictUser, close
+    {
+        const uRouter = express.Router();
+        const evictReg = createEvictionRegistry();
+        let savedFn = null;
+        const mockCloseHooks = new Set();
+        const mockPainter = {
+            provider: 'mflux',
+            model: '',
+            problems: () => [],
+            resolveModel: () => null,
+            onEvictUser: () => {},
+            onClose: (fn) => mockCloseHooks.add(fn),
+            start: ({ save }) => { savedFn = save; return 'j1'; },
+            status: () => null,
+            cancel: () => false,
+            listModels: async () => ({ standard: [], nsfw: [] }),
+        };
+        const uCtl = registerPaintRoutes(uRouter, {
+            painter: mockPainter,
+            engine: null,
+            memory: createMemoryStore(),
+            userKey: (req) => req.user.profile.handle,
+            matchesTry: () => true,
+            staleTry: (r) => r.sendStatus(409),
+            eviction: evictReg,
+            stagedOptions: { maxItems: 2, maxBytes: 120, idleTtlMs: 1000 },
+        });
+        t.after(() => uCtl.clearAllStaged());
+
+        const makeBuf = (size, byte) => {
+            const b = Buffer.alloc(size, byte);
+            b[0] = 0xff; b[1] = 0xd8; b[2] = 0xff;
+            return b;
+        };
+        const storyDir = path.join(tmp, 'unit-user');
+        const storyFile = path.join(storyDir, 'chats', 'Depart Narrator', 'S.jsonl');
+        fs.mkdirSync(path.dirname(storyFile), { recursive: true });
+        fs.mkdirSync(path.join(storyDir, 'user', 'images'), { recursive: true });
+        fs.writeFileSync(storyFile, JSON.stringify({ chat_metadata: {} }) + '\n');
+
+        const putViaRoute = async (user, buf) => {
+            savedFn = null;
+            const layer = uRouter.stack.find(l => l.route?.path === '/paint' && l.route.methods.post);
+            await layer.route.stack[0].handle(
+                {
+                    user: { profile: { handle: user, role: 'admin' }, directories: { chats: path.join(storyDir, 'chats'), userImages: path.join(storyDir, 'user', 'images') } },
+                    headers: {},
+                    body: { avatar: 'Depart Narrator.png', chat: 'S', character: 'Depart', ephemeral: true, items: [{ id: 'x', prompt: 'Mira' }] },
+                },
+                { status: () => ({ json: () => {} }), sendStatus: () => {}, json: () => {} },
+            );
+            return savedFn('depart-1.jpg', buf);
+        };
+
+        const b1 = makeBuf(40, 0x11);
+        const b2 = makeBuf(40, 0x22);
+        const b3 = makeBuf(40, 0x33);
+        const b4 = makeBuf(90, 0x44);
+        await putViaRoute('alice', b1);
+        await putViaRoute('alice', b2);
+        assert.equal(uCtl.stagedPictures.get('alice')?.size, 2);
+        // Item 3 triggers FIFO eviction of b1 (maxItems = 2) with bytes.fill(0)
+        await putViaRoute('alice', b3);
+        assert.equal(uCtl.stagedPictures.get('alice')?.size, 2);
+        assert.equal(b1.every(v => v === 0), true, 'FIFO-evicted buffer must be zero-filled');
+        assert.equal(b2[10], 0x22);
+        // Item 4 (90B) triggers byte-cap eviction of b2 + b3 (40+40+90 > 120)
+        await putViaRoute('alice', b4);
+        assert.equal(b2.every(v => v === 0), true, 'byte-cap evicted buffer b2 must be zero-filled');
+        assert.equal(b3.every(v => v === 0), true, 'byte-cap evicted buffer b3 must be zero-filled');
+        assert.equal(uCtl.stagedPictures.get('alice')?.size, 1);
+
+        // Idle TTL reaping zeroes & removes expired entries
+        const reaped = uCtl.reapStaged(Date.now() + 2000);
+        assert.equal(reaped, 1);
+        assert.equal(b4.every(v => v === 0), true, 'TTL-expired buffer must be zero-filled');
+
+        // onEvictUser zeroes only evicted user; close zeroes all users
+        const ba = makeBuf(40, 0x55);
+        const bb = makeBuf(40, 0x66);
+        await putViaRoute('alice', ba);
+        await putViaRoute('bob', bb);
+        await evictReg.evictUser('alice');
+        assert.equal(ba.every(v => v === 0), true, 'evictUser must zero-fill evicted user staged buffers');
+        assert.equal(bb[10], 0x66, 'evictUser must leave other users untouched');
+        for (const fn of mockCloseHooks) fn();
+        assert.equal(bb.every(v => v === 0), true, 'painter close hook must zero-fill all staged buffers');
+        assert.equal(uCtl.stagedPictures.size, 0);
+    }
+
+    // 4. Python painter.py integration tests (moodWords, exclude_names, pose_overrides, edit_mode + loras bypass)
+    const pyCheck = spawnSync('python3', ['-c', `
+import importlib.util, json, os, sys, types
+try:
+    import PIL.Image  # noqa: F401
+except ImportError:
+    pil_mod = types.ModuleType('PIL')
+    img_mod = types.ModuleType('PIL.Image')
+    class _FakeImage:
+        def __init__(self, data): self.data = data
+        def load(self): pass
+    img_mod.open = lambda bio: _FakeImage(bio.read())
+    pil_mod.Image = img_mod
+    sys.modules['PIL'] = pil_mod
+    sys.modules['PIL.Image'] = img_mod
+spec = importlib.util.spec_from_file_location('painter', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mira_ref, mira_smile, mira_angry = sys.argv[2], sys.argv[3], sys.argv[4]
+rules = [
+    {
+        'name': 'Mira', 'trigger': 'mira_tok', 'path': sys.argv[5],
+        'ref': mira_ref, 'ref_smiling': mira_smile, 'ref_angry': mira_angry,
+        'addon_first': True, 'ref_always': True,
+    },
+]
+
+# 4A. _compile_pose_states consumes moodWords (OR-joined with preset + custom mood)
+prof = mod.compile_painter_profile({
+    'moodWords': [
+        {'key': 'ref_smiling', 'label': 'Smiling', 'matchPattern': r'\\b(?:chuffed|tickled pink)\\b'},
+        {'key': 'ref_sulky', 'label': 'Sulky', 'matchPattern': r'\\b(?:sulk|pout)(?:s|es|ed|ing)?\\b'},
+    ],
+})
+by_key = {p['alt_ref_key']: p for p in prof['poses']}
+assert 'ref_smiling' in by_key and 'ref_sulky' in by_key
+assert mod._pose_matches_text(by_key['ref_smiling'], 'Mira grinned warmly'), 'built-in preset words must still match'
+assert mod._pose_matches_text(by_key['ref_smiling'], 'Mira felt chuffed'), 'added moodWords must match'
+assert mod._pose_matches_text(by_key['ref_sulky'], 'Mira was pouting'), 'custom moodWords must match'
+
+# 4B. Auto-match via moodWords picks ref_smiling
+refs_smile = mod.klein_refs({'prompt': 'mira_tok, Mira felt chuffed at the pier.', 'refs': True}, rules, True, prof)
+assert len(refs_smile) == 1 and refs_smile[0]['ref'] == mira_smile
+
+# 4C. pose_overrides: "neutral" forces base ref even when prompt is grinning
+refs_neutral = mod.klein_refs({
+    'prompt': 'mira_tok, Mira grinned brightly by the lantern.',
+    'refs': True,
+    'pose_overrides': {'mira': 'neutral'},
+}, rules, True, prof)
+assert len(refs_neutral) == 1 and refs_neutral[0]['ref'] == mira_ref
+
+# 4D. pose_overrides: explicit altRefKey selects char_rule[altRefKey] even with empty profile & neutral text
+refs_angry = mod.klein_refs({
+    'prompt': 'mira_tok, Mira stands quietly.',
+    'refs': True,
+    'pose_overrides': {'mira': 'ref_angry'},
+}, rules, True, mod.compile_painter_profile({}))
+assert len(refs_angry) == 1 and refs_angry[0]['ref'] == mira_angry
+
+# 4D2. Security: pose_overrides & poseStates[].altRefKey MUST reject non-ref_* keys like "path" (safetensors hijack!)
+refs_hijack_ov = mod.klein_refs({
+    'prompt': 'mira_tok, Mira stands quietly.',
+    'refs': True,
+    'pose_overrides': {'mira': 'path'},
+}, rules, True, prof)
+assert len(refs_hijack_ov) == 1 and refs_hijack_ov[0]['ref'] == mira_ref
+hijack_prof = mod.compile_painter_profile({
+    'poseStates': [{'id': 'hijack', 'matchPattern': r'\\bquietly\\b', 'altRefKey': 'path'}],
+})
+refs_hijack_ps = mod.klein_refs({'prompt': 'mira_tok, Mira stands quietly.', 'refs': True}, rules, True, hijack_prof)
+assert len(refs_hijack_ps) == 1 and refs_hijack_ps[0]['ref'] == mira_ref
+
+# 4E. exclude_names drops Mira from loras.json AND tagged people
+item_excl = mod.prepare_item({
+    'prompt': 'Mira and Pipkin on the pier [ref: Pipkin = user/images/p.png]',
+    'refs': True,
+    'exclude_names': ['Mira'],
+    'ref_images': {'user/images/p.png': sys.argv[6]},
+}, rules, True, prof)
+assert all((r.get('name') or '').lower() != 'mira' for r in item_excl['_refs'])
+assert len(item_excl['_refs']) == 1 and item_excl['_refs'][0]['name'] == 'Pipkin'
+assert 'mira_tok' not in item_excl['_paint']
+
+# 4F. edit_mode bypasses loras.json shadowing (even when addon_first=True) and routes into klein_items
+raw_tweak = {
+    'id': 'tw-1',
+    'prompt': 'Add round brass glasses [ref: Mira = api/relay/paint/staged/0123456789abcdef0123456789abcdef.png]',
+    'refs': True,
+    'edit_mode': 'tweak',
+    'ref_images': {'api/relay/paint/staged/0123456789abcdef0123456789abcdef.png': sys.argv[6]},
+}
+item_tweak = mod.prepare_item(raw_tweak, rules, True, prof)
+assert len(item_tweak['_refs']) == 1 and item_tweak['_refs'][0].get('person') is True
+assert item_tweak['_loras'] == ()
+assert 'mira_tok' not in item_tweak['_paint']
+batches, klein_items, _ref_spec = mod.plan_batches({'model': sys.argv[2], 'items': [raw_tweak]}, rules, True, True, prof)
+assert len(batches) == 0 and len(klein_items) == 1 and klein_items[0]['id'] == 'tw-1'
+
+# 4G. Distinct klein_prompt templates for tweak / derive / pose (all omit line 704!)
+p_tweak = mod.klein_prompt(item_tweak['prompt'], item_tweak['_refs'], rules, prof, ref_tag_style='angle', edit_mode='tweak')
+assert '<image1>' in p_tweak
+assert 'keeping the exact same face, colouring, hair, outfit, pose, framing, lighting, and background from <image1>' in p_tweak
+assert 'show only how they look' not in p_tweak
+
+p_derive = mod.klein_prompt(
+    'Chest-up character portrait of Pipkin, silver fur and blue vest [ref: Mira = api/relay/paint/staged/0123456789abcdef0123456789abcdef.png]',
+    [{'name': 'Mira', 'person': True}], rules, prof, ref_tag_style='image', edit_mode='derive',
+)
+assert 'image 1' in p_derive
+assert 'while giving Pipkin their own distinct individual face, colouring, hair, and clothing' in p_derive
+assert 'the same face, colouring and build' not in p_derive
+assert 'show only how they look' not in p_derive
+
+# 4G2. derive target extraction must NEVER clobber target with source ref_name when source is mentioned in looks/request
+p_derive_mention = mod.klein_prompt(
+    "Chest-up character portrait of Mira, Pipkin's taller sister wearing a warmer cloak than Pipkin [ref: Pipkin = api/relay/paint/staged/0123456789abcdef0123456789abcdef.png]",
+    [{'name': 'Pipkin', 'person': True}], rules, prof, ref_tag_style='angle', edit_mode='derive',
+)
+assert 'while giving Mira their own distinct individual face' in p_derive_mention
+assert 'while giving Pipkin' not in p_derive_mention
+
+# 4G3. derive without "portrait of ..." falls back to subject_noun, never source ref_name
+p_derive_no_name = mod.klein_prompt(
+    'Small silver fox in a blue vest [ref: Pipkin = api/relay/paint/staged/0123456789abcdef0123456789abcdef.png]',
+    [{'name': 'Pipkin', 'person': True}], rules, prof, ref_tag_style='angle', edit_mode='derive',
+)
+assert 'while giving the character their own distinct individual face' in p_derive_no_name
+assert 'while giving Pipkin' not in p_derive_no_name
+
+# 4H. Trigger-only loras.json rule (no "name" field) still honors pose_overrides & moodWords
+trig_only_rules = [
+    {'trigger': 'Pipkin', 'path': sys.argv[5], 'ref': mira_ref, 'ref_angry': mira_angry, 'ref_smiling': mira_smile, 'ref_always': True},
+]
+refs_trig_ov = mod.klein_refs({
+    'prompt': 'Pipkin stands calmly by the lantern.',
+    'refs': True,
+    'pose_overrides': {'pipkin': 'ref_angry'},
+}, trig_only_rules, True, prof)
+assert len(refs_trig_ov) == 1 and refs_trig_ov[0]['ref'] == mira_angry
+refs_trig_mood = mod.klein_refs({
+    'prompt': 'Pipkin felt chuffed by the lantern.',
+    'refs': True,
+}, trig_only_rules, True, prof)
+assert len(refs_trig_mood) == 1 and refs_trig_mood[0]['ref'] == mira_smile
+
+# 4I. _auto_specs + plan_batches fallback_model preserves non-zimage kind on 0-ref Auto & supports local ref-capable fallback
+missing_model = os.path.join(os.path.dirname(mira_ref), 'does-not-exist-mflux-4bit')
+flux_fb = {'name': 'Flux-Schnell', 'kind': 'flux-schnell', 'path': '/tmp/flux-schnell', 'quantize': 4, 'steps': 4}
+fb_batches, fb_klein, _ = mod.plan_batches(
+    {'model': missing_model, 'fallback_model': flux_fb, 'items': [{'id': 'solo-1', 'prompt': 'A stone lighthouse', 'refs': True}]},
+    [], False, False, prof,
+)
+assert len(fb_klein) == 0 and len(fb_batches) == 1
+assert fb_batches[0]['spec']['kind'] == 'flux-schnell' and fb_batches[0]['spec']['path'] == '/tmp/flux-schnell'
+assert fb_batches[0]['loras'] == ()
+
+qwen_fb = {'name': 'Qwen-2.1-Turbo', 'kind': 'qwen-image-2.1-turbo', 'path': '/tmp/qwen21', 'quantize': 8, 'steps': 8}
+q_batches, q_klein, q_ref_spec = mod.plan_batches(
+    {'model': missing_model, 'fallback_model': qwen_fb, 'items': [
+        {'id': 'ref-1', 'prompt': 'Mira by the quay [ref: Mira = user/images/mira.png]', 'refs': True, 'ref_images': {'user/images/mira.png': sys.argv[6]}},
+    ]},
+    [], False, False, prof,
+)
+assert len(q_batches) == 0 and len(q_klein) == 1
+assert q_ref_spec['kind'] == 'qwen-image-2.1-turbo' and q_ref_spec['path'] == '/tmp/qwen21'
+
+p_pose = mod.klein_prompt(
+    'Chest-up character portrait of Mira, fierce angry expression [ref: Mira = user/images/mira.png]',
+    [{'name': 'Mira', 'person': True}], rules, prof, ref_tag_style='angle', edit_mode='pose',
+)
+assert '<image1>' in p_pose
+assert 'Mira has the exact same face, colouring, hair, species features, outfit, and art style as the character in <image1>' in p_pose
+assert 'changing only their facial expression and upper-body mood posture' in p_pose
+assert 'show only how they look' not in p_pose
+
+print('PY_OK')
+`,
+        path.join(rootDir, 'server', 'relay', 'painter.py'),
+        fakeMiraRef,
+        fakeMiraSmile,
+        fakeMiraAngry,
+        fakeLoraWeights,
+        tinyPng.toString('base64'),
+    ], { encoding: 'utf8' });
+    assert.equal(pyCheck.status, 0, `painter.py parity check failed: ${pyCheck.stderr || pyCheck.stdout}`);
+    assert.match(pyCheck.stdout, /PY_OK/);
+});

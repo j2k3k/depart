@@ -2,6 +2,7 @@
  * Stories (/api/chats/*), Characters (/api/characters/*), Settings (/api/settings/*),
  * Images (/api/images/delete), and Native Importer (/api/import/*).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -9,8 +10,10 @@ import {
     storyStamp, storySaved, checkStoryWrite, moveStory, StoryConflict,
 } from '../storage-core.mjs';
 import { createStoryCatalog } from '../story-catalog.mjs';
+import { safeMkdirSync } from '../platform.mjs';
 import {
-    isPathUnderParent, isRealPathUnderParent, safeFileName, atomicWriteFileSync, readPngCard, writePngCard,
+    isPathUnderParent, isRealPathUnderParent, isSafeRegularFileUnderSync,
+    safeFileName, atomicWriteFileSync, readPngCard, writePngCard,
 } from '../util.mjs';
 import {
     TRY_BOOK_RE, TRY_CHAT_RE, MEMORY_URL_RE,
@@ -19,7 +22,8 @@ import {
     readJsonlFile, serializeJsonl, containsTryMarker,
     isPlainObject, sendRouteError,
 } from '../story-files.mjs';
-import { tenantContext } from '../relay/tenant.mjs';
+import { TENANT_LIMITS, tenantContext } from '../relay/tenant.mjs';
+import { detectImageExtension } from '../relay/painter-http.mjs';
 
 const MAX_IMPORT_SUFFIX = 1000;
 
@@ -559,8 +563,59 @@ export function registerChatsRoutes(router, {
     });
 
     /* -------------------------------------------------------------- */
-    /* Images (/api/images/delete)                                    */
+    /* Images (/api/images/upload, /api/images/delete)                */
     /* -------------------------------------------------------------- */
+    const MAX_UPLOAD_B64_LEN = Math.ceil((TENANT_LIMITS.paintMaxRefBytes * 4) / 3) + 64;
+    const DATA_URL_PREFIX_RE = /^data:image\/(?:png|jpe?g|webp);base64,/i;
+
+    router.post('/images/upload', (req, res) => {
+        try {
+            const dirs = req.user.directories;
+            if (!dirs?.userImages) return res.status(400).json({ error: 'No image folder' });
+            const rawData = typeof req.body?.data === 'string' ? req.body.data.trim() : '';
+            if (!rawData) return res.status(400).json({ error: 'Missing image data' });
+            let b64 = rawData;
+            if (rawData.startsWith('data:')) {
+                if (!DATA_URL_PREFIX_RE.test(rawData)) {
+                    return res.status(400).json({ error: 'Unsupported image format (use PNG, JPEG, or WebP).' });
+                }
+                b64 = rawData.replace(DATA_URL_PREFIX_RE, '');
+            }
+            if (!b64 || b64.length > MAX_UPLOAD_B64_LEN || !/^[A-Za-z0-9+/=\s]+$/.test(b64)) {
+                return res.status(400).json({ error: 'Invalid or oversized image upload (max 12 MB).' });
+            }
+            const bytes = Buffer.from(b64, 'base64');
+            if (bytes.length < 12 || bytes.length > TENANT_LIMITS.paintMaxRefBytes) {
+                return res.status(400).json({ error: 'Invalid or oversized image upload (max 12 MB).' });
+            }
+            const ext = detectImageExtension(bytes);
+            if (!ext) {
+                return res.status(400).json({ error: 'Unsupported image format (use PNG, JPEG, or WebP).' });
+            }
+            const rawChar = String(req.body?.character || 'Depart').replace(/\.png$/i, '').trim();
+            const folder = safeFileName(rawChar).replace(/\.{2,}/g, '').replace(/^\.+/, '').trim() || 'Depart';
+            const dir = path.join(dirs.userImages, folder);
+            if (!isPathUnderParent(dirs.userImages, dir)) {
+                return res.status(400).json({ error: 'Invalid image folder' });
+            }
+            assertSafeExistingPath(dirs.userImages, dir, { expect: 'dir', label: 'image folder' });
+            safeMkdirSync(dir, { mode: 0o700 });
+            if (!isSafeRegularFileUnderSync(dirs.userImages, dir, { expect: 'dir' })) {
+                return res.status(400).json({ error: 'Invalid image folder' });
+            }
+            const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
+            const name = `depart-upload-${stamp}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+            const target = path.join(dir, name);
+            if (!isPathUnderParent(dirs.userImages, target)) {
+                return res.status(400).json({ error: 'Invalid image path' });
+            }
+            fs.writeFileSync(target, bytes, { flag: 'wx', mode: 0o600 });
+            return res.json({ ok: true, url: `user/images/${folder}/${name}` });
+        } catch (err) {
+            return sendRouteError(res, err, 'Could not upload image', 500);
+        }
+    });
+
     router.post('/images/delete', async (req, res) => {
         try {
             const dirs = req.user.directories;

@@ -68,6 +68,8 @@
 
 .dep-guide-count {
   font-size: 12px;
+  line-height: 1.4;
+  min-height: 1.4em;
   color: var(--dep-muted);
   white-space: nowrap;
 }
@@ -213,6 +215,10 @@
 .dep-guide-chapter {
   scroll-margin-top: calc(var(--guide-toolbar-h, 132px) + 16px);
   gap: 12px;
+}
+
+.dep-guide-chapter [id] {
+  scroll-margin-top: calc(var(--guide-toolbar-h, 132px) + 16px);
 }
 
 .dep-guide-chapter-head {

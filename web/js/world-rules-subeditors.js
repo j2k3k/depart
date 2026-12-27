@@ -5,6 +5,7 @@
  * A single schema drives BOTH HTML rendering and DOM->draft syncing + validation.
  */
 import { html, raw, setHtml } from './html.js';
+import { STANDARD_EXPRESSION_PRESETS, orderExpressionSlots, parseMoodWords, compileMoodWordsPattern } from '../../shared/lib/pictures.js';
 import {
     PERF_CUES, PERF_ROUTES, PAINTER_REGEX_LIMITS, slugify, clamp, isValidRegex, parseKnownMap,
     defaultSubtype, formatKnownMap, selectOptions, renderTraitGrid, readTraitGrid,
@@ -19,6 +20,15 @@ const GRID = {
 };
 const MFLUX = html`<span class="dep-chip dep-chip-xs">mflux only</span>`;
 const OVERVIEW = { kind: 'overview', archIdx: -1, subIdx: -1 };
+const MOOD_PRESET_HINTS = {
+    ref_smiling: 'built-in: smile, grin, laugh, happy…',
+    ref_angry: 'built-in: angry, furious, glare, scowl…',
+    ref_scared: 'built-in: worried, anxious, sad, nervous…',
+    ref_terrified: 'built-in: terrified, panic, sob, tears…',
+    ref_up: 'built-in: excited, eager, alert, curious…',
+};
+const MOOD_PRESET_BY_KEY = new Map(STANDARD_EXPRESSION_PRESETS.map(p => [p.key, p]));
+const ORDERED_MOOD_PRESETS = orderExpressionSlots(STANDARD_EXPRESSION_PRESETS);
 
 function uniqueName(prefix, usedSet, start = 1) {
     let n = start;
@@ -26,7 +36,7 @@ function uniqueName(prefix, usedSet, start = 1) {
     return `${prefix}${n}`;
 }
 
-export function renderField(s, val, ctx) {
+export function renderField(s, val, ctx, row = null) {
     if (s.kind === 'note') return html`<div class="dep-muted dep-text-2xs">${s.text}</div>`;
     if (s.kind === 'traits') return raw(renderTraitGrid(s.prefix, val, s.defaults || {}));
     const idA = s.id ? html` id="${s.id}"` : '';
@@ -34,6 +44,8 @@ export function renderField(s, val, ctx) {
     const forA = s.id ? html` for="${s.id}"` : '';
     const cls = s.mono ? 'dep-input dep-mono' : 'dep-input';
     const lbl = s.labelHtml ? raw(s.labelHtml) : s.label;
+    const ph = typeof s.ph === 'function' ? s.ph(row, ctx) : s.ph;
+    const isReadOnly = typeof s.readonly === 'function' ? s.readonly(row, ctx) : !!s.readonly;
 
     if (s.kind === 'checkbox') {
         return html`<label class="dep-toggle-row"><span>${lbl}</span><input${idA}${fA} type="checkbox"${val ? raw(' checked') : ''} /></label>`;
@@ -43,14 +55,15 @@ export function renderField(s, val, ctx) {
         const opts = typeof s.options === 'function' ? s.options(ctx, val) : (s.options || []);
         ctrl = html`<select${idA}${fA} class="dep-select">${raw(selectOptions(opts, val ?? '', s.empty || ''))}</select>`;
     } else if (s.kind === 'textarea') {
-        ctrl = html`<textarea${idA}${fA} class="${cls}" rows="${s.rows || 3}"${s.ph ? html` placeholder="${s.ph}"` : ''}>${val ?? ''}</textarea>`;
+        ctrl = html`<textarea${idA}${fA} class="${cls}" rows="${s.rows || 3}"${ph ? html` placeholder="${ph}"` : ''}${isReadOnly ? raw(' readonly') : ''}>${val ?? ''}</textarea>`;
     } else {
         const attrs = [
             s.kind === 'number' ? raw(' type="number"') : '',
             s.step !== undefined ? html` step="${s.step}"` : '',
             s.min !== undefined ? html` min="${s.min}"` : '',
             s.max !== undefined ? html` max="${s.max}"` : '',
-            s.ph ? html` placeholder="${s.ph}"` : '',
+            ph ? html` placeholder="${ph}"` : '',
+            isReadOnly ? raw(' readonly') : '',
         ];
         ctrl = html`<input${idA}${fA} class="${cls}"${attrs} value="${val ?? ''}" />`;
     }
@@ -61,8 +74,8 @@ export function renderField(s, val, ctx) {
 function renderBlocks(blocks, target, ctx) {
     return (blocks || []).map(b => {
         if (b.details) {
-            const open = typeof b.open === 'function' ? b.open(target, ctx) : !!b.open;
-            return html`<details class="dep-studio-box"${open ? raw(' open') : ''}>
+            const open = ctx._openDetails?.has(b.details) || (typeof b.open === 'function' ? b.open(target, ctx) : !!b.open);
+            return html`<details class="dep-studio-box" data-wr-details="${b.details}"${open ? raw(' open') : ''}>
                 <summary>${b.details}</summary>
                 <div class="dep-studio-inner">${b.help && html`<div class="dep-muted">${b.help}</div>`}${renderBlocks(b.fields, target, ctx)}</div>
             </details>`;
@@ -114,26 +127,41 @@ function syncFields(bodyRef, blocks, target, ctx, { lenient = false } = {}) {
 }
 
 function renderList(spec, rows, ctx) {
-    const del = (i) => html`<button type="button" class="dep-chip dep-chip-danger" ${raw(spec.delAttr)}="${i}">&times;</button>`;
-    const renderRow = (r, i) => spec.inline
-        ? html`<div class="${GRID[spec.inline]}" ${raw(spec.rowAttr)}="${i}">${spec.fields.map(f => renderField(f, r[f.f], ctx))}${del(i)}</div>`
-        : html`<div class="dep-card dep-card-compact dep-mt-sm" ${raw(spec.rowAttr)}="${i}">
-            ${spec.layout.map((ln, li) => li === 0
-                ? html`<div class="${GRID[ln.grid || '1-auto']}">${ln.row.map(f => renderField(f, r[f.f], ctx))}${del(i)}</div>`
-                : (ln.row
-                    ? html`<div class="${GRID[ln.grid] || ''}">${ln.row.map(f => renderField(f, r[f.f], ctx))}</div>`
-                    : renderField(ln, r[ln.f], ctx)))}
-        </div>`;
-    return html`<div class="dep-card dep-card-compact">
-        <div class="dep-card-row"><strong>${spec.title} (${rows.length})${spec.badge ? MFLUX : ''}</strong><button id="${spec.addId}" type="button" class="dep-chip dep-chip-accent">${spec.addLabel}</button></div>
+    const del = (i, r) => (spec.canDelete && !spec.canDelete(r, i)
+        ? ''
+        : html`<button type="button" class="dep-chip dep-chip-danger" ${raw(spec.delAttr)}="${i}"${spec.delTitle ? html` title="${spec.delTitle(r, i)}" aria-label="${spec.delTitle(r, i)}"` : ''}>&times;</button>`);
+    const renderRow = (r, i) => {
+        const extra = spec.rowExtraAttrs ? spec.rowExtraAttrs(r, i) : '';
+        return spec.inline
+            ? html`<div class="${GRID[spec.inline]}" ${raw(spec.rowAttr)}="${i}"${extra}>${spec.fields.map(f => renderField(f, r[f.f], ctx, r))}${del(i, r)}</div>`
+            : html`<div class="dep-card dep-card-compact dep-mt-sm" ${raw(spec.rowAttr)}="${i}"${extra}>
+                ${spec.layout.map((ln, li) => li === 0
+                    ? html`<div class="${GRID[ln.grid || '1-auto']}">${ln.row.map(f => renderField(f, r[f.f], ctx, r))}${del(i, r)}</div>`
+                    : (ln.row
+                        ? html`<div class="${GRID[ln.grid] || ''}">${ln.row.map(f => renderField(f, r[f.f], ctx, r))}</div>`
+                        : renderField(ln, r[ln.f], ctx, r)))}
+            </div>`;
+    };
+    const titleText = spec.hideCount ? spec.title : `${spec.title} (${rows.length})`;
+    const card = html`<div class="dep-card dep-card-compact">
+        <div class="dep-card-row"><strong>${titleText}${spec.badge ? MFLUX : ''}</strong><button id="${spec.addId}" type="button" class="dep-chip dep-chip-accent">${spec.addLabel}</button></div>
         ${spec.help && html`<div class="dep-muted">${raw(spec.help)}</div>`}
         ${rows.map(renderRow)}
     </div>`;
+    if (!spec.details) return card;
+    const open = ctx._openDetails?.has(spec.key) || (typeof spec.open === 'function' ? spec.open(rows, ctx) : !!spec.open);
+    return html`<details class="dep-studio-box" data-wr-details="${spec.key}"${open ? raw(' open') : ''}>
+        <summary>${spec.details}</summary>
+        <div class="dep-studio-inner">${card}</div>
+    </details>`;
 }
 
 function readList(bodyRef, spec) {
     const cols = spec.inline ? spec.fields : spec.layout.flatMap(l => l.row || [l]);
-    return [...bodyRef.querySelectorAll(`[${spec.rowAttr}]`)].map(el => Object.fromEntries(cols.map(f => [f.f, readEl(el, f) ?? ''])));
+    return [...bodyRef.querySelectorAll(`[${spec.rowAttr}]`)].map(el => ({
+        ...(spec.readExtra ? spec.readExtra(el) : {}),
+        ...Object.fromEntries(cols.map(f => [f.f, readEl(el, f) ?? ''])),
+    }));
 }
 
 function makeSubeditor(schema) {
@@ -146,7 +174,9 @@ function makeSubeditor(schema) {
         for (const list of schema.lists || []) {
             let rows = readList(ctx.bodyRef, list);
             if (skipListKey === list.key && skipRowIndex >= 0 && skipRowIndex < rows.length) {
-                rows = rows.filter((_, i) => i !== skipRowIndex);
+                rows = list.onDeleteRow
+                    ? list.onDeleteRow(rows, skipRowIndex)
+                    : rows.filter((_, i) => i !== skipRowIndex);
             }
             if (list.sync(ctx, rows, target, { reason, lenient }) === false && !lenient) return false;
         }
@@ -160,6 +190,11 @@ function makeSubeditor(schema) {
         render(ctx) {
             const target = schema.target(ctx);
             if (!target) { ctx.setView(OVERVIEW); ctx.render(); return; }
+            const prevOpen = new Set();
+            ctx.bodyRef?.querySelectorAll?.('details[data-wr-details]')?.forEach(d => {
+                if (d.open) prevOpen.add(d.getAttribute('data-wr-details'));
+            });
+            ctx._openDetails = prevOpen;
             const rowsByKey = Object.fromEntries((schema.lists || []).map(l => [l.key, l.rows(ctx, target)]));
             setHtml(ctx.bodyRef, html`
                 <div class="dep-card-row">
@@ -527,6 +562,132 @@ const SCHEMAS = {
             ] },
         ],
         lists: [
+            {
+                key: 'moodWords',
+                title: 'Mood words',
+                hideCount: true,
+                help: 'Words in the scene that switch a character’s expression portrait. Built-in words always work. <a class="dep-inline-link" href="/guide#mood-words" target="_blank" rel="noopener">Learn more</a>',
+                addId: 'btnWrAddMood',
+                addLabel: '+ Add mood',
+                rowAttr: 'data-wr-mood-row',
+                delAttr: 'data-wr-del-mood',
+                rowExtraAttrs: r => html` data-mood-key="${r.key || ''}" data-mood-preset="${r.isPreset ? '1' : '0'}"`,
+                readExtra: el => ({
+                    key: el.getAttribute?.('data-mood-key') || '',
+                    isPreset: el.getAttribute?.('data-mood-preset') === '1',
+                }),
+                canDelete: r => !r.isPreset || Boolean(String(r.words || '').trim()),
+                delTitle: r => (r.isPreset ? `Clear extra words for ${r.label}` : `Remove ${r.label || 'custom mood'}`),
+                layout: [
+                    { grid: '1-auto', row: [{ f: 'label', label: 'Mood', readonly: r => !!r?.isPreset, ph: 'e.g. Sulky' }] },
+                    { f: 'words', label: 'Words that trigger it', ph: r => (r?.isPreset ? (MOOD_PRESET_HINTS[r.key] || 'extra words, comma-separated') : 'e.g. pout, sulk, huff') },
+                ],
+                rows: (_ctx, p) => {
+                    const saved = Array.isArray(p.moodWords) ? p.moodWords : [];
+                    const formatWords = (w) => (Array.isArray(w) ? w.join(', ') : String(w || ''));
+                    const savedByKey = new Map(saved.filter(x => x && typeof x.key === 'string').map(x => [x.key, x]));
+                    const presetRows = ORDERED_MOOD_PRESETS.map(pr => ({
+                        key: pr.key,
+                        label: pr.label,
+                        words: formatWords(savedByKey.get(pr.key)?.words),
+                        isPreset: true,
+                    }));
+                    const customRows = saved
+                        .filter(item => item && !MOOD_PRESET_BY_KEY.has(item.key))
+                        .map(item => ({
+                            key: item.key || '',
+                            label: item.label || '',
+                            words: formatWords(item.words),
+                            isPreset: false,
+                        }));
+                    return [...presetRows, ...customRows];
+                },
+                add: (ctx, p) => {
+                    const list = (p.moodWords ||= []);
+                    if (list.length >= 16) {
+                        ctx.toast('You can add up to 16 mood word entries.', 'info');
+                        return;
+                    }
+                    list.push({ key: '', label: '', words: [] });
+                },
+                onDeleteRow: (rows, idx) => (rows[idx]?.isPreset
+                    ? rows.map((r, i) => (i === idx ? { ...r, words: '' } : r))
+                    : rows.filter((_, i) => i !== idx)),
+                del: (_ctx, i, rows, p) => {
+                    const row = rows?.[i];
+                    if (!row || !Array.isArray(p.moodWords)) return;
+                    p.moodWords = p.moodWords.filter(item => item?.key !== row.key);
+                    if (!p.moodWords.length) delete p.moodWords;
+                },
+                sync: (ctx, rows, p, { reason = 'submit', lenient = false } = {}) => {
+                    const out = [];
+                    const seen = new Set();
+                    for (const r of rows) {
+                        const preset = r.isPreset ? MOOD_PRESET_BY_KEY.get(r.key) : null;
+                        const rawWords = String(r.words || '').trim();
+                        if (preset) {
+                            if (!rawWords) continue;
+                            const words = parseMoodWords(rawWords, { maxWords: 24, maxWordLen: 40 });
+                            if (lenient) {
+                                out.push({ key: preset.key, label: preset.label, words: words.length ? words : [rawWords] });
+                                continue;
+                            }
+                            if (!words.length) {
+                                ctx.toast(`Enter valid words (2+ letters or digits) for "${preset.label}".`, 'info');
+                                return false;
+                            }
+                            const matchPattern = compileMoodWordsPattern(words, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern });
+                            if (!matchPattern || !isValidRegex(matchPattern, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern, flags: 'i' })) {
+                                ctx.toast(`Could not compile mood words for "${preset.label}".`, 'error');
+                                return false;
+                            }
+                            seen.add(preset.key);
+                            out.push({ key: preset.key, label: preset.label, words, matchPattern });
+                            continue;
+                        }
+                        const label = String(r.label || '').trim().slice(0, 48);
+                        const words = parseMoodWords(rawWords, { maxWords: 24, maxWordLen: 40 });
+                        if (lenient) {
+                            out.push({
+                                key: r.key || (label ? `ref_${slugify(label, 'mood').slice(0, 40)}` : ''),
+                                label,
+                                words: words.length ? words : (rawWords ? [rawWords] : []),
+                            });
+                            continue;
+                        }
+                        if (!label && !rawWords) {
+                            if (reason === 'add') {
+                                ctx.toast('Fill in or remove the blank mood before adding another.', 'info');
+                                return false;
+                            }
+                            continue;
+                        }
+                        if (!label) {
+                            ctx.toast('Enter a mood name for each custom mood.', 'info');
+                            return false;
+                        }
+                        if (!words.length) {
+                            ctx.toast(`Enter at least one trigger word (2+ letters or digits) for "${label}".`, 'info');
+                            return false;
+                        }
+                        const slug = slugify(label, 'mood').slice(0, 40);
+                        const key = `ref_${slug}`;
+                        if (MOOD_PRESET_BY_KEY.has(key) || seen.has(key)) {
+                            ctx.toast(`Mood "${label}" already exists — add words to that row instead.`, 'error');
+                            return false;
+                        }
+                        const matchPattern = compileMoodWordsPattern(words, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern });
+                        if (!matchPattern || !isValidRegex(matchPattern, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern, flags: 'i' })) {
+                            ctx.toast(`Could not compile mood words for "${label}".`, 'error');
+                            return false;
+                        }
+                        seen.add(key);
+                        out.push({ key, label, words, matchPattern });
+                    }
+                    if (out.length > 16) out.length = 16;
+                    if (out.length) p.moodWords = out; else delete p.moodWords;
+                },
+            },
             arrayList({
                 key: 'detailTriggers', title: 'Visual Detail Triggers', help: 'When scene text matches a regex, inject a visual detail hint into the image prompt.',
                 addId: 'btnWrAddTrig', addLabel: '+ Add trigger', rowAttr: 'data-wr-trig-row', delAttr: 'data-wr-del-trig',
@@ -576,69 +737,77 @@ const SCHEMAS = {
                     return { pattern: r.pattern, ...(r.contextPattern ? { contextPattern: r.contextPattern } : {}), replacement: r.replacement };
                 },
             }),
-            arrayList({
-                key: 'poseStates', title: 'Pose States & Edit Passes', badge: 1, help: 'Alternate references and post-paint FLUX edit passes triggered by prompt phrases.',
-                addId: 'btnWrAddPose', addLabel: '+ Add pose', rowAttr: 'data-wr-pose-row', delAttr: 'data-wr-del-pose',
-                layout: [
-                    { grid: '2-auto', row: [{ f: 'id', mono: 1, label: 'Pose ID' }, { f: 'altRefKey', mono: 1, label: 'Alt ref key', ph: 'e.g. ref_scared' }] },
-                    { f: 'trigger', label: 'Trigger phrase' },
-                    { f: 'stripPattern', mono: 1, label: 'Strip regex (optional)' },
-                    { grid: 2, row: [{ f: 'refLineSingle', label: 'Ref line (single)' }, { f: 'refLinePlural', label: 'Ref line (plural)' }] },
-                    { grid: '1-74', row: [{ f: 'editPrompt', kind: 'textarea', rows: 2, label: 'Edit prompt (supports {who})' }, { f: 'editRepeats', kind: 'number', mono: 1, min: '1', max: '4', label: 'Repeats' }] },
-                ],
-                mapRow: ps => ({ ...ps, editRepeats: ps.editRepeats || 1 }),
-                emptyItem: list => {
-                    const used = new Set((list || []).map(x => String(x?.id || '')));
-                    return { id: uniqueName('pose-', used, 1), trigger: '', editPrompt: '', editRepeats: 1 };
-                },
-                toDraftRow: (r, p) => {
-                    const id = slugify(r.id, '') || r.id || '';
-                    const existing = (p.poseStates || []).find(x => x.id === id);
-                    return {
-                        ...(existing?.skipIfAllCharField ? { skipIfAllCharField: existing.skipIfAllCharField } : {}),
-                        id: r.id,
-                        altRefKey: r.altRefKey,
-                        trigger: r.trigger,
-                        stripPattern: r.stripPattern,
-                        refLineSingle: r.refLineSingle,
-                        refLinePlural: r.refLinePlural,
-                        editPrompt: r.editPrompt,
-                        editRepeats: Math.max(1, Math.min(4, Number(r.editRepeats) || 1)),
-                    };
-                },
-                buildItem: (r, ctx, p, { reason, seen }) => {
-                    const id = slugify(r.id, '');
-                    const hasAnyExtra = Boolean(r.stripPattern || r.altRefKey || r.refLineSingle || r.refLinePlural || r.editPrompt);
-                    if (!id && !r.trigger && !hasAnyExtra) {
-                        if (reason === 'add') {
-                            ctx.toast('Fill in or remove the blank pose state before adding another.', 'info');
+            {
+                ...arrayList({
+                    key: 'poseStates', title: 'Pose States & Edit Passes', badge: 1, help: 'Alternate references and post-paint FLUX edit passes triggered by prompt phrases.',
+                    addId: 'btnWrAddPose', addLabel: '+ Add pose', rowAttr: 'data-wr-pose-row', delAttr: 'data-wr-del-pose',
+                    layout: [
+                        { grid: '2-auto', row: [{ f: 'id', mono: 1, label: 'Pose ID' }, { f: 'altRefKey', mono: 1, label: 'Alt ref key', ph: 'e.g. ref_scared' }] },
+                        { f: 'trigger', label: 'Trigger phrase (optional if match regex set)' },
+                        { f: 'matchPattern', mono: 1, label: 'Per-character match regex (optional)', ph: 'e.g. \\b(?:smil|grin)\\w*\\b' },
+                        { f: 'stripPattern', mono: 1, label: 'Strip regex (optional)' },
+                        { grid: 2, row: [{ f: 'refLineSingle', label: 'Ref line (single, supports {name})' }, { f: 'refLinePlural', label: 'Ref line (plural)' }] },
+                        { grid: '1-74', row: [{ f: 'editPrompt', kind: 'textarea', rows: 2, label: 'Edit prompt (supports {who})' }, { f: 'editRepeats', kind: 'number', mono: 1, min: '1', max: '4', label: 'Repeats' }] },
+                    ],
+                    mapRow: ps => ({ ...ps, editRepeats: ps.editRepeats || 1 }),
+                    emptyItem: list => {
+                        const used = new Set((list || []).map(x => String(x?.id || '')));
+                        return { id: uniqueName('pose-', used, 1), trigger: '', matchPattern: '', editPrompt: '', editRepeats: 1 };
+                    },
+                    toDraftRow: (r, p) => {
+                        const id = slugify(r.id, '') || r.id || '';
+                        const existing = (p.poseStates || []).find(x => x.id === id);
+                        return {
+                            ...(existing?.skipIfAllCharField ? { skipIfAllCharField: existing.skipIfAllCharField } : {}),
+                            id: r.id,
+                            altRefKey: r.altRefKey,
+                            trigger: r.trigger,
+                            matchPattern: r.matchPattern,
+                            stripPattern: r.stripPattern,
+                            refLineSingle: r.refLineSingle,
+                            refLinePlural: r.refLinePlural,
+                            editPrompt: r.editPrompt,
+                            editRepeats: Math.max(1, Math.min(4, Number(r.editRepeats) || 1)),
+                        };
+                    },
+                    buildItem: (r, ctx, p, { reason, seen }) => {
+                        const id = slugify(r.id, '');
+                        const hasAnyExtra = Boolean(r.matchPattern || r.stripPattern || r.altRefKey || r.refLineSingle || r.refLinePlural || r.editPrompt);
+                        if (!id && !r.trigger && !hasAnyExtra) {
+                            if (reason === 'add') {
+                                ctx.toast('Fill in or remove the blank pose state before adding another.', 'info');
+                                return false;
+                            }
+                            return null;
+                        }
+                        if (!id || (!r.trigger && !r.matchPattern)) {
+                            ctx.toast('Each pose state needs a Pose ID and either a trigger phrase or per-character match regex.', 'info');
                             return false;
                         }
-                        return null;
-                    }
-                    if (!id || !r.trigger) {
-                        ctx.toast('Each pose state needs both a Pose ID and a trigger phrase.', 'info');
-                        return false;
-                    }
-                    if (seen.has(id)) {
-                        ctx.toast(`Duplicate Pose ID "${id}".`, 'error');
-                        return false;
-                    }
-                    seen.add(id);
-                    if (r.stripPattern && !isValidRegex(r.stripPattern, { maxLen: PAINTER_REGEX_LIMITS.poseStripPattern, flags: 'i' })) { ctx.toast(`Invalid pose stripPattern on "${id}"`, 'error'); return false; }
-                    const existing = (p.poseStates || []).find(x => x.id === id);
-                    const editRepeats = Math.max(1, Math.min(4, Number(r.editRepeats) || 1));
-                    return {
-                        ...(existing?.skipIfAllCharField ? { skipIfAllCharField: existing.skipIfAllCharField } : {}),
-                        id, trigger: r.trigger,
-                        ...(r.stripPattern ? { stripPattern: r.stripPattern } : {}),
-                        ...(r.altRefKey ? { altRefKey: r.altRefKey } : {}),
-                        ...(r.refLineSingle ? { refLineSingle: r.refLineSingle } : {}),
-                        ...(r.refLinePlural ? { refLinePlural: r.refLinePlural } : {}),
-                        ...(r.editPrompt ? { editPrompt: r.editPrompt, editRepeats } : {}),
-                    };
-                },
-            }),
+                        if (seen.has(id)) {
+                            ctx.toast(`Duplicate Pose ID "${id}".`, 'error');
+                            return false;
+                        }
+                        seen.add(id);
+                        if (r.matchPattern && !isValidRegex(r.matchPattern, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern, flags: 'i' })) { ctx.toast(`Invalid pose matchPattern on "${id}"`, 'error'); return false; }
+                        if (r.stripPattern && !isValidRegex(r.stripPattern, { maxLen: PAINTER_REGEX_LIMITS.poseStripPattern, flags: 'i' })) { ctx.toast(`Invalid pose stripPattern on "${id}"`, 'error'); return false; }
+                        const existing = (p.poseStates || []).find(x => x.id === id);
+                        const editRepeats = Math.max(1, Math.min(4, Number(r.editRepeats) || 1));
+                        return {
+                            ...(existing?.skipIfAllCharField ? { skipIfAllCharField: existing.skipIfAllCharField } : {}),
+                            id,
+                            ...(r.trigger ? { trigger: r.trigger } : {}),
+                            ...(r.matchPattern ? { matchPattern: r.matchPattern } : {}),
+                            ...(r.stripPattern ? { stripPattern: r.stripPattern } : {}),
+                            ...(r.altRefKey ? { altRefKey: r.altRefKey } : {}),
+                            ...(r.refLineSingle ? { refLineSingle: r.refLineSingle } : {}),
+                            ...(r.refLinePlural ? { refLinePlural: r.refLinePlural } : {}),
+                            ...(r.editPrompt ? { editPrompt: r.editPrompt, editRepeats } : {}),
+                        };
+                    },
+                }),
+                details: 'Advanced: pose states & regex',
+            },
         ],
         tailFields: [{
             details: 'Advanced Scene Patterns',

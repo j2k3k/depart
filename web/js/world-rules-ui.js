@@ -8,7 +8,7 @@
  *  - Inside a Try, "Save to story" writes strictly to ephemeral Try metadata; "Save as pack"
  *    is disabled so nothing from a Try can ever touch disk.
  */
-import { CARD_EXTRA_FIELDS } from '../../shared/lib/cards.js';
+import { CARD_EXTRA_FIELDS, sanitizeCardCastFields } from '../../shared/lib/cards.js';
 import { VOICE_TRAITS as TRAITS } from '../../shared/lib/voice-traits.js';
 import { html, raw, setHtml } from './html.js';
 import { transactMeta } from './persistence.js';
@@ -222,7 +222,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
             </div></div>
 
             <div class="dep-card dep-card-compact"><div class="dep-card-row">
-                <div><strong>Painter Rules</strong><div class="dep-muted">${paint.lorasFile ? `LoRAs: ${paint.lorasFile} · ` : ''}${plural((paint.detailTriggers || []).length, 'detail trigger')} · ${plural((paint.promptRewrites || []).length, 'rewrite')} · ${plural((paint.poseStates || []).length, 'pose state')}</div></div>
+                <div><strong>Painter Rules</strong><div class="dep-muted">${paint.lorasFile ? `LoRAs: ${paint.lorasFile} · ` : ''}${(paint.moodWords || []).length ? `${plural(paint.moodWords.length, 'mood')} · ` : ''}${plural((paint.detailTriggers || []).length, 'detail trigger')} · ${plural((paint.promptRewrites || []).length, 'rewrite')} · ${plural((paint.poseStates || []).length, 'pose state')}</div></div>
                 <button id="btnWrEditPainter" type="button" class="dep-chip dep-chip-accent">Edit</button>
             </div></div>
 
@@ -327,6 +327,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
                 if (seen.has(String(e.comment).toLowerCase())) continue;
                 const card = { comment: e.comment, depart_type: e.depart_type || 'character', key: Array.isArray(e.key) ? e.key.slice() : [e.comment], content: e.content || '', constant: Boolean(e.constant) };
                 for (const f of CARD_EXTRA_FIELDS) if (f !== 'depart_hidden' && e[f]) card[f] = e[f];
+                Object.assign(card, sanitizeCardCastFields(e));
                 draft.starterCards.push(card);
                 added++;
             }

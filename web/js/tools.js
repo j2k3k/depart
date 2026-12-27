@@ -76,15 +76,25 @@ export function createTools({
         aiRulesDraft: null,  // unsaved Narrator Rules textarea preserved across AI tab chip rerenders
         focusVoiceEditor: false,
         focusRecentVoices: false,
+        cardExprOpen: false,
+        cardExprSel: '',
+        showScaleNote: false,
         redrawCardsList: null,
     };
 
     function clearCardEdit() {
+        const prevBook = state.editingCardBook;
+        const prevUid = state.editingCardUid;
+        bodyEl?.querySelectorAll?.('.dep-contact-tile.is-new img').forEach(img => img.removeAttribute('src'));
         state.editingCardUid = null;
         state.editingCardBook = '';
         state.editingDraft = null;
         state.draftNewEntry = null;
         state.aiDraftState = null;
+        state.cardExprOpen = false;
+        state.cardExprSel = '';
+        state.showScaleNote = false;
+        if (prevUid !== null) painter?.discardStagedForCard?.(prevBook, prevUid);
     }
 
     const ctx = {

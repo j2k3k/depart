@@ -697,7 +697,7 @@ export function createTurnRunner({
         }
     }
 
-    async function submitPlayerTurn({ mode, text, tone = '', exchange = '' }) {
+    async function submitPlayerTurn({ mode, text, tone = '', exchange = '', seeOverrides = null }) {
         const { session } = store.state;
         if (store.state.generating.submitting || store.state.generating.active || !session.avatar || !session.file) return;
         const { turnWork, continueBuf, painter, renderer } = deps();
@@ -708,7 +708,11 @@ export function createTurnRunner({
             let targetIdx = msgs.length - 1;
             while (targetIdx >= 0 && msgs[targetIdx]?.is_user) targetIdx--;
             if (targetIdx < 0) targetIdx = msgs.length - 1;
-            await painter.paintPassage(targetIdx, { seeText: text, mature: !!store.activeSettings().seeNsfw });
+            await painter.paintPassage(targetIdx, {
+                seeText: text,
+                mature: !!store.activeSettings().seeNsfw,
+                ...(seeOverrides ? { seeOverrides } : {}),
+            });
             return;
         }
 

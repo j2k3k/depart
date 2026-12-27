@@ -15,6 +15,7 @@ export function renderPlotTab(ctx) {
     const meta = store.getMeta();
     const cm = header.chat_metadata;
     const playerPort = painter?.getPlayerPortrait?.();
+    const playerPortUrl = normalizeImageUrl(playerPort?.url);
     const safeRerender = () => {
         if (store.isCurrent(gen) && store.state.ui.toolsOpen && store.state.ui.toolsTab === 'plot') {
             renderPlotTab(ctx);
@@ -117,13 +118,18 @@ export function renderPlotTab(ctx) {
                 <div class="dep-card dep-card-compact">
                     <div class="dep-card-row">
                         <div class="dep-row-media">
-                            ${playerPort?.url ? `<img id="playerPortraitImg" class="dep-portrait-thumb dep-clickable" src="${escapeHtml(normalizeImageUrl(playerPort.url))}" alt="Player portrait" />` : ''}
+                            ${playerPortUrl ? `<img id="playerPortraitImg" class="dep-portrait-thumb dep-clickable" src="${escapeHtml(playerPortUrl)}" alt="Player portrait" />` : ''}
                             <div class="dep-minw-0">
                                 <strong>Your appearance &amp; portrait</strong>
                                 <div class="dep-muted">Used in scene painting &amp; reference tags</div>
                             </div>
                         </div>
-                        <button id="btnPaintPlayerPortrait" type="button" class="dep-chip dep-chip-accent" data-paint-action="player-portrait" data-idle-label="${playerPort?.url ? 'Repaint' : 'Paint'}"${store.state.painting ? ' data-busy="1"' : ''} ${store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : (playerPort?.url ? 'Repaint' : 'Paint')}</button>
+                        <div class="dep-row-wrap">
+                            <button id="btnPaintPlayerPortrait" type="button" class="dep-chip dep-chip-accent" data-paint-action="player-portrait" data-idle-label="${playerPort?.url ? 'Repaint' : 'Paint'}"${store.state.painting ? ' data-busy="1"' : ''} ${store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : (playerPort?.url ? 'Repaint' : 'Paint')}</button>
+                            <button id="btnUploadPlayerPortrait" type="button" class="dep-chip" ${store.state.session.tryId ? 'disabled title="Exit Try to upload saved portrait photos"' : ''}>Upload</button>
+                            ${playerPort?.url ? '<button id="btnRemovePlayerPortrait" type="button" class="dep-chip dep-chip-danger">Remove</button>' : ''}
+                            <input id="playerPortraitFile" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                        </div>
                     </div>
                     <textarea id="plotPlayerLooks" class="dep-input" rows="2" placeholder="Describe how your character looks…">${escapeHtml(valLooks)}</textarea>
                 </div>
@@ -254,6 +260,36 @@ export function renderPlotTab(ctx) {
             }
             safeRerender();
         }, captured ? { playerName: captured.playerName.trim(), playerLooks: captured.playerLooks.trim() } : null);
+    });
+
+    const playerFileInput = bodyEl.querySelector('#playerPortraitFile');
+    bodyEl.querySelector('#btnUploadPlayerPortrait')?.addEventListener('click', () => {
+        if (store.state.session.tryId) return;
+        if (playerFileInput) { playerFileInput.value = ''; playerFileInput.click(); }
+    });
+    playerFileInput?.addEventListener('change', async () => {
+        const file = playerFileInput.files?.[0];
+        if (!file) return;
+        state.plotSetupOpen = true;
+        capturePlotDraft();
+        await painter?.uploadPlayerPortrait?.(file, () => {
+            if (store.isCurrent(gen) && store.state.ui.toolsOpen && store.state.ui.toolsTab === 'plot') {
+                capturePlotDraft();
+            }
+            safeRerender();
+        });
+    });
+
+    bodyEl.querySelector('#btnRemovePlayerPortrait')?.addEventListener('click', async () => {
+        if (!globalThis.confirm?.('Remove your player portrait?')) return;
+        state.plotSetupOpen = true;
+        capturePlotDraft();
+        await painter?.removePlayerPortrait?.(() => {
+            if (store.isCurrent(gen) && store.state.ui.toolsOpen && store.state.ui.toolsTab === 'plot') {
+                capturePlotDraft();
+            }
+            safeRerender();
+        });
     });
 
     bodyEl.querySelector('#btnSavePlot').addEventListener('click', async () => {

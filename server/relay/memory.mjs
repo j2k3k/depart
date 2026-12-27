@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { publish } from './keep.mjs';
 import { closeTryVoices, keptVoiceFiles } from './voice/session.mjs';
-import { MEMORY_PICTURE_PREFIX } from '../../shared/lib/constants.js';
+import { MEMORY_PICTURE_PREFIX, MEMORY_URL_RE, STAGED_URL_RE } from '../../shared/lib/constants.js';
 
 export { MEMORY_PICTURE_PREFIX };
 
@@ -324,7 +324,8 @@ export function persist(story, { chatsDir, worldsDir, imagesDir, userRoot, sanit
         text = text.split(from).join(JSON.stringify(`user/images/${folder}/${name}`).slice(1, -1));
         pictures++;
     }
-    if (text.includes(MEMORY_PICTURE_PREFIX)) throw new Error('A private picture is missing. Remove it or paint it again before keeping.');
+    if (MEMORY_URL_RE.test(text)) throw new Error('A private picture is missing. Remove it or paint it again before keeping.');
+    if (STAGED_URL_RE.test(text)) throw new Error('An unkept staged picture cannot be published.');
     const kept = JSON.parse(text);
     const meta = kept.chat[0]?.chat_metadata?.depart;
     if (story.isolated && (!meta?.forkOf?.temporary || meta.tryId !== story.id || !title)) throw new Error('This Try changed. Reopen it before keeping.');
@@ -340,7 +341,12 @@ export function persist(story, { chatsDir, worldsDir, imagesDir, userRoot, sanit
     }
     files.push(...keptVoiceFiles(story, userRoot, kept.chat[0]?.chat_metadata));
     if (bookPath) files.push([bookPath, JSON.stringify(kept.book, null, 4)]);
-    for (const { file, data, expected } of replacements) files.push([file, data, expected]);
+    for (const { file, data, expected } of replacements) {
+        const repText = typeof data === 'string' ? data : (Buffer.isBuffer(data) ? data.toString('utf8') : String(data ?? ''));
+        if (MEMORY_URL_RE.test(repText)) throw new Error('A private picture cannot be shared.');
+        if (STAGED_URL_RE.test(repText)) throw new Error('An unkept staged picture cannot be published.');
+        files.push([file, data, expected]);
+    }
     files.push([chatPath, kept.chat.map(line => JSON.stringify(line)).join('\n')]);
     publish(userRoot || path.dirname(chatsDir), files);
     return { pictures, book: !!bookPath };

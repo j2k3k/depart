@@ -12,7 +12,12 @@ import { MEMORY_PICTURE_PREFIX } from '../../shared/lib/constants.js';
 import {
     matchPictureCards,
     shownPictureCards,
-    refTags,
+    resolveExpressionSlots,
+    resolveRefCapabilities,
+    resolveShotCast,
+    entryIdentityText,
+    formatRefTag,
+    formatPortraitFraming,
     withoutAbsent,
     matchDetailTriggers,
     narratorDeclined,
@@ -21,13 +26,18 @@ import {
     assemblePaintPrompt,
 } from '../../shared/lib/pictures.js';
 import { escapeRegex, wordBoundaryRegex } from '../../shared/lib/text.js';
+
+const STAGED_IMG_RE = /^\/api\/relay\/paint\/staged\/[0-9a-f]{32}\.(?:jpe?g|png|webp)$/i;
+const RASTER_IMG_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif)$/i;
+const TRY_PORTRAIT_COPY = 'Exit Try to paint, tweak, or upload portraits.';
+const shortSlotLabel = (label) => String(label || '').split(' / ')[0].trim();
 import { transactBookEntry, transactMeta, transactPassage } from './persistence.js';
 import { anySignal } from './api.js';
 import { createLightboxController } from './lightbox.js';
 import { createPictureCardsController } from './picture-cards.js';
 
 export const PAINT_STYLES = Object.freeze({
-    cinematic: { label: 'Cinematic', prefix: 'Cinematic film still, natural atmospheric lighting, shallow depth of field, rich realistic texture' },
+    cinematic: { label: 'Cinematic', prefix: 'Candid 35mm motion-picture film still, live-action cinema photography, subtle natural film grain, unretouched realistic skin and fabric textures, natural atmospheric lighting, shallow depth of field' },
     painterly: { label: 'Painterly', prefix: 'Painterly storybook oil illustration, expressive brushwork, warm atmospheric lighting' },
     dark: { label: 'Dark fantasy', prefix: 'Dark fantasy oil painting, dramatic chiaroscuro lighting, brooding richly detailed atmosphere' },
     anime: { label: 'Anime', prefix: 'High-detail anime key visual illustration, crisp linework, dramatic lighting, expressive color' },
@@ -84,8 +94,11 @@ function waitWhileHiddenOrDelay(ms, signal, { waitForVisible = false } = {}) {
 export function normalizeImageUrl(url) {
     const raw = String(url || '').trim();
     if (!raw || raw.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
+    if (/[\x00-\x1f\x7f\\?#]/.test(raw)) return '';
     const clean = raw.startsWith('/') ? raw : `/${raw}`;
-    if (clean.startsWith('/user/images/') || clean.startsWith(`/${MEMORY_PICTURE_PREFIX}`)) {
+    if (/(?:^|\/)\.\.?(?:\/|$)/.test(clean) || /%2e|%2f|%5c/i.test(clean)) return '';
+    if (STAGED_IMG_RE.test(clean)) return clean;
+    if ((clean.startsWith('/user/images/') || clean.startsWith(`/${MEMORY_PICTURE_PREFIX}`)) && RASTER_IMG_EXT_RE.test(clean)) {
         return clean;
     }
     return '';
@@ -115,10 +128,18 @@ export function createPainterController({
     onRender,
     reportEvent = () => {},
     pollMs = 900,
+    flipSaveDelayMs = pollMs === 0 ? 0 : 900,
 }) {
     let activeJob = null; // { id, controller, generation, tryId }
     let deletingImage = false;
+    let pendingFlip = null; // { gen, msgIndex, msg, savedIdx, timer }
     let imageModels = { available: false, checked: false, standard: [], nsfw: [], defaultStandard: '', defaultNsfw: '' };
+    // Cached ping capabilities (refreshed on story open / World Rules save) so previewNextShot() stays synchronous.
+    let paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
+    // Unkept in-RAM relay candidates: `${book}::${uid}` -> { [slotKey]: { url, prompt, seed } | { failed, message } }
+    const stagedPoses = new Map();
+    const pendingStaged = new Set();
+    const sessionHooks = new Set();
 
     const lightbox = createLightboxController({ lightboxEl, normalizeImageUrl });
     const pictureCardsCtrl = createPictureCardsController({ store, toast, persistStory, persistSettings, onRender });
@@ -132,68 +153,132 @@ export function createPainterController({
         return entry.depart_portrait?.url ? entry.depart_portrait : null;
     }
 
+    function getCardPosePortraits(entry) {
+        const raw = entry?.depart_pose_portraits;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const out = {};
+        for (const [k, v] of Object.entries(raw)) {
+            if (k && v && typeof v === 'object' && typeof v.url === 'string' && v.url.trim()) {
+                out[k] = v;
+            }
+        }
+        return out;
+    }
+
+    function currentPainterRules() {
+        const wr = store.state.session.lines.length ? store.getMeta()?.worldRules : null;
+        return wr?.enabled && wr.painter && typeof wr.painter === 'object' ? wr.painter : null;
+    }
+
+    function getExpressionSlots() {
+        const rules = currentPainterRules();
+        return resolveExpressionSlots(
+            Array.isArray(rules?.poseStates) ? rules.poseStates : [],
+            Array.isArray(rules?.moodWords) ? rules.moodWords : [],
+        );
+    }
+
+    function getBookEntry(bookName, cardUid) {
+        const data = typeof store.getBookData === 'function' ? store.getBookData(bookName) : store.state.session.bookData;
+        return data?.entries?.[cardUid] || null;
+    }
+
+    function allEntryRows() {
+        return typeof store.getAllBookEntries === 'function'
+            ? store.getAllBookEntries()
+            : Object.values(store.state.session.bookData?.entries || {}).map(entry => ({ book: '', isPrimary: true, entry }));
+    }
+
+    function refCaps({ mature = false } = {}) {
+        const tryId = store.state.session.tryId || '';
+        if (tryId) return { refsEnabled: false, maxRefs: 0, offReason: 'try' };
+        if (mature) return { refsEnabled: false, maxRefs: 0, offReason: 'nsfw' };
+        const selectedStandardModel = store.activeSettings().paintStandardModel || 'auto';
+        const hasCapInfo = imageModels.checked
+            || typeof paintCaps.autoSupportsRefs === 'boolean'
+            || Boolean(paintCaps.provider)
+            || (selectedStandardModel && selectedStandardModel !== 'auto' && imageModels.standard.length > 0);
+        if (!hasCapInfo) return { refsEnabled: true, maxRefs: 6, offReason: '' };
+        return resolveRefCapabilities({
+            tryId,
+            mature,
+            selectedStandardModel,
+            ping: paintCaps,
+            imageModels,
+        });
+    }
+
+    function updatePaintCapsFromPing(ping) {
+        if (!ping || typeof ping !== 'object') return;
+        paintCaps = {
+            provider: typeof ping.provider === 'string' ? ping.provider : paintCaps.provider,
+            autoSupportsRefs: typeof ping.autoSupportsRefs === 'boolean' ? ping.autoSupportsRefs : paintCaps.autoSupportsRefs,
+            autoMaxRefs: Number(ping.autoMaxRefs) > 0
+                ? Number(ping.autoMaxRefs)
+                : (ping.autoSupportsRefs === false ? 0 : paintCaps.autoMaxRefs),
+            loraChars: Array.isArray(ping.loraChars) ? ping.loraChars : paintCaps.loraChars,
+        };
+    }
+
+    /** Story Card portrait-button gating: `{ offline, refsEnabled, offReason }` (offline = painter missing). */
+    function portraitRefState() {
+        const caps = refCaps({ mature: false });
+        return { offline: Boolean(imageModels.checked && !imageModels.available), refsEnabled: caps.refsEnabled, offReason: caps.offReason };
+    }
+
     function getPlayerPortrait() {
         const metaPorts = store.state.session.lines.length ? store.getMeta().portraits : null;
         if (metaPorts?.player?.url) return metaPorts.player;
         return null;
     }
 
-    function collectCharacterLooksAndRefs(sceneText, { namedCardNames = new Set(), primaryText = sceneText } = {}) {
+    function buildShotCast({ passageText = '', seeText = '', priorNarration = '', seeBackground = '', mature = false, overrides = null } = {}) {
         const { session } = store.state;
         const meta = session.lines.length ? store.getMeta() : {};
-        const entries = (typeof store.getAllBookEntries === 'function'
-            ? store.getAllBookEntries().map(r => r.entry)
-            : Object.values(session.bookData?.entries || {})).filter(e => e && !e.disable);
-        const charLooks = [];
-        const placeLooks = [];
-        const matchedEntries = [];
-        const people = [];
-        const text = String(sceneText || '');
-        const primary = String(primaryText || sceneText || '');
-
-        const playerName = String(meta.playerName || store.activeSettings().userName || 'You').trim();
-        const playerFirst = playerName.split(/\s+/)[0];
-        const playerTerms = [playerName, ...(playerFirst.length >= 2 && playerFirst !== playerName ? [playerFirst] : []), 'you', 'your', 'yourself'];
-        if (meta.playerLooks?.trim() && (!primary.trim() || wordBoundaryRegex(playerTerms, 'iu').test(primary))) {
-            charLooks.push({ name: playerName, line: `${playerName}: ${meta.playerLooks.trim()}`, primary: true });
-        }
+        const s = store.activeSettings();
+        const playerName = String(meta.playerName || s.userName || 'You').trim();
         const playerPort = getPlayerPortrait();
-        if (playerPort?.url) {
-            people.push({ name: playerName, url: String(playerPort.url).replace(/^\/+/, ''), first: true });
-        }
+        return resolveShotCast({
+            seeText,
+            passageText,
+            priorNarration,
+            seeBackground,
+            player: {
+                name: playerName,
+                looks: meta.playerLooks || '',
+                portraitUrl: playerPort?.url || '',
+            },
+            entries: allEntryRows(),
+            pictureCards: applicablePictureCards(),
+            loraChars: paintCaps.loraChars,
+            painterRules: currentPainterRules(),
+            refCaps: refCaps({ mature }),
+            overrides,
+        });
+    }
 
-        const seenNames = new Set();
-        for (const e of entries) {
-            const name = String(e.comment || '').trim();
-            if (!name) continue;
-            const keys = [name, ...(e.key || [])].map(k => String(k || '').trim()).filter(k => k.length >= 2);
-            const isLocation = e.depart_type === 'location';
-            const mentionedPrimary = keys.length > 0 && wordBoundaryRegex(keys, 'iu').test(primary);
-            // Characters must be present in the current scene (primaryText); only locations fall back to prior passages.
-            const mentioned = mentionedPrimary || (isLocation && keys.length > 0 && wordBoundaryRegex(keys, 'iu').test(text));
-            if (mentioned) {
-                matchedEntries.push({ entry: e, name, primary: mentionedPrimary });
-                const looksText = String(e.depart_looks || '').trim();
-                const nameKey = name.toLowerCase();
-                if (looksText && !seenNames.has(nameKey)) {
-                    seenNames.add(nameKey);
-                    const rec = { name, line: `${name}: ${looksText}`, primary: mentionedPrimary };
-                    if (isLocation) placeLooks.push(rec);
-                    else charLooks.push(rec);
-                }
-            }
-            const port = getCardPortrait(e);
-            if (port?.url) {
-                const url = String(port.url).replace(/^\/+/, '');
-                const isPlayer = name.toLowerCase() === playerName.toLowerCase();
-                const deferred = !isPlayer && namedCardNames.has(name.toLowerCase());
-                if (!people.some(p => p.url === url || p.name.toLowerCase() === name.toLowerCase())) {
-                    people.push({ name, url, first: isPlayer, deferred });
-                }
-            }
+    /** 100% synchronous live cast & mood preview for `See` composer (0 network/LLM calls). */
+    function previewNextShot({ seeText = '', mature = false, overrides = null } = {}) {
+        const { session } = store.state;
+        if (!session.avatar || !session.file || (imageModels.checked && !imageModels.available)) {
+            return { available: false, cast: [], activeCast: [], slots: [], refCaps: refCaps({ mature }) };
         }
-        charLooks.sort((a, b) => Number(!!b.primary) - Number(!!a.primary));
-        return { charLooks, placeLooks, matchedEntries, people };
+        const msgs = store.getMessages();
+        let targetIdx = msgs.length - 1;
+        while (targetIdx >= 0 && msgs[targetIdx]?.is_user) targetIdx--;
+        if (targetIdx < 0) targetIdx = msgs.length - 1;
+        const target = targetIdx >= 0 ? session.lines[targetIdx + 1] : null;
+        const shot = buildShotCast({
+            passageText: String(target?.mes || ''),
+            seeText,
+            mature,
+            overrides,
+        });
+        return {
+            available: true,
+            ...shot,
+            cast: shot.cast.map(m => ({ ...m, avatarUrl: normalizeImageUrl(m.displayPortraitUrl || m.portraitUrl) })),
+        };
     }
 
     function buildKindMembers(picCards, entries) {
@@ -210,7 +295,9 @@ export function createPainterController({
                 const e = item?.entry || item;
                 const ename = String(e?.comment || '').trim();
                 if (!ename || e?.depart_type === 'location') continue;
-                const hay = norm([e.depart_looks, e.content].filter(Boolean).join('\n'));
+                // Check only appearance + opening identity/species lines so mentioning pets or other
+                // creatures later in a character's biography never misclassifies them as that species.
+                const hay = norm(entryIdentityText(e));
                 if (hay && re.test(hay)) names.push(ename);
             }
             if (names.length) members[cardName] = [...new Set(names)];
@@ -218,14 +305,66 @@ export function createPainterController({
         return members;
     }
 
+    const SEE_STOPWORDS = new Set([
+        'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'near', 'next', 'beside',
+        'outside', 'inside', 'behind', 'front', 'through', 'across', 'toward', 'towards', 'looking',
+        'looks', 'look', 'standing', 'stands', 'stand', 'sitting', 'sits', 'sit', 'walking', 'walks',
+        'holding', 'holds', 'watching', 'watches', 'staring', 'stares', 'window', 'door', 'room',
+        'house', 'family', 'his', 'her', 'their', 'this', 'that', 'them', 'they', 'there', 'where',
+        'when', 'while', 'about', 'around', 'against', 'above', 'below', 'between', 'after', 'before',
+        'close', 'wide', 'shot', 'view', 'scene', 'show', 'showing', 'draw', 'paint', 'picture',
+    ]);
+
+    function collectSeeBackground(seeText, alreadyIncludedText) {
+        const cleanSee = String(seeText || '').trim();
+        if (!cleanSee) return '';
+        const rawTokens = cleanSee.match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
+        const terms = [...new Set(rawTokens.map(w => w.replace(/^'+|'+$/g, '').toLowerCase()))]
+            .filter(w => w.length >= 3 && !SEE_STOPWORDS.has(w))
+            .filter(w => !wordBoundaryRegex(w, 'iu').test(String(alreadyIncludedText || '')));
+        if (!terms.length) return '';
+        const termRe = wordBoundaryRegex(terms, 'iu');
+        const snippets = [];
+        const seen = new Set();
+        const pushSnippet = (text) => {
+            const clean = String(text || '').replace(/\s+/g, ' ').trim();
+            if (!clean || seen.has(clean)) return;
+            seen.add(clean);
+            snippets.push(clean);
+        };
+        const meta = store.state.session.lines.length ? store.getMeta() : {};
+        for (const sent of String(meta.storySummary || '').split(/(?<=[.!?])\s+|\r?\n/)) {
+            if (sent && termRe.test(sent)) pushSnippet(sent);
+        }
+        for (const mem of (Array.isArray(meta.memories) ? meta.memories.slice(-12) : [])) {
+            const txt = String(mem?.text || mem?.summary || '');
+            for (const sent of txt.split(/(?<=[.!?])\s+|\r?\n/)) {
+                if (sent && termRe.test(sent)) pushSnippet(sent);
+            }
+        }
+        const recent = store.getMessages().filter(m => m && !m.is_system).slice(-45);
+        for (let i = recent.length - 1; i >= 0 && snippets.length < 8; i--) {
+            const mes = String(recent[i].mes || '');
+            if (!termRe.test(mes)) continue;
+            for (const sent of mes.split(/(?<=[.!?])\s+|\r?\n/)) {
+                if (sent && termRe.test(sent)) {
+                    pushSnippet(sent.slice(0, 260));
+                    if (snippets.length >= 8) break;
+                }
+            }
+        }
+        return snippets.slice(0, 6).join(' ').slice(0, 1200);
+    }
+
     /* -------------------------------------------------------------- */
     /* Image Model Catalog                                            */
     /* -------------------------------------------------------------- */
     async function refreshImageModels() {
+        const lorasFile = currentPainterRules()?.lorasFile || '';
         try {
             const [data, ping] = await Promise.all([
                 api.listImageModels(),
-                typeof api.paintPing === 'function' ? api.paintPing().catch(() => null) : Promise.resolve(null),
+                typeof api.paintPing === 'function' ? api.paintPing(lorasFile).catch(() => null) : Promise.resolve(null),
             ]);
             const standard = Array.isArray(data?.standard) ? data.standard : [];
             const nsfw = Array.isArray(data?.nsfw) ? data.nsfw : [];
@@ -237,95 +376,79 @@ export function createPainterController({
                 defaultStandard: standard[0]?.id || 'auto',
                 defaultNsfw: nsfw[0]?.id || '',
             };
+            if (ping) {
+                paintCaps = {
+                    provider: typeof ping.provider === 'string' ? ping.provider : '',
+                    autoSupportsRefs: typeof ping.autoSupportsRefs === 'boolean' ? ping.autoSupportsRefs : undefined,
+                    autoMaxRefs: Number(ping.autoMaxRefs) > 0 ? Number(ping.autoMaxRefs) : 0,
+                    loraChars: Array.isArray(ping.loraChars) ? ping.loraChars : [],
+                };
+            } else {
+                paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
+            }
         } catch {
             imageModels = { available: false, checked: true, standard: [], nsfw: [], defaultStandard: 'auto', defaultNsfw: '' };
+            paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
         }
         return imageModels;
     }
 
     function resolvePainterDetailTriggers() {
-        const wr = store.state.session.lines.length ? store.getMeta()?.worldRules : null;
-        return (wr?.enabled && Array.isArray(wr.painter?.detailTriggers)) ? wr.painter.detailTriggers : [];
+        const rules = currentPainterRules();
+        return Array.isArray(rules?.detailTriggers) ? rules.detailTriggers : [];
     }
 
     /* -------------------------------------------------------------- */
     /* Prompt Composition (Normal via LLM vs NSFW Direct Z-Image)     */
     /* -------------------------------------------------------------- */
-    async function composeVisualPrompt({ passageText, seeText = '', mature = false, signal = null }) {
+    async function composeVisualPrompt({ passageText, seeText = '', mature = false, seeOverrides = null, signal = null }) {
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
         const picCards = applicablePictureCards();
-        const namedCardNames = new Set(
-            picCards.filter(c => c && !c.off && c.named).map(c => String(c.name || '').trim().toLowerCase()).filter(Boolean),
-        );
         const targetTrim = String(passageText || '').trim();
+        const hasSee = Boolean(String(seeText || '').trim());
         const priorNarration = store.getMessages()
             .filter(m => m && !m.is_system && !m.is_user && String(m.mes || '').trim() !== targetTrim)
             .slice(-3)
             .map(m => String(m.mes || '').trim())
             .join('\n\n')
             .slice(-3600);
-        const sceneOnly = [seeText, passageText].filter(Boolean).join('\n');
-        const contextText = [seeText, passageText, priorNarration].filter(Boolean).join('\n');
-        const { charLooks, placeLooks, matchedEntries, people } = collectCharacterLooksAndRefs(contextText, {
-            namedCardNames,
-            primaryText: sceneOnly || contextText,
-        });
-        // Feed matched Story Cards' text into non-named Picture Card matching so species cards (e.g. Puffling, Hearth-sprite)
-        // trigger automatically whenever a member character (e.g. Milo, Pipkin) appears in the scene.
-        const matchedCardText = matchedEntries
-            .filter(m => m.entry?.depart_type !== 'location')
-            .map(m => [m.entry?.depart_looks, m.entry?.content].filter(Boolean).join(' '))
-            .join('\n');
-        const matchedPicCards = matchPictureCards(
-            picCards,
-            [contextText, matchedCardText].filter(Boolean).join('\n'),
-            sceneOnly,
-        );
+        const seeBackground = hasSee ? collectSeeBackground(seeText, [passageText, priorNarration].filter(Boolean).join('\n')) : '';
+        const shot = buildShotCast({ passageText, seeText, priorNarration, seeBackground, mature, overrides: seeOverrides });
         const triggers = resolvePainterDetailTriggers();
-
-        // Deduplicate looks while keeping player, named characters, species/kind cards, and Story Card characters ahead of locations.
-        const allLooks = [];
-        const seenLookNames = new Set();
-        const pushLook = (name, line) => {
-            const key = String(name || line).trim().toLowerCase();
-            if (!line || seenLookNames.has(key)) return;
-            seenLookNames.add(key);
-            allLooks.push(line);
-        };
         const playerName = String(store.getMeta().playerName || s.userName || 'the player').trim();
-        for (const c of charLooks) {
-            if (c.name.toLowerCase() === playerName.toLowerCase()) pushLook(c.name, c.line);
-        }
-        for (const c of matchedPicCards) pushLook(c.name, c.line);
-        for (const c of charLooks) pushLook(c.name, c.line);
-        for (const l of placeLooks) pushLook(l.name, l.line);
 
         if (mature) {
-            const members = buildKindMembers(picCards, matchedEntries);
+            const members = buildKindMembers(picCards, shot.matchedEntries);
             const activeCards = shownPictureCards(picCards, seeText || passageText, { members });
             const matureHints = [
-                ...(activeCards.length ? activeCards : matchedPicCards).map(c => c.hint).filter(Boolean),
+                ...(activeCards.length ? activeCards : shot.matchedPicCards).map(c => c.hint).filter(Boolean),
                 ...matchDetailTriggers([seeText, passageText].filter(Boolean).join(' '), triggers),
             ];
             const direct = buildDirectPrompt({
                 stylePrefix: style.prefix,
                 seeText,
                 passage: passageText,
-                looks: allLooks,
+                looks: shot.allLooks,
                 hints: matureHints,
             });
             if (!direct) throw new Error('Describe what you want to see first.');
-            return { prompt: direct, slot: 'mature', refs: false };
+            return { prompt: direct, slot: 'mature', refs: false, excludeNames: [], poseOverrides: {} };
         }
 
         // Standard mode: ask the faithful local LLM to distill a concrete visual scene description
-        const sys = 'You write vivid, concrete single-paragraph image prompts for a local illustrator. Describe only what is visible in the frame: subjects, physical appearances, clothing, expressions, poses, setting, lighting, composition. The illustrator has no memory of the story and does not know what any character or creature looks like by name alone, so always include each visible subject’s defining physical traits (age, hair colour and style, face, species, size, fur or ears, clothing) directly in the paragraph. No preamble, no markdown, no refusal lecturing.';
+        const sys = 'You write vivid, candid single-paragraph live-action movie still descriptions for a local illustrator. Start with the camera angle and setting, matching the camera perspective naturally to the action (for example, an over-the-shoulder or three-quarter rear angle when someone looks out a window or gazes into the distance — never force characters to stare stiffly at the camera or line up in a row). Give each visible subject a clear, natural position in the frame (left, center, right, foreground, background) so characters never blend together. When a specific Focus request is given, frame ONLY that requested moment and subjects — do not insert unrelated characters from the surrounding passage. Describe only what is visibly present: subjects, concise defining physical traits (age, hair, species, size, fur or ears, muzzle/face, clothing), natural expressions, candid poses, and imperfect natural lighting. Always refer to named characters by their exact names from the story (never replace a named character with only "the man" or "the creature") so portrait references stay linked. Never write negative traits like "no tail" or "not human" — describe only what IS there. No preamble, no markdown, no refusal lecturing.';
+        const activeNames = shot.activeCast.map(m => m.name);
         const promptParts = [
-            `Write one concrete visual scene description (90–150 words) illustrating this moment. In the story, "you" is ${playerName}.`,
-            seeText && `Focus specifically on: ${seeText}`,
-            passageText && `Scene passage:\n${passageText.slice(-2000)}`,
-            allLooks.length && `Established visual appearances (weave these physical traits directly into the description for every subject shown):\n${allLooks.slice(0, 10).join('\n')}`,
+            `Write one concise visual scene description (80–130 words) illustrating this moment. In the story, "you" is ${playerName}.`,
+            hasSee && `Focus specifically on (PRIMARY SHOT — show ONLY this requested moment and subjects): ${seeText}`,
+            seeBackground && `Relevant story context for people/places mentioned above:\n${seeBackground}`,
+            passageText && (hasSee
+                ? `Current passage context (use ONLY for consistent setting/lighting/clothes; omit characters not in the Focus above):\n${passageText.slice(-1400)}`
+                : `Scene passage:\n${passageText.slice(-2000)}`),
+            activeNames.length && `Characters in frame (refer to each by exact name): ${activeNames.join(', ')}`,
+            shot.excludedNames.length && `Omit from frame: ${shot.excludedNames.join(', ')}`,
+            shot.allLooks.length && `Established visual appearances (include key defining traits for each subject shown):\n${shot.allLooks.slice(0, 10).join('\n')}`,
             'Reply with ONLY the visual description paragraph.',
         ].filter(Boolean).join('\n\n');
 
@@ -339,9 +462,7 @@ export function createPainterController({
 
         // Post-LLM Picture Card & detail trigger matching against the actual composed visual description (`body`):
         // guarantees species/character notes & LoRA triggers attach when shown (even via member names) and never leak when absent.
-        const allEntries = (typeof store.getAllBookEntries === 'function'
-            ? store.getAllBookEntries().map(r => r.entry)
-            : Object.values(store.state.session.bookData?.entries || {})).filter(e => e && !e.disable);
+        const allEntries = allEntryRows().map(r => r.entry).filter(e => e && !e.disable);
         const members = buildKindMembers(picCards, allEntries);
         const shownCards = shownPictureCards(picCards, body, { members });
         const finalHints = [...new Set([
@@ -349,8 +470,10 @@ export function createPainterController({
             ...matchDetailTriggers([seeText, passageText, body].filter(Boolean).join(' '), triggers),
         ])];
 
-        // Attach character portrait reference tags on saved stories when characters appear in the description
-        const refs = !store.state.session.tryId && people.length ? refTags(body, people, 6) : [];
+        // Zero-drift handoff: emit portrait ref tags and pose_overrides directly from resolveShotCast()
+        // so LLM paraphrasing never drops a previewed ref or switches a locked mood.
+        const useRefs = Boolean(shot.refCaps.refsEnabled && !store.state.session.tryId);
+        const refs = useRefs ? shot.refTags : [];
         const combined = assemblePaintPrompt({
             stylePrefix: style.prefix,
             body,
@@ -358,7 +481,13 @@ export function createPainterController({
             refs,
             maxLen: 2950,
         });
-        return { prompt: combined, slot: 'standard', refs: !store.state.session.tryId };
+        return {
+            prompt: combined,
+            slot: 'standard',
+            refs: useRefs,
+            excludeNames: useRefs ? shot.excludedNames : [],
+            poseOverrides: useRefs ? shot.poseOverrides : {},
+        };
     }
 
     /* -------------------------------------------------------------- */
@@ -366,9 +495,13 @@ export function createPainterController({
     /* -------------------------------------------------------------- */
     function formatPaintBanner(status) {
         const base = PHASE_LABELS[status.phase] || 'Painting…';
-        const subject = activeJob?.label ? `${activeJob.label}` : '';
-        const labeled = (status.phase === 'painting' || status.phase === 'queued') && subject
-            ? (status.phase === 'queued' ? `Queued ${subject}…` : `Painting ${subject}…`)
+        const batchTotal = Number(activeJob?.batchTotal) || 0;
+        const doneInChunk = (Number(status.done) || 0) + (Array.isArray(status.failed) ? status.failed.length : 0);
+        const curIdx = batchTotal > 1 ? Math.min(batchTotal - 1, (activeJob?.doneOffset || 0) + doneInChunk) : 0;
+        const itemLabel = batchTotal > 1 ? (activeJob?.itemLabels?.[curIdx] || activeJob?.label || '') : (activeJob?.label || '');
+        const countTag = batchTotal > 1 ? ` (${curIdx + 1} of ${batchTotal})` : '';
+        const labeled = (status.phase === 'painting' || status.phase === 'queued') && (itemLabel || countTag)
+            ? `${status.phase === 'queued' ? 'Queued' : 'Painting'}${itemLabel ? ` ${itemLabel}` : ''}${countTag}…`
             : base;
         const eta = Number(status.etaSeconds) > 0 ? ` (~${status.etaSeconds}s)` : '';
         return `${labeled}${eta}`;
@@ -396,16 +529,24 @@ export function createPainterController({
         store?.notify?.('painting');
     }
 
-    async function cancelActivePaint() {
-        if (!activeJob) return;
+    async function cancelActivePaint({ discardPartial = false } = {}) {
+        if (!activeJob) return { ok: true, results: [] };
         const job = activeJob;
         activeJob = null;
+        job.cancelled = true;
+        if (discardPartial) job.discardOnCancel = true;
+        let resolveCancel;
+        job.cancelDone = new Promise(r => { resolveCancel = r; });
         try { job.controller.abort(); } catch { /* ignore */ }
         updateBanner(null);
-        if (job.id) {
-            try { await api.paintCancel?.(job.id); } catch { /* ignore */ }
-        }
+        let cancelRes = { ok: false, results: [] };
+        try {
+            if (job.id) cancelRes = (await api.paintCancel?.(job.id)) || { ok: false, results: [] };
+        } catch { /* ignore */ }
+        if (Array.isArray(cancelRes?.results)) job.cancelResults = cancelRes.results;
+        resolveCancel(cancelRes);
         reportEvent('paint', 'paint_cancelled');
+        return cancelRes;
     }
 
     /**
@@ -462,89 +603,203 @@ export function createPainterController({
         });
     }
 
-    async function runPaintBatch({ items, onFinished, jobCtrl: existingCtrl = null, kind = '', label = '' }) {
+    async function runPaintBatch({
+        items,
+        onFinished = null,
+        jobCtrl: existingCtrl = null,
+        kind = '',
+        label = '',
+        ephemeral = false,
+        busyKey = '',
+        busySlots = null,
+        silentErrors = false,
+        onStart = null,
+        onProgress = null,
+        onChunkDone = null,
+    }) {
+        const empty = { results: [], failed: [], cancelled: false, error: '', unavailable: false };
         const { session } = store.state;
-        if (!session.avatar || !session.file) return;
+        if (!session.avatar || !session.file || !Array.isArray(items) || !items.length) return empty;
         if (!existingCtrl && activeJob) {
             toast('A picture is already being painted.', 'info');
-            return;
+            return empty;
         }
         const gen = session.generation;
         const tryId = session.tryId || '';
         const s = store.activeSettings();
         const jobCtrl = existingCtrl || new AbortController();
         const combined = anySignal([session.controller.signal, jobCtrl.signal]);
+        const chunkSize = store.state.account?.isAdmin === false ? 4 : 8;
+        const chunks = [];
+        for (let i = 0; i < items.length; i += chunkSize) chunks.push(items.slice(i, i + chunkSize));
 
-        activeJob = { id: '', controller: jobCtrl, generation: gen, tryId, kind: kind || activeJob?.kind || '', label: label || activeJob?.label || '' };
+        const jobRef = {
+            id: '',
+            controller: jobCtrl,
+            generation: gen,
+            tryId,
+            kind: kind || activeJob?.kind || '',
+            label: label || activeJob?.label || '',
+            batchTotal: items.length,
+            doneOffset: 0,
+            itemLabels: items.map(it => String(it._label || '')),
+            busyKey,
+            busySlots: Array.isArray(busySlots) ? [...busySlots] : [],
+            ephemeral: Boolean(ephemeral),
+            cancelled: false,
+            discardOnCancel: false,
+            cancelResults: [],
+            cancelDone: null,
+        };
+        activeJob = jobRef;
         updateBanner({ phase: 'queued', etaSeconds: 0 });
+        onStart?.();
         reportEvent('paint', 'paint_start');
 
+        const allResults = [];
+        const allFailed = [];
+        const seenResultIds = new Set();
+        const recordResult = (r) => {
+            if (!r?.url) return;
+            const rk = r.id ? `${r.id}::${r.url}` : r.url;
+            if (seenResultIds.has(rk)) return;
+            seenResultIds.add(rk);
+            if (ephemeral) pendingStaged.add(String(r.url).replace(/^\/+/, ''));
+            allResults.push(r);
+        };
+        let lastError = '';
+        let unavailable = false;
+        let toastedError = false;
+
         try {
-            const started = await api.paintStart({
-                avatar: session.avatar,
-                chat: session.file,
-                character: session.character?.name || 'Depart Narrator',
-                tryId: tryId || undefined,
-                standardModel: s.paintStandardModel || undefined,
-                nsfwModel: s.paintNsfwModel || undefined,
-                items,
-            }, combined);
+            for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+                const chunk = chunks[chunkIdx];
+                if (!store.isCurrent(gen) || combined.aborted || activeJob !== jobRef) break;
+                const wireItems = chunk.map(({ _label, _slotKey, ...wire }) => wire);
+                const started = await api.paintStart({
+                    avatar: session.avatar,
+                    chat: session.file,
+                    character: session.character?.name || 'Depart Narrator',
+                    tryId: tryId || undefined,
+                    ephemeral: ephemeral ? true : undefined,
+                    standardModel: s.paintStandardModel || undefined,
+                    nsfwModel: s.paintNsfwModel || undefined,
+                    items: wireItems,
+                }, combined);
 
-            const jobId = typeof started?.job === 'string' ? started.job : started?.job?.id;
-            if (!jobId) throw new Error('Painter did not return a job id');
-            if (!activeJob || activeJob.controller !== jobCtrl) return;
-            activeJob.id = jobId;
+                const jobId = typeof started?.job === 'string' ? started.job : started?.job?.id;
+                if (!jobId) throw new Error('Painter did not return a job id');
+                if (activeJob !== jobRef || combined.aborted) break;
+                jobRef.id = jobId;
 
-            let consecutiveErrors = 0;
-            while (!combined.aborted) {
-                if (globalThis.document?.hidden) {
-                    await waitWhileHiddenOrDelay(0, combined, { waitForVisible: true });
-                    if (!store.isCurrent(gen) || combined.aborted) return;
-                    consecutiveErrors = 0;
-                }
-                let status;
-                try {
-                    status = await api.paintStatus({ job: jobId, tryId }, combined);
-                    consecutiveErrors = 0;
-                } catch (pollErr) {
-                    if (combined.aborted) return;
-                    if (pollErr?.status === 404) throw pollErr;
+                let consecutiveErrors = 0;
+                let chunkFatal = false;
+                while (!combined.aborted) {
                     if (globalThis.document?.hidden) {
                         await waitWhileHiddenOrDelay(0, combined, { waitForVisible: true });
+                        if (!store.isCurrent(gen) || combined.aborted) break;
                         consecutiveErrors = 0;
+                    }
+                    let status;
+                    try {
+                        status = await api.paintStatus({ job: jobId, tryId }, combined);
+                        consecutiveErrors = 0;
+                    } catch (pollErr) {
+                        if (combined.aborted) break;
+                        if (pollErr?.status === 404) throw pollErr;
+                        if (globalThis.document?.hidden) {
+                            await waitWhileHiddenOrDelay(0, combined, { waitForVisible: true });
+                            consecutiveErrors = 0;
+                            continue;
+                        }
+                        if (++consecutiveErrors > 12) throw pollErr;
+                        await waitWhileHiddenOrDelay(Math.min(4000, 900 * consecutiveErrors), combined);
                         continue;
                     }
-                    if (++consecutiveErrors > 12) throw pollErr;
-                    await waitWhileHiddenOrDelay(Math.min(4000, 900 * consecutiveErrors), combined);
-                    continue;
-                }
-                if (!store.isCurrent(gen) || combined.aborted) return;
-                updateBanner(status);
-                if (status.endedAt || ['done', 'failed'].includes(status.phase)) {
-                    if (status.results?.length) {
-                        reportEvent('paint', 'paint_done');
-                        await onFinished(status.results);
-                    } else {
-                        const errMsg = status.error || status.failed?.[0]?.message || 'Painting failed';
-                        reportEvent('paint', 'paint_failed');
-                        toast(errMsg, 'error');
+                    if (!store.isCurrent(gen) || combined.aborted) break;
+                    const chunkEnded = Boolean(status.endedAt || ['done', 'failed'].includes(status.phase));
+                    const hasMoreChunks = chunkIdx < chunks.length - 1;
+                    if (!(chunkEnded && hasMoreChunks)) updateBanner(status);
+                    const doneInChunk = (Number(status.done) || 0) + (Array.isArray(status.failed) ? status.failed.length : 0);
+                    onProgress?.({
+                        done: jobRef.doneOffset + doneInChunk,
+                        total: items.length,
+                        etaSeconds: Number(status.etaSeconds) || 0,
+                        phase: status.phase || 'painting',
+                    });
+                    if (chunkEnded) {
+                        const chunkResults = Array.isArray(status.results) ? status.results : [];
+                        const chunkFailed = Array.isArray(status.failed) ? status.failed : [];
+                        for (const r of chunkResults) recordResult(r);
+                        for (const f of chunkFailed) allFailed.push(f);
+                        if (status.error) lastError = status.error;
+                        else if (chunkFailed[0]?.message && !lastError) lastError = chunkFailed[0].message;
+
+                        if (jobRef.busySlots.length) {
+                            const doneKeys = new Set(
+                                chunk.filter(it =>
+                                    chunkResults.some(r => r.id && r.id === it.id)
+                                    || chunkFailed.some(f => f.id && f.id === it.id),
+                                ).map(it => it._slotKey).filter(Boolean),
+                            );
+                            if (doneKeys.size) jobRef.busySlots = jobRef.busySlots.filter(k => !doneKeys.has(k));
+                        }
+                        onChunkDone?.(chunkResults, chunkFailed);
+                        if (!chunkResults.length && !chunkFailed.length && status.phase === 'failed') {
+                            chunkFatal = true;
+                        }
+                        break;
                     }
-                    return;
+                    await waitWhileHiddenOrDelay(pollMs, combined);
                 }
-                await waitWhileHiddenOrDelay(pollMs, combined);
+                jobRef.id = '';
+                jobRef.doneOffset += chunk.length;
+                if (chunkFatal || combined.aborted || !store.isCurrent(gen)) break;
             }
         } catch (err) {
             if (!combined.aborted) {
+                lastError = formatPaintError(err, 'Could not paint picture');
                 reportEvent('paint', 'paint_error');
-                if (err?.status === 503) notifyPainterUnavailable(err);
-                else toast(formatPaintError(err, 'Could not paint picture'), 'error');
+                if (err?.status === 503) {
+                    unavailable = true;
+                    toastedError = true;
+                    notifyPainterUnavailable(err);
+                } else if (!silentErrors) {
+                    toastedError = true;
+                    toast(lastError, 'error');
+                }
             }
         } finally {
-            if (activeJob?.controller === jobCtrl) {
+            if (jobRef.cancelDone) {
+                try { await jobRef.cancelDone; } catch { /* ignore */ }
+                for (const r of jobRef.cancelResults) recordResult(r);
+            }
+            if (activeJob === jobRef) {
                 activeJob = null;
                 updateBanner(null);
             }
         }
+
+        const cancelled = Boolean(jobRef.cancelled || combined.aborted);
+        if (jobRef.discardOnCancel || !store.isCurrent(gen)) {
+            if (ephemeral && allResults.length) discardStaged(allResults.map(r => r.url));
+            return { results: [], failed: allFailed, cancelled: true, error: lastError, unavailable };
+        }
+        if (onFinished && !cancelled) {
+            if (allResults.length) {
+                reportEvent('paint', 'paint_done');
+                await onFinished(allResults, { failed: allFailed });
+            } else if (!toastedError && !silentErrors) {
+                const errMsg = lastError || allFailed[0]?.message || 'Painting failed';
+                reportEvent('paint', 'paint_failed');
+                toast(errMsg, 'error');
+            }
+        } else if (allResults.length) {
+            reportEvent('paint', 'paint_done');
+        } else if (!cancelled) {
+            reportEvent('paint', 'paint_failed');
+        }
+        return { results: allResults, failed: allFailed, cancelled, error: lastError, unavailable };
     }
 
     /* -------------------------------------------------------------- */
@@ -552,8 +807,10 @@ export function createPainterController({
     /* -------------------------------------------------------------- */
     async function checkPaintReady(gen) {
         if (typeof api.paintPing !== 'function') return true;
-        const ping = await api.paintPing(store.state.session.controller.signal).catch(() => null);
+        const lorasFile = currentPainterRules()?.lorasFile || '';
+        const ping = await api.paintPing(lorasFile, store.state.session.controller.signal).catch(() => null);
         if (!store.isCurrent(gen) || activeJob) return false;
+        if (ping) updatePaintCapsFromPing(ping);
         if (ping?.available === false) {
             imageModels = { ...imageModels, available: false, checked: true };
             notifyPainterUnavailable(new Error(ping.problems?.[0] || 'Scene Painting is not configured yet.'));
@@ -562,7 +819,7 @@ export function createPainterController({
         return true;
     }
 
-    async function paintPassage(msgIndex, { seeText = '', mature = false, replaceIndex = null } = {}) {
+    async function paintPassage(msgIndex, { seeText = '', mature = false, replaceIndex = null, seeOverrides = null } = {}) {
         if (activeJob) return toast('A picture is already being painted.', 'info');
         const { session } = store.state;
         const msgs = store.getMessages();
@@ -587,6 +844,7 @@ export function createPainterController({
             passageText: String(target.mes || ''),
             seeText: effectiveSeeText,
             mature: effectiveMature,
+            seeOverrides,
             signal: jobCtrl.signal,
         };
         let built;
@@ -630,6 +888,8 @@ export function createPainterController({
                 ...(steps !== undefined ? { steps } : {}),
                 slot: built.slot,
                 refs: built.refs,
+                ...(built.excludeNames?.length ? { exclude_names: built.excludeNames } : {}),
+                ...(built.poseOverrides && Object.keys(built.poseOverrides).length ? { pose_overrides: built.poseOverrides } : {}),
             }],
             onFinished: async (results) => {
                 if (!store.isCurrent(gen)) return;
@@ -640,6 +900,7 @@ export function createPainterController({
                 const applyPaintedImage = (msg) => {
                     msg.extra ||= {};
                     msg.extra.media = Array.isArray(msg.extra.media) ? msg.extra.media : [];
+                    clearPendingFlip();
                     const item = {
                         url: r.url,
                         type: 'image',
@@ -714,21 +975,61 @@ export function createPainterController({
         });
     }
 
-    async function flipPassageImage(msgIndex, delta) {
-        const msg = store.state.session.lines[msgIndex + 1];
-        if (!msg?.extra?.media?.length) return;
+    function clearPendingFlip() {
+        if (!pendingFlip) return;
+        if (pendingFlip.timer) clearTimeout(pendingFlip.timer);
+        pendingFlip = null;
+    }
+
+    async function flushPendingFlip() {
+        const pf = pendingFlip;
+        if (!pf) return;
+        pendingFlip = null;
+        if (pf.timer) clearTimeout(pf.timer);
+        const { gen, msgIndex, msg, savedIdx } = pf;
+        if (!store.isCurrent(gen) || !msg?.extra?.media?.length) return;
+        const targetIdx = msg.extra.media_index;
+        if (targetIdx === savedIdx) return;
         await transactPassage(store, persistStory, msgIndex, (curMsg) => {
             if (!curMsg?.extra?.media?.length) return false;
-            const len = curMsg.extra.media.length;
-            const cur = Number.isInteger(curMsg.extra.media_index) ? curMsg.extra.media_index : len - 1;
-            curMsg.extra.media_index = (cur + delta + len) % len;
-            onRender?.();
+            curMsg.extra.media_index = targetIdx;
         }, {
             targetRef: msg,
             toast,
             errorMessage: 'Could not switch picture',
-            onRollback: () => onRender?.(),
+            quietConflict: true,
+            onRollback: () => {
+                if (msg?.extra) msg.extra.media_index = savedIdx;
+                onRender?.(msgIndex);
+            },
         });
+    }
+
+    function flipPassageImage(msgIndex, delta) {
+        const { session } = store.state;
+        const msg = session.lines[msgIndex + 1];
+        if (!msg?.extra?.media?.length) return Promise.resolve();
+        if (pendingFlip && pendingFlip.msg !== msg) void flushPendingFlip();
+        const len = msg.extra.media.length;
+        const cur = Number.isInteger(msg.extra.media_index) ? msg.extra.media_index : len - 1;
+        const next = (cur + delta + len) % len;
+        const savedIdx = (pendingFlip && pendingFlip.msg === msg) ? pendingFlip.savedIdx : cur;
+        if (pendingFlip?.timer) clearTimeout(pendingFlip.timer);
+        msg.extra.media_index = next;
+        onRender?.(msgIndex);
+        if (next === savedIdx) {
+            pendingFlip = null;
+            return Promise.resolve();
+        }
+        const gen = session.generation;
+        if (!flipSaveDelayMs) {
+            pendingFlip = { gen, msgIndex, msg, savedIdx, timer: 0 };
+            return flushPendingFlip();
+        }
+        const timer = setTimeout(() => { void flushPendingFlip(); }, flipSaveDelayMs);
+        timer?.unref?.();
+        pendingFlip = { gen, msgIndex, msg, savedIdx, timer };
+        return Promise.resolve();
     }
 
     async function deletePassageImage(msgIndex, mediaIndex) {
@@ -742,6 +1043,7 @@ export function createPainterController({
         try {
             if (!globalThis.confirm?.('Delete this picture?')) return;
             if (!store.isCurrent(gen)) return;
+            clearPendingFlip();
             let removed = null;
             const out = await transactPassage(store, persistStory, msgIndex, (curMsg) => {
                 const idx = Array.isArray(curMsg?.extra?.media) ? curMsg.extra.media.indexOf(targetItem) : -1;
@@ -754,12 +1056,12 @@ export function createPainterController({
                 } else {
                     curMsg.extra.media_index = Math.max(0, Math.min(curMsg.extra.media.length - 1, idx));
                 }
-                onRender?.();
+                onRender?.(msgIndex);
             }, {
                 targetRef: msg,
                 toast,
                 errorMessage: 'Could not update story',
-                onRollback: () => onRender?.(),
+                onRollback: () => onRender?.(msgIndex),
             });
             if (out.status === 'conflicted') {
                 if (lightbox.isOpen) lightbox.close();
@@ -781,8 +1083,77 @@ export function createPainterController({
         }
     }
 
-    async function runPortraitPaint({ kind, idPrefix, name, looks, hints = [], emptyMessage, onUpdated, savePortrait }) {
-        if (!looks) return toast(emptyMessage, 'info');
+    const NON_REF_MODEL_COPY = "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
+    const stagedKey = (bookName, cardUid) => `${String(bookName || '')}::${Number(cardUid)}`;
+
+    function getStagedPoses(bookName, cardUid) {
+        const m = stagedPoses.get(stagedKey(bookName, cardUid));
+        return m ? Object.assign(Object.create(null), m) : Object.create(null);
+    }
+
+    function busyPoseKeys(bookName, cardUid) {
+        return activeJob?.busyKey === stagedKey(bookName, cardUid) ? [...(activeJob.busySlots || [])] : [];
+    }
+
+    function discardStaged(urls = []) {
+        const clean = [...new Set((Array.isArray(urls) ? urls : [urls]).map(u => String(u || '').replace(/^\/+/, '')).filter(Boolean))];
+        for (const u of clean) pendingStaged.delete(u);
+        if (clean.length) void api.paintDiscardStaged?.(clean);
+    }
+
+    function discardStagedPoses(bookName, cardUid, slotKeys = null) {
+        const key = stagedKey(bookName, cardUid);
+        const map = stagedPoses.get(key);
+        if (!map) return;
+        const keys = Array.isArray(slotKeys) ? slotKeys : Object.keys(map);
+        const urls = [];
+        for (const k of keys) {
+            if (Object.hasOwn(map, k) && map[k]?.url) urls.push(map[k].url);
+            delete map[k];
+        }
+        if (!Object.keys(map).length) stagedPoses.delete(key);
+        if (urls.length) discardStaged(urls);
+    }
+
+    function discardStagedForCard(bookName, cardUid) {
+        if (cardUid === null || cardUid === undefined || Number.isNaN(Number(cardUid))) return;
+        const key = stagedKey(bookName, cardUid);
+        if (activeJob?.busyKey === key) {
+            void cancelActivePaint({ discardPartial: true }).then((res) => {
+                const urls = (res?.results || []).map(r => r?.url).filter(Boolean);
+                if (urls.length) discardStaged(urls);
+            });
+        }
+        discardStagedPoses(bookName, cardUid);
+    }
+
+    function onSessionClear(fn) {
+        if (typeof fn !== 'function') return () => {};
+        sessionHooks.add(fn);
+        return () => sessionHooks.delete(fn);
+    }
+
+    function resolveCardPortraitLooks(entry) {
+        const name = String(entry.comment || 'Character').trim();
+        const cardLooks = String(entry.depart_looks || '').replace(/\s+/g, ' ').trim();
+        const matchedPic = matchPictureCards(
+            applicablePictureCards(),
+            [name, cardLooks, entry.content].filter(Boolean).join('\n'),
+            name,
+        );
+        const picLookText = matchedPic
+            .map(c => c.line.replace(new RegExp(`^${escapeRegex(name)}:\\s*`, 'i'), '').trim())
+            .filter(Boolean)
+            .join('; ');
+        // Solo portraits intentionally omit depart_scale / depart_scale_note so tiny characters fill the frame.
+        const looks = [cardLooks, picLookText].filter(Boolean).join('; ')
+            || String(entry.content || '').replace(/\s+/g, ' ').trim();
+        const hints = matchedPic.map(c => c.hint).filter(Boolean);
+        return { name, looks, hints };
+    }
+
+    async function runPortraitPaint({ kind, idPrefix, name, looks, hints = [], refTagsList = [], useRefs = false, editMode = '', framing = 'chest-up', bodyOverride = '', emptyMessage, onUpdated, savePortrait }) {
+        if (!looks && !bodyOverride) return toast(emptyMessage, 'info');
         const { session } = store.state;
         if (!session.avatar || !session.file) return;
         if (activeJob) return toast('A picture is already being painted.', 'info');
@@ -790,9 +1161,10 @@ export function createPainterController({
         if (!(await checkPaintReady(gen))) return;
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
-        const body = `clear head-and-shoulders character portrait of ${name}, ${looks}, neutral uncluttered background, sharp focus on face`;
-        const prompt = assemblePaintPrompt({ stylePrefix: style.prefix, body, hints, maxLen: 2950 });
+        const body = bodyOverride || `${formatPortraitFraming(framing, name)}, ${looks}, neutral uncluttered background, sharp focus on face`;
+        const prompt = assemblePaintPrompt({ stylePrefix: style.prefix, body, hints, refs: refTagsList, maxLen: 2950 });
         const steps = Number(s.paintSteps) > 0 ? Number(s.paintSteps) : undefined;
+        const refs = Boolean(useRefs && refTagsList.length);
 
         await runPaintBatch({
             kind,
@@ -804,7 +1176,8 @@ export function createPainterController({
                 height: 1024,
                 ...(steps !== undefined ? { steps } : {}),
                 slot: 'standard',
-                refs: false,
+                refs,
+                ...(refs && editMode ? { edit_mode: editMode } : {}),
             }],
             onFinished: async (results) => {
                 if (!store.isCurrent(gen)) return;
@@ -827,6 +1200,541 @@ export function createPainterController({
         });
     }
 
+    async function readImageFileAsDataUrl(file) {
+        if (!file) throw new Error('Choose an image file first.');
+        if (file.size > 12 * 1024 * 1024) throw new Error('Image is too large (max 12 MB).');
+        if (file.type && !/^image\/(?:png|jpe?g|webp)$/i.test(file.type)) {
+            throw new Error('Please choose a PNG, JPEG, or WebP image.');
+        }
+        if (typeof globalThis.FileReader === 'function') {
+            return new Promise((resolve, reject) => {
+                const reader = new globalThis.FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => reject(new Error('Could not read image file.'));
+                reader.readAsDataURL(file);
+            });
+        }
+        if (typeof file.arrayBuffer === 'function') {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            let bin = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+                bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            const mime = file.type || 'image/jpeg';
+            return `data:${mime};base64,${globalThis.btoa(bin)}`;
+        }
+        throw new Error('Image upload is not supported in this browser.');
+    }
+
+    async function uploadPortraitFile(file) {
+        const data = await readImageFileAsDataUrl(file);
+        const character = store.state.session.character?.name || 'Depart Narrator';
+        const res = await api.uploadImage({ character, data }, store.state.session.controller.signal);
+        if (!res?.url) throw new Error('Server did not return an image URL.');
+        return res.url;
+    }
+
+    async function uploadCardPortrait(cardUid, file, onUpdated, { bookName = '', poseKey = '', poseLabel = '' } = {}) {
+        const { session } = store.state;
+        if (session.tryId) {
+            toast('Exit Try to upload saved portrait photos.', 'info');
+            return;
+        }
+        const gen = session.generation;
+        const targetBookData = typeof store.getBookData === 'function' ? store.getBookData(bookName) : session.bookData;
+        const entry = targetBookData?.entries?.[cardUid];
+        if (!entry) return;
+        let url = '';
+        try {
+            url = await uploadPortraitFile(file);
+        } catch (err) {
+            if (store.isCurrent(gen)) toast(err?.message || 'Could not upload portrait', 'error');
+            return;
+        }
+        if (!store.isCurrent(gen)) {
+            api.deleteImage?.({ path: url })?.catch?.(() => {});
+            return;
+        }
+        const rec = { url, uploaded: true, ...(poseLabel ? { label: poseLabel } : {}), createdAt: Date.now() };
+        let oldUrl = '';
+        await commitPaintedImage({
+            newUrl: url,
+            tryId: '',
+            save: () => transactBookEntry(store, persistBook, cardUid, (entries) => {
+                const targetEntry = (entries[cardUid] ||= entry);
+                if (poseKey) {
+                    targetEntry.depart_pose_portraits ||= {};
+                    oldUrl = targetEntry.depart_pose_portraits[poseKey]?.url || '';
+                    targetEntry.depart_pose_portraits[poseKey] = rec;
+                } else {
+                    oldUrl = getCardPortrait(targetEntry)?.url || '';
+                    targetEntry.depart_portrait = rec;
+                }
+            }, { bookName, toast, errorMessage: 'Could not save portrait' }),
+            getReplacedUrl: () => oldUrl,
+            onConflicted: () => onUpdated?.(),
+            onSaved: () => {
+                toast(poseLabel ? `${poseLabel} photo saved` : 'Portrait photo saved', 'ok');
+                onUpdated?.();
+            },
+        });
+    }
+
+    async function removeCardPortrait(cardUid, onUpdated, { bookName = '', poseKey = '' } = {}) {
+        const { session } = store.state;
+        const isExtra = Boolean(bookName && bookName !== session.book);
+        if (isExtra && session.tryId) {
+            toast('Shared Story Card books are read-only inside a Try.', 'info');
+            return;
+        }
+        let oldUrl = '';
+        const out = await transactBookEntry(store, persistBook, cardUid, (entries) => {
+            const targetEntry = entries[cardUid];
+            if (!targetEntry) return false;
+            if (poseKey) {
+                oldUrl = targetEntry.depart_pose_portraits?.[poseKey]?.url || '';
+                if (!oldUrl) return false;
+                delete targetEntry.depart_pose_portraits[poseKey];
+                if (!Object.keys(targetEntry.depart_pose_portraits).length) delete targetEntry.depart_pose_portraits;
+            } else {
+                oldUrl = getCardPortrait(targetEntry)?.url || '';
+                if (!oldUrl) return false;
+                delete targetEntry.depart_portrait;
+            }
+        }, { bookName, toast, errorMessage: 'Could not remove portrait' });
+        if (out.status === 'conflicted') { onUpdated?.(); return; }
+        if (out.status !== 'saved') return;
+        if (oldUrl) api.deleteImage?.({ path: oldUrl, tryId: session.tryId || '' })?.catch?.(() => {});
+        toast(poseKey ? 'Expression portrait removed' : 'Portrait removed', 'ok');
+        onUpdated?.();
+    }
+
+    async function paintPosePortrait(cardUid, poseSlot, onUpdated, { bookName = '' } = {}) {
+        const { session } = store.state;
+        if (session.tryId) {
+            toast(TRY_PORTRAIT_COPY, 'info');
+            return;
+        }
+        const entry = getBookEntry(bookName, cardUid);
+        if (!entry || !poseSlot?.key) return;
+        const basePort = getCardPortrait(entry);
+        if (!basePort?.url) {
+            toast('Paint or upload a portrait first.', 'info');
+            return;
+        }
+        const name = String(entry.comment || 'Character').trim();
+        const baseUrl = String(basePort.url).replace(/^\/+/, '');
+        const cues = String(entry.depart_expression_cues || '').replace(/\s+/g, ' ').trim();
+        const body = `${formatPortraitFraming('chest-up', name)}, ${poseSlot.paintPrompt || poseSlot.label}${cues ? `, ${cues}` : ''}, neutral uncluttered background, sharp focus on face`;
+        await runPortraitPaint({
+            kind: 'pose-portrait',
+            idPrefix: `pose-${cardUid}-${poseSlot.key}`,
+            name: `${name} (${poseSlot.label})`,
+            looks: poseSlot.paintPrompt || poseSlot.label,
+            bodyOverride: body,
+            refTagsList: [formatRefTag(name, baseUrl)].filter(Boolean),
+            useRefs: true,
+            editMode: 'pose',
+            emptyMessage: 'Add a base portrait first.',
+            onUpdated,
+            savePortrait: (rec, setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {
+                const targetEntry = (entries[cardUid] ||= entry);
+                targetEntry.depart_pose_portraits ||= {};
+                setOldUrl(targetEntry.depart_pose_portraits[poseSlot.key]?.url || '');
+                targetEntry.depart_pose_portraits[poseSlot.key] = { ...rec, label: poseSlot.label };
+            }, { bookName, toast, errorMessage: 'Could not save expression portrait' }),
+        });
+    }
+
+    async function commitStagedPortraits({ cardUid, bookName = '', picks = [], discardUrls = [] } = {}) {
+        const { session } = store.state;
+        if (session.tryId) {
+            toast(TRY_PORTRAIT_COPY, 'info');
+            return { status: 'blocked' };
+        }
+        const isExtra = Boolean(bookName && bookName !== session.book);
+        if (isExtra && session.tryId) {
+            toast('Shared Story Card books are read-only inside a Try.', 'info');
+            return { status: 'blocked' };
+        }
+        const gen = session.generation;
+        const cleanPicks = (Array.isArray(picks) ? picks : []).filter(p => p?.url);
+        if (!cleanPicks.length) return { status: 'noop' };
+        const keepUrls = cleanPicks.map(p => String(p.url).replace(/^\/+/, ''));
+        const dropUrls = (Array.isArray(discardUrls) ? discardUrls : []).map(u => String(u || '').replace(/^\/+/, '')).filter(Boolean);
+
+        let res;
+        try {
+            res = await api.paintCommitStaged({
+                keepUrls,
+                discardUrls: dropUrls,
+                avatar: session.avatar || '',
+                chat: session.file || '',
+            }, session.controller.signal);
+        } catch (err) {
+            toast(formatPaintError(err, 'Could not save portrait'), 'error');
+            return { status: 'error' };
+        }
+        for (const u of [...keepUrls, ...dropUrls]) pendingStaged.delete(u);
+        const committed = res?.committed || {};
+        const diskFor = (u) => committed[u] || committed[`/${u}`] || '';
+        const resolved = cleanPicks.map((p, idx) => ({ ...p, diskUrl: diskFor(keepUrls[idx]) }));
+        const diskUrls = resolved.map(p => p.diskUrl).filter(Boolean);
+        const cleanupDisk = () => {
+            for (const u of diskUrls) api.deleteImage?.({ path: u, tryId: '' })?.catch?.(() => {});
+        };
+        if (resolved.some(p => !p.diskUrl)) {
+            cleanupDisk();
+            toast('Staged portrait expired — please paint again.', 'error');
+            return { status: 'error', consumed: true };
+        }
+        if (!store.isCurrent(gen)) {
+            cleanupDisk();
+            return { status: 'stale', consumed: true };
+        }
+        const replacedOldUrls = [];
+        const entryFallback = getBookEntry(bookName, cardUid);
+        const out = await transactBookEntry(store, persistBook, cardUid, (entries) => {
+            const targetEntry = (entries[cardUid] ||= entryFallback);
+            if (!targetEntry) return false;
+            replacedOldUrls.length = 0;
+            for (const p of resolved) {
+                const rec = {
+                    url: p.diskUrl,
+                    ...(p.prompt ? { prompt: p.prompt } : {}),
+                    ...(p.seed !== undefined ? { seed: p.seed } : {}),
+                    ...(p.slotKey && p.label ? { label: p.label } : {}),
+                    createdAt: Date.now(),
+                };
+                if (p.slotKey) {
+                    targetEntry.depart_pose_portraits ||= {};
+                    const old = Object.hasOwn(targetEntry.depart_pose_portraits, p.slotKey)
+                        ? (targetEntry.depart_pose_portraits[p.slotKey]?.url || '')
+                        : '';
+                    if (old) replacedOldUrls.push(old);
+                    targetEntry.depart_pose_portraits[p.slotKey] = rec;
+                } else {
+                    const old = getCardPortrait(targetEntry)?.url || '';
+                    if (old) replacedOldUrls.push(old);
+                    targetEntry.depart_portrait = rec;
+                }
+            }
+        }, { bookName, toast, errorMessage: 'Could not save portrait' });
+
+        if (out.status !== 'saved') {
+            cleanupDisk();
+            return { ...out, consumed: true };
+        }
+        const keptSet = new Set(diskUrls);
+        for (const old of replacedOldUrls) {
+            if (old && !keptSet.has(old)) api.deleteImage?.({ path: old, tryId: '' })?.catch?.(() => {});
+        }
+        // Clear any superseded staged pose entry (e.g. after chaining Tweak… on an unkept .is-new tile).
+        const sKey = stagedKey(bookName, cardUid);
+        const sMap = stagedPoses.get(sKey);
+        if (sMap) {
+            const handled = new Set([...keepUrls, ...dropUrls]);
+            const extraDiscard = [];
+            for (const p of resolved) {
+                if (!p.slotKey || !Object.hasOwn(sMap, p.slotKey)) continue;
+                const staleUrl = String(sMap[p.slotKey]?.url || '').replace(/^\/+/, '');
+                if (staleUrl && !handled.has(staleUrl)) extraDiscard.push(staleUrl);
+                delete sMap[p.slotKey];
+            }
+            if (!Object.keys(sMap).length) stagedPoses.delete(sKey);
+            if (extraDiscard.length) discardStaged(extraDiscard);
+        }
+        return out;
+    }
+
+    async function keepStagedPoses(cardUid, slotKeys, onUpdated, { bookName = '' } = {}) {
+        const key = stagedKey(bookName, cardUid);
+        const map = stagedPoses.get(key);
+        if (!map) return;
+        const keys = (Array.isArray(slotKeys) ? slotKeys : [slotKeys]).filter(k => Object.hasOwn(map, k) && map[k]?.url);
+        if (!keys.length) return;
+        const picks = keys.map(k => ({
+            slotKey: k,
+            label: map[k].label || '',
+            url: map[k].url,
+            prompt: map[k].prompt || '',
+            seed: map[k].seed,
+        }));
+        const out = await commitStagedPortraits({ cardUid, bookName, picks });
+        if (out?.status === 'saved' || out?.status === 'conflicted' || out?.consumed) {
+            const liveMap = stagedPoses.get(key);
+            if (liveMap) {
+                for (const k of keys) delete liveMap[k];
+                if (!Object.keys(liveMap).length) stagedPoses.delete(key);
+            }
+            if (out.status === 'saved') {
+                toast(picks.length === 1 ? `${shortSlotLabel(picks[0].label || picks[0].slotKey)} updated` : `Saved ${picks.length} expression portraits`, 'ok');
+            }
+            onUpdated?.();
+        }
+    }
+
+    async function paintMissingExpressions(cardUid, slots, onUpdated, { bookName = '' } = {}) {
+        const empty = { results: [], failed: [], cancelled: false };
+        const { session } = store.state;
+        if (session.tryId) {
+            toast(TRY_PORTRAIT_COPY, 'info');
+            return empty;
+        }
+        const entry = getBookEntry(bookName, cardUid);
+        const basePort = getCardPortrait(entry);
+        if (!entry || !basePort?.url) {
+            toast('Paint or upload a portrait first.', 'info');
+            return empty;
+        }
+        const slotList = (Array.isArray(slots) ? slots : [slots]).filter(s => s?.key);
+        if (!slotList.length) return empty;
+        if (activeJob) {
+            toast('A picture is already being painted.', 'info');
+            return empty;
+        }
+        const gen = session.generation;
+        if (!(await checkPaintReady(gen))) return empty;
+        if (!refCaps({ mature: false }).refsEnabled) {
+            toast(NON_REF_MODEL_COPY, 'info');
+            return empty;
+        }
+        const key = stagedKey(bookName, cardUid);
+        discardStagedPoses(bookName, cardUid, slotList.map(s => s.key));
+
+        const s = store.activeSettings();
+        const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
+        const steps = Number(s.paintSteps) > 0 ? Number(s.paintSteps) : undefined;
+        const name = String(entry.comment || 'Character').trim();
+        const baseUrl = String(basePort.url).replace(/^\/+/, '');
+        const cues = String(entry.depart_expression_cues || '').replace(/\s+/g, ' ').trim();
+        const stamp = Date.now().toString(36);
+        const itemById = new Map();
+        const items = slotList.map((slot, idx) => {
+            const body = `${formatPortraitFraming('chest-up', name)}, ${slot.paintPrompt || slot.label}${cues ? `, ${cues}` : ''}, neutral uncluttered background, sharp focus on face`;
+            const prompt = assemblePaintPrompt({ stylePrefix: style.prefix, body, refs: [formatRefTag(name, baseUrl)].filter(Boolean), maxLen: 2950 });
+            const id = `pose-${cardUid}-${slot.key}-${stamp}-${idx}`;
+            const item = {
+                id,
+                _slotKey: slot.key,
+                _label: shortSlotLabel(slot.label),
+                prompt,
+                width: 768,
+                height: 1024,
+                ...(steps !== undefined ? { steps } : {}),
+                slot: 'standard',
+                refs: true,
+                edit_mode: 'pose',
+            };
+            itemById.set(id, { slot, prompt });
+            return item;
+        });
+
+        const ensureMap = () => {
+            let map = stagedPoses.get(key);
+            if (!map) { map = Object.create(null); stagedPoses.set(key, map); }
+            return map;
+        };
+        const out = await runPaintBatch({
+            items,
+            ephemeral: true,
+            kind: 'pose-portrait',
+            label: `${name} expressions`,
+            busyKey: key,
+            busySlots: slotList.map(sl => sl.key),
+            silentErrors: true,
+            onStart: () => onUpdated?.(),
+            onChunkDone: (chunkRes) => {
+                if (!store.isCurrent(gen) || !chunkRes.length) return;
+                const map = ensureMap();
+                for (const r of chunkRes) {
+                    const meta = itemById.get(r.id);
+                    if (meta && r.url) {
+                        map[meta.slot.key] = { url: r.url, prompt: meta.prompt, seed: r.seed, label: meta.slot.label };
+                    }
+                }
+                onUpdated?.();
+            },
+        });
+        if (!store.isCurrent(gen)) return out;
+
+        const map = ensureMap();
+        let gotCount = 0;
+        for (const r of out.results) {
+            const meta = itemById.get(r.id);
+            if (meta && r.url) {
+                map[meta.slot.key] = { url: r.url, prompt: meta.prompt, seed: r.seed, label: meta.slot.label };
+                gotCount++;
+            }
+        }
+        let failCount = 0;
+        if (gotCount > 0 && !out.cancelled) {
+            for (const f of out.failed) {
+                const meta = itemById.get(f.id);
+                if (meta && !map[meta.slot.key]?.url) {
+                    map[meta.slot.key] = { failed: true, message: f.message || 'Painting failed' };
+                    failCount++;
+                }
+            }
+        }
+        if (!Object.keys(map).length) stagedPoses.delete(key);
+
+        if (out.cancelled) {
+            if (gotCount > 0) toast(`Stopped — ${gotCount} new expression${gotCount === 1 ? '' : 's'} ready to review`, 'info');
+        } else if (gotCount === 0) {
+            if (!out.unavailable) toast(out.error || out.failed[0]?.message || 'Could not paint expression portrait', 'error');
+        } else if (failCount > 0) {
+            toast(`Painted ${gotCount} of ${slotList.length} — tap the red tile to retry`, 'info');
+        } else {
+            toast(gotCount === 1 ? `${shortSlotLabel(slotList[0].label)} ready to review` : `${gotCount} new expressions ready to review`, 'ok');
+        }
+        onUpdated?.();
+        return out;
+    }
+
+    async function paintPortraitVariants({
+        cardUid,
+        bookName = '',
+        slot = null,
+        source = null,
+        mode = 'tweak',
+        request = '',
+        count = 1,
+        framing = 'chest-up',
+        onProgress = null,
+    } = {}) {
+        const empty = { results: [], failed: [], cancelled: false };
+        const { session } = store.state;
+        if (session.tryId) {
+            toast(TRY_PORTRAIT_COPY, 'info');
+            return empty;
+        }
+        const entry = getBookEntry(bookName, cardUid);
+        if (!entry || !source?.url) return empty;
+        if (activeJob) {
+            toast('A picture is already being painted.', 'info');
+            return empty;
+        }
+        const gen = session.generation;
+        if (!(await checkPaintReady(gen))) return empty;
+        if (!refCaps({ mature: false }).refsEnabled) {
+            toast(NON_REF_MODEL_COPY, 'info');
+            return empty;
+        }
+        const editMode = mode === 'derive' ? 'derive' : 'tweak';
+        const s = store.activeSettings();
+        const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
+        const steps = Number(s.paintSteps) > 0 ? Number(s.paintSteps) : undefined;
+        const { name, looks, hints } = resolveCardPortraitLooks(entry);
+        const refOwner = String(source.owner || name).trim() || name;
+        const srcUrl = String(source.url).replace(/^\/+/, '');
+        const cleanReq = String(request || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const framed = formatPortraitFraming(framing, name);
+        let body;
+        if (editMode === 'derive') {
+            body = [framed, looks, cleanReq].filter(Boolean).join(', ') + ', neutral uncluttered background, sharp focus on face';
+        } else {
+            const slotClause = slot?.label ? `, ${slot.paintPrompt || slot.label}` : '';
+            body = `${framed}${slotClause}${cleanReq ? `, ${cleanReq}` : ''}`;
+        }
+        const prompt = assemblePaintPrompt({
+            stylePrefix: style.prefix,
+            body,
+            hints: editMode === 'derive' ? hints : [],
+            refs: [formatRefTag(refOwner, srcUrl)].filter(Boolean),
+            maxLen: 2950,
+        });
+        const total = count === 3 ? 3 : 1;
+        const stamp = Date.now().toString(36);
+        const usedSeeds = new Set();
+        const items = Array.from({ length: total }, (_, idx) => {
+            let seed = Math.floor(Math.random() * 2 ** 31);
+            while (usedSeeds.has(seed)) seed = (seed + 1) % 2 ** 31;
+            usedSeeds.add(seed);
+            return {
+                id: `${editMode}-${cardUid}-${stamp}-${idx}`,
+                _label: total > 1 ? `version ${idx + 1}` : (editMode === 'derive' ? name : `${name} tweak`),
+                prompt,
+                seed,
+                width: 768,
+                height: 1024,
+                ...(steps !== undefined ? { steps } : {}),
+                slot: 'standard',
+                refs: true,
+                edit_mode: editMode,
+            };
+        });
+
+        const out = await runPaintBatch({
+            items,
+            ephemeral: true,
+            kind: editMode,
+            label: editMode === 'derive' ? `${name} from ${refOwner}` : `${name} tweak`,
+            silentErrors: true,
+            onProgress,
+        });
+        const results = out.results.map(r => ({ ...r, prompt }));
+        if (!out.cancelled && !results.length && !out.unavailable) {
+            toast(out.error || out.failed[0]?.message || 'Could not paint portrait', 'error');
+        }
+        return { ...out, results };
+    }
+
+    async function uploadPlayerPortrait(file, onUpdated) {
+        const { session } = store.state;
+        if (!session.lines.length) return;
+        if (session.tryId) {
+            toast('Exit Try to upload a saved player portrait.', 'info');
+            return;
+        }
+        const gen = session.generation;
+        let url = '';
+        try {
+            url = await uploadPortraitFile(file);
+        } catch (err) {
+            if (store.isCurrent(gen)) toast(err?.message || 'Could not upload portrait', 'error');
+            return;
+        }
+        if (!store.isCurrent(gen)) {
+            api.deleteImage?.({ path: url })?.catch?.(() => {});
+            return;
+        }
+        const rec = { url, uploaded: true, createdAt: Date.now() };
+        let oldUrl = '';
+        await commitPaintedImage({
+            newUrl: url,
+            tryId: '',
+            save: () => transactMeta(store, persistStory, (curMeta) => {
+                curMeta.portraits ||= {};
+                oldUrl = curMeta.portraits.player?.url || '';
+                curMeta.portraits.player = rec;
+            }, { toast, errorMessage: 'Could not save portrait' }),
+            getReplacedUrl: () => oldUrl,
+            onConflicted: () => onUpdated?.(),
+            onSaved: () => {
+                toast('Player portrait saved', 'ok');
+                onUpdated?.();
+            },
+        });
+    }
+
+    async function removePlayerPortrait(onUpdated) {
+        const { session } = store.state;
+        if (!session.lines.length) return;
+        let oldUrl = '';
+        const out = await transactMeta(store, persistStory, (curMeta) => {
+            oldUrl = curMeta.portraits?.player?.url || '';
+            if (!oldUrl) return false;
+            delete curMeta.portraits.player;
+            if (!Object.keys(curMeta.portraits).length) delete curMeta.portraits;
+        }, { toast, errorMessage: 'Could not remove portrait' });
+        if (out.status === 'conflicted') { onUpdated?.(); return; }
+        if (out.status !== 'saved') return;
+        if (oldUrl) api.deleteImage?.({ path: oldUrl, tryId: session.tryId || '' })?.catch?.(() => {});
+        toast('Player portrait removed', 'ok');
+        onUpdated?.();
+    }
+
     async function paintPortrait(cardUid, onUpdated, { bookName = '' } = {}) {
         const { session } = store.state;
         const isExtra = Boolean(bookName && bookName !== session.book);
@@ -834,29 +1742,15 @@ export function createPainterController({
             toast('Shared Story Card books are read-only inside a Try.', 'info');
             return;
         }
-        const targetBookData = typeof store.getBookData === 'function' ? store.getBookData(bookName) : session.bookData;
-        const entry = targetBookData?.entries?.[cardUid];
+        const entry = getBookEntry(bookName, cardUid);
         if (!entry) return;
-        const name = String(entry.comment || 'Character').trim();
-        const cardLooks = String(entry.depart_looks || '').replace(/\s+/g, ' ').trim();
-        const matchedPic = matchPictureCards(
-            applicablePictureCards(),
-            [name, cardLooks, entry.content].filter(Boolean).join('\n'),
-            name,
-        );
-        const picLookText = matchedPic
-            .map(c => c.line.replace(new RegExp(`^${escapeRegex(name)}:\\s*`, 'i'), '').trim())
-            .filter(Boolean)
-            .join('; ');
-        const combinedLooks = [cardLooks, picLookText].filter(Boolean).join('; ')
-            || String(entry.content || '').replace(/\s+/g, ' ').trim();
-        const portraitHints = matchedPic.map(c => c.hint).filter(Boolean);
+        const { name, looks, hints } = resolveCardPortraitLooks(entry);
         await runPortraitPaint({
             kind: 'portrait',
             idPrefix: `portrait-${cardUid}`,
             name,
-            looks: combinedLooks,
-            hints: portraitHints,
+            looks,
+            hints,
             emptyMessage: 'Add an Appearance or description before painting a portrait.',
             onUpdated,
             savePortrait: (rec, setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {
@@ -893,7 +1787,24 @@ export function createPainterController({
     }
 
     function clearSession() {
-        void cancelActivePaint();
+        clearPendingFlip();
+        for (const fn of [...sessionHooks]) {
+            try { fn(); } catch { /* ignore */ }
+        }
+        const urls = new Set(pendingStaged);
+        for (const map of stagedPoses.values()) {
+            for (const v of Object.values(map)) {
+                if (v?.url) urls.add(String(v.url).replace(/^\/+/, ''));
+            }
+        }
+        stagedPoses.clear();
+        pendingStaged.clear();
+        paintCaps = { ...paintCaps, loraChars: [] };
+        if (urls.size) void api.paintDiscardStaged?.([...urls]);
+        void cancelActivePaint({ discardPartial: true }).then((res) => {
+            const extra = (res?.results || []).map(r => r?.url).filter(Boolean);
+            if (extra.length) discardStaged(extra);
+        });
         updateBanner(null);
         lightbox.close();
     }
@@ -904,12 +1815,32 @@ export function createPainterController({
         get isPainting() { return !!activeJob; },
         get lightboxOpen() { return lightbox.isOpen; },
         refreshImageModels,
+        previewNextShot,
+        portraitRefState,
         paintPassage,
         flipPassageImage,
+        flushPendingFlip,
         deletePassageImage,
         paintPortrait,
+        paintPosePortrait,
+        paintMissingExpressions,
+        paintPortraitVariants,
+        commitStagedPortraits,
+        keepStagedPoses,
+        getStagedPoses,
+        busyPoseKeys,
+        discardStaged,
+        discardStagedPoses,
+        discardStagedForCard,
+        onSessionClear,
+        uploadCardPortrait,
+        removeCardPortrait,
         paintPlayerPortrait,
+        uploadPlayerPortrait,
+        removePlayerPortrait,
         getCardPortrait,
+        getCardPosePortraits,
+        getExpressionSlots,
         getPlayerPortrait,
         openLightbox: lightbox.open,
         closeLightbox: lightbox.close,

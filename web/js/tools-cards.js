@@ -2,8 +2,19 @@
  * Story Tools — Tab 2: Cards (Story Cards + AI Writer + Portraits + Voices + Picture Cards).
  */
 import { escapeHtml } from '../../shared/lib/text.js';
-import { CARD_TYPES, CARD_EXTRA_FIELDS, createDefaultCardEntry, nextCardUid } from '../../shared/lib/cards.js';
+import { CARD_TYPES, CARD_EXTRA_FIELDS, CARD_CAST_FIELDS, createDefaultCardEntry, nextCardUid, sanitizeCardCastFields } from '../../shared/lib/cards.js';
+import { CHARACTER_SCALES } from '../../shared/lib/pictures.js';
 import { normalizeImageUrl } from './painter.js';
+import {
+    expressionSheetModel,
+    renderExpressionBox,
+    mountExpressionBox,
+    readExpressionFields,
+    openPortraitStudio,
+    NON_REF_COPY,
+    TRY_COPY,
+    NO_BASE_COPY,
+} from './portrait-studio.js';
 import { transactBookEntry, transactMeta } from './persistence.js';
 
 const CARD_EXTRA_INPUT_IDS = {
@@ -15,8 +26,14 @@ const CARD_EXTRA_INPUT_IDS = {
     depart_hidden: '#cHidden',
 };
 
+const canonicalJson = (obj) => JSON.stringify(obj, (_, v) => (
+    v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]]))
+        : v
+));
+
 export function renderCardsTab(ctx) {
-    const { bodyEl, store, toast, voices, painter, continuity, onSaveBook, onSaveMeta, onReloadExtraBooks, state } = ctx;
+    const { bodyEl, store, toast, openModal, voices, painter, continuity, onSaveBook, onSaveMeta, onReloadExtraBooks, state } = ctx;
     const { session } = store.state;
     const gen = session.generation;
     const safeRerender = () => {
@@ -26,11 +43,17 @@ export function renderCardsTab(ctx) {
     };
     const rerender = () => renderCardsTab(ctx);
     const clearCardEdit = ctx.clearCardEdit || (() => {
+        const prevBook = state.editingCardBook;
+        const prevUid = state.editingCardUid;
         state.editingCardUid = null;
         state.editingCardBook = '';
         state.editingDraft = null;
         state.draftNewEntry = null;
         state.aiDraftState = null;
+        state.cardExprOpen = false;
+        state.cardExprSel = '';
+        state.showScaleNote = false;
+        if (prevUid !== null) painter?.discardStagedForCard?.(prevBook, prevUid);
     });
 
     function readCardFormValues(baseCard, uidOverride = null, bookName = '') {
@@ -44,16 +67,40 @@ export function renderCardsTab(ctx) {
         for (const field of CARD_EXTRA_FIELDS) {
             extras[field] = bodyEl.querySelector(CARD_EXTRA_INPUT_IDS[field])?.value ?? baseCard[field] ?? '';
         }
+        const scaleChips = Array.from(bodyEl.querySelectorAll?.('[data-card-scale]') || []);
+        const activeScaleEl = scaleChips.find(el => el.classList?.contains?.('is-active'));
+        const scaleNoteEl = bodyEl.querySelector('#cScaleNote');
+        const exprFields = readExpressionFields(bodyEl);
+        const castFields = sanitizeCardCastFields({
+            depart_scale: scaleChips.length ? (activeScaleEl?.dataset?.cardScale || '') : baseCard.depart_scale,
+            depart_scale_note: (scaleChips.length && scaleNoteEl && typeof scaleNoteEl.value === 'string')
+                ? scaleNoteEl.value
+                : baseCard.depart_scale_note,
+            depart_expression_cues: Object.hasOwn(exprFields, 'depart_expression_cues')
+                ? exprFields.depart_expression_cues
+                : baseCard.depart_expression_cues,
+            depart_mood_words: Object.hasOwn(exprFields, 'depart_mood_words')
+                ? exprFields.depart_mood_words
+                : baseCard.depart_mood_words,
+        });
+        const baseClean = { ...baseCard };
+        for (const f of CARD_CAST_FIELDS) delete baseClean[f];
+        delete baseClean.depart_speaker_id;
+        delete baseClean.depart_portrait;
+        delete baseClean.depart_pose_portraits;
+        const mediaSource = live || baseCard;
         return {
-            ...baseCard,
-            ...(live?.depart_speaker_id ? { depart_speaker_id: live.depart_speaker_id } : {}),
-            ...(live?.depart_portrait ? { depart_portrait: live.depart_portrait } : {}),
+            ...baseClean,
+            ...(mediaSource?.depart_speaker_id ? { depart_speaker_id: mediaSource.depart_speaker_id } : {}),
+            ...(mediaSource?.depart_portrait ? { depart_portrait: mediaSource.depart_portrait } : {}),
+            ...(mediaSource?.depart_pose_portraits ? { depart_pose_portraits: mediaSource.depart_pose_portraits } : {}),
             uid,
             comment: name,
             depart_type: bodyEl.querySelector('#cKind')?.value || baseCard.depart_type || 'character',
             key: keys.length ? keys : [name],
             content: bodyEl.querySelector('#cContent')?.value ?? baseCard.content ?? '',
             ...extras,
+            ...castFields,
             constant: !!bodyEl.querySelector('#cConst')?.checked,
             disable: !!bodyEl.querySelector('#cDisable')?.checked,
         };
@@ -109,12 +156,46 @@ export function renderCardsTab(ctx) {
             : createDefaultCardEntry({ uid: state.editingCardUid }));
         let card = baseCard;
         if (state.editingDraft && state.editingDraft.uid === state.editingCardUid) {
-            const { depart_portrait: _p, depart_speaker_id: _s, ...draftFields } = state.editingDraft;
+            const { depart_portrait: _p, depart_pose_portraits: _pp, depart_speaker_id: _s, ...draftFields } = state.editingDraft;
             card = { ...baseCard, ...draftFields };
         }
-        const portrait = painter?.getCardPortrait(card);
-        const activeDraft = state.aiDraftState?.uid === state.editingCardUid ? state.aiDraftState : null;
+        const editingUid = state.editingCardUid;
         const hasSavedCard = !!stored;
+        const portrait = painter?.getCardPortrait(card);
+        const portraitUrl = normalizeImageUrl(portrait?.url);
+        const posePortraits = painter?.getCardPosePortraits?.(card) || {};
+        const stagedPoses = painter?.getStagedPoses?.(targetBook, state.editingCardUid) || {};
+        const busyPoseKeys = painter?.busyPoseKeys?.(targetBook, state.editingCardUid) || [];
+        const exprSlots = painter?.getExpressionSlots?.() || [];
+        const poseCount = Object.keys(posePortraits).length;
+        const isTry = Boolean(session.tryId);
+        const refState = painter?.portraitRefState?.() || { offline: false, refsEnabled: true, offReason: '' };
+        const painterOffline = Boolean(refState.offline);
+        const paintBaseLocked = Boolean(readOnlyTry || painterOffline);
+        const canUseRefs = Boolean(!painterOffline && !isTry && !readOnlyTry && refState.refsEnabled);
+        const allEntries = typeof store.getAllBookEntries === 'function'
+            ? store.getAllBookEntries()
+            : Object.values(session.bookData?.entries || {}).map(entry => ({ book: '', entry }));
+        const hasOtherPortrait = allEntries.some(r =>
+            r.entry && !r.entry.disable && r.entry.depart_type !== 'location'
+            && !(Number(r.entry.uid) === Number(state.editingCardUid) && (r.book || '') === targetBook)
+            && Boolean(painter?.getCardPortrait?.(r.entry)?.url),
+        );
+        const showExpressions = hasSavedCard && (card.depart_type === 'character' || poseCount > 0 || Object.keys(stagedPoses).length > 0);
+        const exprModel = showExpressions && exprSlots.length
+            ? expressionSheetModel({ slots: exprSlots, posePortraits, staged: stagedPoses, busyKeys: busyPoseKeys })
+            : null;
+        const exprBlockedReason = painterOffline
+            ? "Picture painting isn't set up."
+            : (isTry ? TRY_COPY : (!portrait?.url ? NO_BASE_COPY : (!refState.refsEnabled ? NON_REF_COPY : '')));
+        const portraitStatusHtml = painterOffline
+            ? '<div class="dep-muted dep-text-xs">Picture painting isn\'t set up. <a class="dep-inline-link" href="/help#painting">Set up painting</a></div>'
+            : (isTry
+                ? `<div class="dep-muted dep-text-xs">${escapeHtml(TRY_COPY)}</div>`
+                : (!refState.refsEnabled ? `<div class="dep-muted dep-text-xs">${escapeHtml(NON_REF_COPY)}</div>` : ''));
+        const showSize = card.depart_type === 'character' || Boolean(card.depart_scale || card.depart_scale_note);
+        const showScaleNote = Boolean(state.showScaleNote || card.depart_scale_note);
+        const activeDraft = state.aiDraftState?.uid === state.editingCardUid ? state.aiDraftState : null;
 
         bodyEl.innerHTML = `
             <div class="dep-card-row">
@@ -129,17 +210,38 @@ export function renderCardsTab(ctx) {
             ${hasSavedCard ? `
             <div class="dep-card dep-card-compact">
                 <div class="dep-card-portrait-row">
-                    ${portrait?.url
-                        ? `<img id="cardPortraitImg" class="dep-portrait-thumb" src="${escapeHtml(normalizeImageUrl(portrait.url))}" alt="Portrait" />`
+                    ${portraitUrl
+                        ? `<img id="cardPortraitImg" class="dep-portrait-thumb" src="${escapeHtml(portraitUrl)}" alt="Portrait" />`
                         : '<div class="dep-portrait-thumb dep-portrait-empty">No photo</div>'}
                     <div class="dep-flex-1 dep-stack-sm">
-                        <div class="dep-muted">Character portrait (used as visual reference in scenes)</div>
+                        <div class="dep-muted">Character portrait (used as visual reference in scenes) <small><a class="dep-inline-link" href="/guide#cast-portraits" target="_blank" rel="noopener">Learn more</a></small></div>
+                        ${portraitStatusHtml}
                         <div class="dep-row-wrap">
-                            <button id="btnPaintPortrait" type="button" class="dep-chip dep-chip-accent" data-paint-action="portrait" data-idle-label="${portrait?.url ? 'Repaint portrait' : 'Paint portrait'}"${readOnlyTry ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${readOnlyTry || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : (portrait?.url ? 'Repaint portrait' : 'Paint portrait')}</button>
+                            <button id="btnPaintPortrait" type="button" class="dep-chip dep-chip-accent" data-paint-action="portrait" data-idle-label="${portrait?.url ? 'Repaint portrait' : 'Paint portrait'}"${paintBaseLocked ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${paintBaseLocked || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : (portrait?.url ? 'Repaint portrait' : 'Paint portrait')}</button>
+                            ${portrait?.url
+                                ? `<button id="btnTweakPortrait" type="button" class="dep-chip" data-paint-action="tweak" data-idle-label="Tweak…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Tweak…'}</button>`
+                                : (hasOtherPortrait ? `<button id="btnMatchPortrait" type="button" class="dep-chip" data-paint-action="derive" data-idle-label="Match another character…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Match another character…'}</button>` : '')}
+                            <button id="btnUploadPortrait" type="button" class="dep-chip" ${readOnlyTry || isTry ? 'disabled title="Exit Try to upload saved portrait photos"' : ''}>Upload photo</button>
+                            ${portrait?.url && !readOnlyTry ? '<button id="btnRemovePortrait" type="button" class="dep-chip dep-chip-danger">Remove</button>' : ''}
+                            <input id="cardPortraitFile" type="file" accept="image/png,image/jpeg,image/webp" hidden />
                         </div>
                     </div>
                 </div>
             </div>` : ''}
+
+            ${exprModel ? String(renderExpressionBox({
+                card,
+                slots: exprSlots,
+                model: exprModel,
+                open: state.cardExprOpen,
+                sheetOpts: {
+                    selectedKey: state.cardExprSel,
+                    blockedReason: exprBlockedReason,
+                    painting: Boolean(store.state.painting),
+                    isTry,
+                    readOnly: readOnlyTry,
+                },
+            })) : ''}
 
             ${!readOnlyTry ? `
             <details class="dep-studio-box" ${activeDraft ? 'open' : ''}>
@@ -199,6 +301,22 @@ export function renderCardsTab(ctx) {
                 <label for="cLooks">Appearance (used in story &amp; pictures)</label>
                 <textarea id="cLooks" class="dep-input" rows="2">${escapeHtml(card.depart_looks || '')}</textarea>
             </div>
+            ${showSize ? `
+            <div class="dep-field" id="cSizeField">
+                <div class="dep-row dep-items-center">
+                    <label id="cSizeLbl">Size</label>
+                    <small><a class="dep-inline-link" href="/guide#character-size" target="_blank" rel="noopener" aria-label="Learn about character size">?</a></small>
+                </div>
+                <div class="dep-row-wrap dep-items-center dep-size-chips" role="radiogroup" aria-labelledby="cSizeLbl">
+                    ${Object.values(CHARACTER_SCALES).map(sc => `<button type="button" class="dep-chip${card.depart_scale === sc.id ? ' is-active' : ''}" role="radio" aria-checked="${card.depart_scale === sc.id ? 'true' : 'false'}" data-card-scale="${sc.id}">${escapeHtml(sc.label)}</button>`).join('')}
+                    ${!showScaleNote ? '<button type="button" id="btnAddScaleNote" class="dep-link-btn">+ compared to…</button>' : ''}
+                </div>
+                ${showScaleNote ? `
+                <div class="dep-field">
+                    <label for="cScaleNote">Compared to (optional)</label>
+                    <input id="cScaleNote" class="dep-input" maxlength="120" placeholder="e.g. comes up to Mira's knee" value="${escapeHtml(card.depart_scale_note || '')}" />
+                </div>` : ''}
+            </div>` : ''}
             <div class="dep-field">
                 <label for="cPersonality">Personality &amp; motives</label>
                 <input id="cPersonality" class="dep-input" value="${escapeHtml(card.depart_personality || '')}" />
@@ -238,17 +356,38 @@ export function renderCardsTab(ctx) {
             }
         }
 
-        bodyEl.querySelector('#cardPortraitImg')?.addEventListener('click', () => {
-            if (portrait?.url) painter?.openLightbox([{ url: portrait.url, title: `${card.comment} portrait` }], 0);
-        });
-        bodyEl.querySelector('#btnPaintPortrait')?.addEventListener('click', async () => {
-            if (readOnlyTry || store.state.painting) return;
+        const openCardPortraitLightbox = (startUrl) => {
+            const gallery = [
+                ...(portrait?.url ? [{ url: portrait.url, title: `${card.comment} portrait` }] : []),
+                ...exprSlots
+                    .map(s => ({ slot: s, url: stagedPoses[s.key]?.url || posePortraits[s.key]?.url || '' }))
+                    .filter(x => x.url)
+                    .map(x => ({ url: x.url, title: `${card.comment} — ${x.slot.label}` })),
+            ];
+            if (!gallery.length) return;
+            const startIdx = Math.max(0, gallery.findIndex(item => item.url === startUrl));
+            painter?.openLightbox(gallery, startIdx);
+        };
+
+        const onCardMediaUpdated = () => {
+            if (!store.isCurrent(gen) || !store.state.ui.toolsOpen || store.state.ui.toolsTab !== 'cards') return;
+            if (state.editingCardUid === editingUid && (state.editingCardBook || '') === targetBook) {
+                renderCardsTab(ctx);
+            } else if (state.editingCardUid === null) {
+                state.redrawCardsList?.();
+            }
+        };
+
+        async function saveCardBeforePaint() {
+            if (readOnlyTry || state.editingCardUid === null) return false;
             const targetUid = state.editingCardUid;
-            if (targetUid === null) return;
             const prevDraft = state.editingDraft;
             const nextEntry = readCardFormValues(card, targetUid, targetBook);
-            const paintBtn = bodyEl.querySelector('#btnPaintPortrait');
-            if (paintBtn) { paintBtn.disabled = true; paintBtn.dataset.busy = '1'; paintBtn.textContent = 'Painting…'; }
+            if (stored && canonicalJson(nextEntry) === canonicalJson(stored)) {
+                state.editingDraft = null;
+                card = stored;
+                return true;
+            }
             const out = await transactBookEntry(store, onSaveBook, targetUid, (entries) => {
                 entries[targetUid] = nextEntry;
                 state.editingDraft = null;
@@ -259,21 +398,97 @@ export function renderCardsTab(ctx) {
                 onRollback: () => { state.editingDraft = prevDraft; },
             });
             if (out.status !== 'saved') {
+                if (out.status === 'conflicted') onCardMediaUpdated();
+                return false;
+            }
+            if (!store.isCurrent(gen) || state.editingCardUid !== targetUid || (state.editingCardBook || '') !== targetBook) {
+                return false;
+            }
+            card = nextEntry;
+            return true;
+        }
+
+        bodyEl.querySelector('#cardPortraitImg')?.addEventListener('click', () => {
+            if (portraitUrl) openCardPortraitLightbox(portrait.url);
+        });
+        const cardPortraitFile = bodyEl.querySelector('#cardPortraitFile');
+        bodyEl.querySelector('#btnUploadPortrait')?.addEventListener('click', () => {
+            if (readOnlyTry || isTry) return;
+            if (cardPortraitFile) { cardPortraitFile.value = ''; cardPortraitFile.click(); }
+        });
+        cardPortraitFile?.addEventListener('change', async () => {
+            const file = cardPortraitFile.files?.[0];
+            if (!file || state.editingCardUid === null) return;
+            await painter?.uploadCardPortrait?.(state.editingCardUid, file, onCardMediaUpdated, { bookName: targetBook });
+        });
+        bodyEl.querySelector('#btnRemovePortrait')?.addEventListener('click', async () => {
+            if (readOnlyTry || state.editingCardUid === null) return;
+            if (!globalThis.confirm?.(`Remove portrait for ${card.comment || 'this card'}?`)) return;
+            await painter?.removeCardPortrait?.(state.editingCardUid, onCardMediaUpdated, { bookName: targetBook });
+        });
+
+        if (exprModel) {
+            mountExpressionBox(bodyEl, {
+                store,
+                painter,
+                toast,
+                openModal,
+                state,
+                card,
+                getCard: () => card,
+                cardUid: state.editingCardUid,
+                bookName: targetBook,
+                slots: exprSlots,
+                isTry,
+                readOnly: readOnlyTry,
+                blockedReason: exprBlockedReason,
+                saveCardBeforePaint,
+                rerender: onCardMediaUpdated,
+                openLightbox: openCardPortraitLightbox,
+            });
+        }
+
+        bodyEl.querySelector('#btnPaintPortrait')?.addEventListener('click', async () => {
+            if (paintBaseLocked || store.state.painting || state.editingCardUid === null) return;
+            const targetUid = state.editingCardUid;
+            const paintBtn = bodyEl.querySelector('#btnPaintPortrait');
+            if (paintBtn) { paintBtn.disabled = true; paintBtn.dataset.busy = '1'; paintBtn.textContent = 'Painting…'; }
+            if (!(await saveCardBeforePaint())) {
                 if (paintBtn && !store.state.painting) {
-                    paintBtn.disabled = readOnlyTry;
+                    paintBtn.disabled = paintBaseLocked;
                     delete paintBtn.dataset.busy;
                     paintBtn.textContent = paintBtn.dataset.idleLabel || 'Paint portrait';
                 }
-                if (out.status === 'conflicted') safeRerender();
                 return;
             }
-            if (!store.isCurrent(gen)) return;
-            await painter?.paintPortrait(targetUid, () => safeRerender(), { bookName: targetBook });
+            await painter?.paintPortrait(targetUid, onCardMediaUpdated, { bookName: targetBook });
             if (paintBtn?.isConnected && !store.state.painting) {
-                paintBtn.disabled = readOnlyTry;
+                paintBtn.disabled = paintBaseLocked;
                 delete paintBtn.dataset.busy;
                 paintBtn.textContent = paintBtn.dataset.idleLabel || 'Paint portrait';
             }
+        });
+        bodyEl.querySelector('#btnTweakPortrait')?.addEventListener('click', async () => {
+            if (!canUseRefs || store.state.painting || state.editingCardUid === null) return;
+            if (!(await saveCardBeforePaint())) return;
+            openPortraitStudio({
+                openModal, painter, store, toast, card,
+                cardUid: state.editingCardUid,
+                bookName: targetBook,
+                mode: 'tweak',
+                onUpdated: onCardMediaUpdated,
+            });
+        });
+        bodyEl.querySelector('#btnMatchPortrait')?.addEventListener('click', async () => {
+            if (!canUseRefs || store.state.painting || state.editingCardUid === null) return;
+            if (!(await saveCardBeforePaint())) return;
+            openPortraitStudio({
+                openModal, painter, store, toast, card,
+                cardUid: state.editingCardUid,
+                bookName: targetBook,
+                mode: 'derive',
+                onUpdated: onCardMediaUpdated,
+            });
         });
         bodyEl.querySelector('#btnAiDraft')?.addEventListener('click', () => triggerCardAiDraft(card, 'draft'));
         bodyEl.querySelector('#btnAiRefresh')?.addEventListener('click', () => triggerCardAiDraft(card, 'refresh'));
@@ -297,9 +512,36 @@ export function renderCardsTab(ctx) {
         });
 
         const captureCardDraft = () => { state.editingDraft = readCardFormValues(card); };
-        bodyEl.querySelectorAll('#cName, #cKind, #cKeys, #cContent, #cFixed, #cLooks, #cPersonality, #cVoice, #cContext, #cHidden, #cConst, #cDisable').forEach(el => {
+        bodyEl.querySelectorAll('#cName, #cKind, #cKeys, #cContent, #cFixed, #cLooks, #cScaleNote, #cExprCues, [data-mood-words], #cPersonality, #cVoice, #cContext, #cHidden, #cConst, #cDisable').forEach(el => {
             el.addEventListener('input', captureCardDraft);
             el.addEventListener('change', captureCardDraft);
+        });
+        bodyEl.querySelector('#cKind')?.addEventListener('change', (e) => {
+            const nextShowSize = e.target?.value === 'character' || Boolean(card.depart_scale || card.depart_scale_note);
+            if (nextShowSize !== showSize) {
+                captureCardDraft();
+                rerender();
+            }
+        });
+        const scaleButtons = Array.from(bodyEl.querySelectorAll?.('[data-card-scale]') || []);
+        scaleButtons.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                if (readOnlyTry) return;
+                const wasActive = btn.classList?.contains('is-active');
+                for (const other of scaleButtons) {
+                    const active = !wasActive && other === btn;
+                    other.classList?.toggle('is-active', active);
+                    other.setAttribute?.('aria-checked', active ? 'true' : 'false');
+                }
+                captureCardDraft();
+            });
+        });
+        bodyEl.querySelector('#btnAddScaleNote')?.addEventListener('click', () => {
+            if (readOnlyTry) return;
+            state.showScaleNote = true;
+            captureCardDraft();
+            rerender();
+            bodyEl.querySelector('#cScaleNote')?.focus?.();
         });
         bodyEl.querySelector('#btnCardBack').addEventListener('click', () => {
             clearCardEdit();
@@ -421,12 +663,13 @@ export function renderCardsTab(ctx) {
         ).sort((a, b) => String(a.entry.comment || '').localeCompare(String(b.entry.comment || '')));
         cardsListEl.innerHTML = list.length ? list.map(({ entry: e, book }) => {
             const port = painter?.getCardPortrait(e);
+            const portUrl = normalizeImageUrl(port?.url);
             const tag = e.disable ? 'Off' : (e.constant ? 'Always' : (e.depart_type || 'card'));
             return `
             <div class="dep-card dep-clickable" data-edit-card="${escapeHtml(String(e.uid))}" data-edit-book="${escapeHtml(book || '')}">
                 <div class="dep-card-row">
                     <div class="dep-row-media">
-                        ${port?.url ? `<img class="dep-portrait-mini" src="${escapeHtml(normalizeImageUrl(port.url))}" alt="" loading="lazy" />` : ''}
+                        ${portUrl ? `<img class="dep-portrait-mini" src="${escapeHtml(portUrl)}" alt="" loading="lazy" />` : ''}
                         <div class="dep-minw-0">
                             <strong>${escapeHtml(e.comment || 'Untitled')}</strong>
                             ${book ? `<div class="dep-muted dep-text-2xs">${escapeHtml(book)}</div>` : ''}

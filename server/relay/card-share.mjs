@@ -5,7 +5,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import sanitize from 'sanitize-filename';
 import { isPathUnderParent } from '../util.mjs';
 import { assertSafeExistingPath } from '../story-files.mjs';
-import { MEMORY_PICTURE_PREFIX } from '../../shared/lib/constants.js';
+import { MEMORY_URL_RE, STAGED_URL_RE } from '../../shared/lib/constants.js';
 
 export const digest = data => createHash('sha256').update(data).digest('hex');
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -65,7 +65,7 @@ export function reviewCards(story, dirs) {
     let pictureState, blocked = false;
     const stage = (file, value, expected) => {
         const data = JSON.stringify(value, null, 4);
-        if (data.includes(MEMORY_PICTURE_PREFIX)) throw new Error('Private picture');
+        if (MEMORY_URL_RE.test(data) || STAGED_URL_RE.test(data)) throw new Error('Private picture');
         files.push({ file, data, expected });
     };
     try {

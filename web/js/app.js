@@ -116,7 +116,8 @@ const remoteSync = createRemoteSyncHandlers({
 });
 
 const extras = createExtrasController({
-    store, api, toast, openModal, closeModal,
+    store, api, toast, openModal,
+    closeModal: (opts) => closeModal({ force: true, ...opts }),
     isSaving: () => persistence.isSaving(),
     getViewportSnapshot: () => viewport.getLastFocusSnapshot?.() || null,
     onReloadCurrentStory: remoteSync.reloadCurrentStory,
@@ -195,7 +196,10 @@ const painter = createPainterController({
     bannerEl: $('paintBanner'), bannerTextEl: $('paintBannerText'), bannerCancelBtn: $('btnCancelPaint'),
     lightboxEl: $('lightbox'), runFaithfulHelper: turnRunner.runFaithfulHelper,
     persistStory: persistCurrentStory, persistBook: persistCurrentBook, persistSettings,
-    onRender: () => renderer.render(), reportEvent: extras.reportEvent,
+    onRender: (onlyIdx) => {
+        if (Number.isInteger(onlyIdx)) renderer.renderPassage(onlyIdx);
+        else { renderer.render(); composer.render(); }
+    }, reportEvent: extras.reportEvent,
 });
 
 const continuity = createContinuityController({
@@ -227,7 +231,13 @@ const passageActions = createPassageActions({
 const renderer = createRenderer({
     listEl: els.storyList, scrollEl: els.storyScroll, emptyEl: els.emptyState,
     latestBtn: els.btnLatest, editorEl: $('passageEditor'), viewport, store,
-    onSelectPassage: (idx) => { store.state.session.selectedPassage = idx; renderer.render(); },
+    onSelectPassage: (idx) => {
+        const prev = store.state.session.selectedPassage;
+        store.state.session.selectedPassage = idx;
+        if (Number.isInteger(prev) && prev !== idx) renderer.renderPassage(prev);
+        if (Number.isInteger(idx)) renderer.renderPassage(idx);
+        else if (!Number.isInteger(prev)) renderer.render();
+    },
     onEditSave: passageActions.editPassage, onDeletePassage: passageActions.deletePassage,
     onSwipe: passageActions.switchPassageVersion, onCompareVersions: passageActions.openCompareVersionsModal,
     onBranchTry: (idx) => sessionFlow.startTry({ atIndex: idx }), onForkHere: (idx) => sessionFlow.forkStoryHere(idx),
@@ -241,6 +251,7 @@ const renderer = createRenderer({
 
 const composer = createComposer({
     els: els.composerEls, store, viewport,
+    onPreviewSeeShot: (opts) => painter.previewNextShot?.(opts) || null,
     onSubmit: turnRunner.submitPlayerTurn,
     onContinue: () => turnRunner.runGeneration({ type: 'normal', fromContinue: true }),
     onRetry: (note) => turnRunner.runGeneration({ type: 'swipe', retryNote: note }),
@@ -262,7 +273,7 @@ const openLocalSetup = () => openSetupWizard({
     api, store, openModal, toast,
     onApplied: async () => {
         await turnRunner.refreshModels();
-        painter.refreshImageModels();
+        void painter.refreshImageModels?.().then(() => composer.render());
         if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') tools.render();
         extras.broadcastSync({ type: 'model-changed' });
     },
@@ -318,10 +329,17 @@ const library = createLibrary({
 const tools = createTools({
     sheetEl: els.toolsSheet, tabsEl: els.toolsSheet.querySelector('.dep-sheet-tabs'), bodyEl: $('toolsBody'),
     store, api, toast, openModal, voices, painter, continuity,
-    onSaveMeta: async () => { const res = await persistCurrentStory(); chrome.renderHeader(); sceneDrawer.render(); return res; },
-    onSaveBook: async (bookName = '') => { const res = await persistCurrentBook(bookName); void remoteSync.refreshNameBreakers(); sceneDrawer.render(); return res; },
+    onSaveMeta: async () => {
+        const res = await persistCurrentStory();
+        chrome.renderHeader();
+        sceneDrawer.render();
+        composer.render();
+        void painter.refreshImageModels?.().then(() => composer.render());
+        return res;
+    },
+    onSaveBook: async (bookName = '') => { const res = await persistCurrentBook(bookName); void remoteSync.refreshNameBreakers(); sceneDrawer.render(); composer.render(); return res; },
     onReloadExtraBooks: () => remoteSync.loadExtraBooksForSession(store.state.session.generation),
-    onSaveSettings: persistSettings, onRefreshModels: turnRunner.refreshModels,
+    onSaveSettings: async () => { const res = await persistSettings(); composer.render(); return res; }, onRefreshModels: turnRunner.refreshModels,
     onSwitchModel: async (id) => { await turnRunner.switchStoryModel(id); extras.broadcastSync({ type: 'model-changed' }); },
     onOpenSetup: openLocalSetup,
     onOpenUpdate: openDepartUpdate,
@@ -349,6 +367,14 @@ Object.assign(deps, {
     chrome, renderer, composer, library, tools, sceneDrawer,
     voices, painter, continuity, extras, turnWork, continueBuf, turnRunner, sessionFlow, renderAll,
 });
+
+store.subscribe(['session'], (st) => {
+    if (st.session.avatar && st.session.file) {
+        void painter.refreshImageModels?.().then(() => composer.render());
+    }
+});
+
+globalThis.addEventListener?.('pagehide', () => { void painter.flushPendingFlip?.(); });
 
 const handleMenuAction = chrome.bindShellControls({
     toast, persistCurrentStory, deleteStoryOrFork, cancelBackgroundWork,
@@ -420,7 +446,7 @@ async function boot() {
             if (latest) await sessionFlow.openStory(latest.avatar, latest.file, { knownTries: store.state.tries });
             else renderAll();
         }
-        painter.refreshImageModels();
+        void painter.refreshImageModels?.().then(() => composer.render());
         extras.startEvents();
         if (store.state.account?.isAdmin !== false) {
             void chrome.checkRelayRecovery();

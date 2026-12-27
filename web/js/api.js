@@ -94,7 +94,9 @@ export function parseSseFrames(carry, chunkText, { mode = 'block', flush = false
     return { events, carry: text + trailingCr };
 }
 
-export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLocked = null, onAccountChanged = null, onNeedFresh = null, onActivity = null, isTryActive = () => false } = {}) {
+export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAccountChanged = null, onNeedFresh = null, onActivity = null, isTryActive = () => false } = {}) {
+    const isNativeFetch = !customFetch;
+    const fetchImpl = customFetch || globalThis.fetch.bind(globalThis);
     let lastTouch = 0;
     let gateEnabled = false;
     let accountHandle = '';
@@ -159,7 +161,7 @@ export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLoc
                 && gateEnabled
                 && !opts.signal?.aborted
                 && err instanceof TypeError
-                && (!opts.body || typeof opts.body === 'string')
+                && (!opts.body || typeof opts.body === 'string' || opts.body instanceof Uint8Array)
                 && globalThis.navigator?.serviceWorker?.controller
             ) {
                 const probe = await rescueSwTransport();
@@ -213,11 +215,32 @@ export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLoc
         return res;
     }
 
-    async function jsonRequest(method, url, { body, headers, signal, timeoutMs, retryAfterUnlock = true } = {}) {
+    async function gzipString(str) {
+        if (typeof globalThis.CompressionStream !== 'function' || typeof globalThis.Response !== 'function' || typeof globalThis.Blob !== 'function') return null;
+        try {
+            const stream = new globalThis.Blob([str]).stream().pipeThrough(new globalThis.CompressionStream('gzip'));
+            return new Uint8Array(await new globalThis.Response(stream).arrayBuffer());
+        } catch {
+            return null;
+        }
+    }
+
+    async function jsonRequest(method, url, { body, rawBody, headers, signal, timeoutMs, retryAfterUnlock = true } = {}) {
         const reqOpts = { method, signal };
-        if (body !== undefined) {
-            reqOpts.headers = { 'Content-Type': 'application/json', ...(headers || {}) };
-            reqOpts.body = JSON.stringify(body);
+        if (rawBody !== undefined || body !== undefined) {
+            const reqHeaders = { 'Content-Type': 'application/json', ...(headers || {}) };
+            const str = rawBody !== undefined ? String(rawBody) : JSON.stringify(body);
+            const canCompress = str.length > 65_536
+                && typeof globalThis.window !== 'undefined'
+                && isNativeFetch;
+            const gz = canCompress ? await gzipString(str) : null;
+            if (gz && gz.byteLength < str.length) {
+                reqHeaders['Content-Encoding'] = 'gzip';
+                reqOpts.body = gz;
+            } else {
+                reqOpts.body = str;
+            }
+            reqOpts.headers = reqHeaders;
         } else if (headers) {
             reqOpts.headers = headers;
         }
@@ -331,7 +354,7 @@ export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLoc
             return { lines: Array.isArray(data) ? data : [], stamp: headers.get('x-depart-stamp') || '' };
         },
 
-        async saveStory({ avatar, file, tryId = '', lines, expectedStamp = '' }, signal) {
+        async saveStory({ avatar, file, tryId = '', lines, rawChatJson = '', expectedStamp = '' }, signal) {
             if (tryId) {
                 const payload = { avatar_url: avatar, file_name: file, tryId, chat: lines };
                 if (expectedStamp) payload.expected = expectedStamp;
@@ -339,9 +362,10 @@ export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLoc
                 return { stamp: headers.get('x-depart-stamp') || '' };
             }
             const hdrs = { ...diskTryHdrs(), ...(expectedStamp ? { 'X-Depart-If-Stamp': expectedStamp } : {}) };
-            const { data, headers } = await jsonPost('/api/chats/save', {
-                avatar_url: avatar, file_name: file, chat: lines,
-            }, hdrs, signal);
+            const req = rawChatJson
+                ? { rawBody: `{"avatar_url":${JSON.stringify(avatar)},"file_name":${JSON.stringify(file)},"chat":${rawChatJson}}`, headers: hdrs, signal }
+                : { body: { avatar_url: avatar, file_name: file, chat: lines }, headers: hdrs, signal };
+            const { data, headers } = await jsonRequest('POST', '/api/chats/save', req);
             return { stamp: headers.get('x-depart-stamp') || data.stamp || '' };
         },
 
@@ -407,11 +431,31 @@ export function createApi({ fetchImpl = globalThis.fetch.bind(globalThis), onLoc
         }),
 
         // Scene Painting & Try-Safe Image Deletion
-        paintPing: (signal) => jsonGet(`${RELAY}/paint/ping`, signal).then(r => r.data),
+        // paintPing(lorasFile?, signal?) — legacy paintPing(signal) still accepted.
+        paintPing: (lorasOrSignal, maybeSignal) => {
+            const lorasFile = typeof lorasOrSignal === 'string' ? lorasOrSignal.trim() : '';
+            const signal = typeof lorasOrSignal === 'string' ? maybeSignal : lorasOrSignal;
+            return jsonGet(`${RELAY}/paint/ping${lorasFile ? `?lorasFile=${encodeURIComponent(lorasFile)}` : ''}`, signal).then(r => r.data);
+        },
         paintStart: (payload, signal) => jsonPost(`${RELAY}/paint`, payload, {}, signal).then(r => r.data),
         paintStatus: ({ job, tryId = '' }, signal) =>
             jsonGet(`${RELAY}/paint/status?job=${encodeURIComponent(job)}${tryId ? `&tryId=${encodeURIComponent(tryId)}` : ''}`, signal, 10_000).then(r => r.data),
-        paintCancel: (job) => jsonPost(`${RELAY}/paint/cancel`, { job }).catch(() => ({ ok: false })),
+        paintCancel: (job) => jsonPost(`${RELAY}/paint/cancel`, { job }).then(r => r.data).catch(() => ({ ok: false })),
+        // In-RAM staged candidates: commit writes only kept URLs to disk; discard zero-fills server RAM.
+        paintCommitStaged: ({ keepUrls = [], discardUrls = [], avatar = '', chat = '' } = {}, signal) =>
+            jsonPost(`${RELAY}/paint/staged/commit`, {
+                keepUrls,
+                discardUrls,
+                ...(avatar ? { avatar } : {}),
+                ...(chat ? { chat } : {}),
+            }, diskTryHdrs(), signal).then(r => r.data),
+        paintDiscardStaged: (urls = [], signal) => {
+            const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
+            if (!list.length) return Promise.resolve({ ok: true });
+            return jsonPost(`${RELAY}/paint/staged/discard`, { urls: list }, {}, signal, 10_000).then(r => r.data).catch(() => ({ ok: false }));
+        },
+        uploadImage: ({ character = 'Depart', data }, signal) =>
+            jsonPost('/api/images/upload', { character, data }, diskTryHdrs(), signal, 30_000).then(r => r.data),
         async deleteImage({ path, tryId = '' }, signal) {
             const clean = String(path || '').replace(/^\/+/, '');
             if (!clean) return { ok: true };

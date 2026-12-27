@@ -10,7 +10,8 @@
  */
 import { SAY_TONES } from '../prompt-presets.mjs';
 import { VOICE_TRAITS } from './voice-traits.js';
-import { CARD_TYPES } from './cards.js';
+import { CARD_TYPES, sanitizeCardCastFields } from './cards.js';
+import { STANDARD_EXPRESSION_PRESETS, isSafeAltRefKey, parseMoodWords, compileMoodWordsPattern } from './pictures.js';
 import { compileSafeUserRegex, slugifyId } from './text.js';
 
 export const PERF_CUES = Object.freeze(SAY_TONES.filter(t => t.voice === 'delivery').map(t => t.key));
@@ -60,6 +61,7 @@ export const PAINTER_REGEX_LIMITS = Object.freeze({
     promptRewritePattern: 800,
     promptRewriteContext: 400,
     poseStripPattern: 1000,
+    poseMatchPattern: 800,
 });
 
 const MAX_ARCHETYPES = 32;
@@ -70,6 +72,7 @@ const PRESET_ID_RE = /^[a-z0-9-]{1,32}$/i;
 const SAFE_LORAS_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}\.json$/i;
 const CARD_OPT_LIMITS = [['depart_fixed', 2000], ['depart_looks', 2000], ['depart_personality', 2000], ['depart_voice', 1000], ['depart_context', 3000], ['depart_hidden', 2000]];
 const VALID_CARD_TYPES = new Set(CARD_TYPES);
+const PRESET_MOODS_BY_KEY = new Map(STANDARD_EXPRESSION_PRESETS.map(p => [p.key, p]));
 
 function isValidRegex(pattern, flags = 'i', maxLen = 400) {
     if (typeof pattern !== 'string' || !pattern.trim()) return false;
@@ -262,13 +265,17 @@ function normalizePainterRules(raw) {
             if (!p || typeof p !== 'object') return [];
             const id = typeof p.id === 'string' ? slugifyId(p.id, { maxLen: 48 }) : '';
             const trigger = typeof p.trigger === 'string' ? p.trigger.trim().slice(0, 300) : '';
-            if (!id || !trigger) return [];
-            const entry = { id, trigger };
+            const rawMatch = typeof p.matchPattern === 'string' ? p.matchPattern.trim().slice(0, PAINTER_REGEX_LIMITS.poseMatchPattern) : '';
+            const matchPattern = (rawMatch && isValidRegex(rawMatch, 'i', PAINTER_REGEX_LIMITS.poseMatchPattern)) ? rawMatch : '';
+            if (!id || (!trigger && !matchPattern)) return [];
+            const entry = { id, ...(trigger ? { trigger } : {}), ...(matchPattern ? { matchPattern } : {}) };
             const strip = typeof p.stripPattern === 'string' ? p.stripPattern.trim().slice(0, PAINTER_REGEX_LIMITS.poseStripPattern) : '';
             if (strip && isValidRegex(strip, 'i', PAINTER_REGEX_LIMITS.poseStripPattern)) {
                 entry.stripPattern = strip;
             }
-            if (typeof p.altRefKey === 'string' && p.altRefKey.trim()) entry.altRefKey = p.altRefKey.trim().slice(0, 64);
+            if (typeof p.altRefKey === 'string' && isSafeAltRefKey(p.altRefKey.trim())) {
+                entry.altRefKey = p.altRefKey.trim().slice(0, 64);
+            }
             if (typeof p.refLineSingle === 'string' && p.refLineSingle.trim()) entry.refLineSingle = p.refLineSingle.trim().slice(0, 400);
             if (typeof p.refLinePlural === 'string' && p.refLinePlural.trim()) entry.refLinePlural = p.refLinePlural.trim().slice(0, 400);
             if (p.skipIfAllCharField && typeof p.skipIfAllCharField === 'object' && !Array.isArray(p.skipIfAllCharField)) {
@@ -285,6 +292,30 @@ function normalizePainterRules(raw) {
             return [entry];
         });
         if (list.length) out.poseStates = list;
+    }
+    if (Array.isArray(raw.moodWords)) {
+        const seenKeys = new Set();
+        const list = [];
+        for (const item of raw.moodWords) {
+            if (list.length >= 16) break;
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const rawLabel = typeof item.label === 'string'
+                ? item.label.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48)
+                : '';
+            const rawKey = typeof item.key === 'string' ? item.key.trim().slice(0, 64) : '';
+            const derivedSlug = rawLabel ? slugifyId(rawLabel, { maxLen: 40 }) : '';
+            const key = isSafeAltRefKey(rawKey) ? rawKey : (derivedSlug ? `ref_${derivedSlug}`.slice(0, 64) : '');
+            if (!isSafeAltRefKey(key) || seenKeys.has(key)) continue;
+            const preset = PRESET_MOODS_BY_KEY.get(key);
+            const label = preset ? preset.label : rawLabel;
+            const words = parseMoodWords(item.words, { maxWords: 24, maxWordLen: 40 });
+            if (!label || !words.length) continue;
+            const matchPattern = compileMoodWordsPattern(words, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern });
+            if (!matchPattern || !compileSafeUserRegex(matchPattern, 'i', PAINTER_REGEX_LIMITS.poseMatchPattern)) continue;
+            seenKeys.add(key);
+            list.push({ key, label, words, matchPattern });
+        }
+        if (list.length) out.moodWords = list;
     }
     return out;
 }
@@ -319,6 +350,7 @@ function normalizeStarterCards(rawList) {
         for (const [field, max] of CARD_OPT_LIMITS) {
             if (typeof item[field] === 'string' && item[field]) card[field] = item[field].slice(0, max);
         }
+        Object.assign(card, sanitizeCardCastFields(item));
         return [card];
     });
 }

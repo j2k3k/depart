@@ -61,6 +61,29 @@ export function sanitizePaintItem(item, { forceNoRefs = false } = {}) {
     };
 }
 
+const VALID_EDIT_MODES = new Set(['tweak', 'derive', 'pose']);
+const SAFE_ALT_REF_KEY_RE = /^ref_[a-z0-9][a-z0-9_-]{0,59}$/i;
+const FORBIDDEN_POSE_KEYS = new Set([
+    '__proto__', 'prototype', 'constructor', 'path', 'ref', 'ref_only', 'ref_always',
+    ...Object.getOwnPropertyNames(Object.prototype).map(k => k.toLowerCase()),
+]);
+
+function cleanNameToken(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+}
+
+function isSafePoseOverrideKey(key) {
+    return Boolean(key) && !FORBIDDEN_POSE_KEYS.has(key.toLowerCase()) && !Object.hasOwn(Object.prototype, key);
+}
+
+function isSafePoseOverrideValue(val) {
+    if (!val) return false;
+    const lower = val.toLowerCase();
+    if (lower === 'neutral') return true;
+    return SAFE_ALT_REF_KEY_RE.test(val) && !FORBIDDEN_POSE_KEYS.has(lower) && !Object.hasOwn(Object.prototype, val);
+}
+
 /** Checks a batch request; returns the cleaned items or throws with a reason. */
 function cleanItems(items, { forceNoRefs = false, isAdmin = false } = {}) {
     const maxItems = isAdmin ? TENANT_LIMITS.paintMaxItems : TENANT_LIMITS.paintMemberMaxItems;
@@ -86,6 +109,30 @@ function cleanItems(items, { forceNoRefs = false, isAdmin = false } = {}) {
                 .filter(([url, b64]) => typeof b64 === 'string' && b64.length <= TENANT_LIMITS.paintMaxRefBytes * 4 / 3 && item.prompt.includes(url))
                 .slice(0, TENANT_LIMITS.paintMaxRefs)
             : [];
+        const editMode = item.refs && typeof item?.edit_mode === 'string' && VALID_EDIT_MODES.has(item.edit_mode.trim())
+            ? item.edit_mode.trim()
+            : '';
+        const excludeNames = item.refs && Array.isArray(item?.exclude_names)
+            ? [...new Set(
+                item.exclude_names
+                    .slice(0, 64)
+                    .map(cleanNameToken)
+                    .filter(Boolean),
+            )].slice(0, 16)
+            : [];
+        let poseOverrides = null;
+        if (item.refs && item?.pose_overrides && typeof item.pose_overrides === 'object' && !Array.isArray(item.pose_overrides)) {
+            const entries = [];
+            for (const [k, v] of Object.entries(item.pose_overrides).slice(0, 64)) {
+                if (entries.length >= 8) break;
+                if (typeof k !== 'string' || typeof v !== 'string') continue;
+                const cleanKey = cleanNameToken(k).toLowerCase();
+                const cleanVal = v.trim();
+                if (!isSafePoseOverrideKey(cleanKey) || !isSafePoseOverrideValue(cleanVal)) continue;
+                entries.push([cleanKey, cleanVal.toLowerCase() === 'neutral' ? 'neutral' : cleanVal]);
+            }
+            if (entries.length) poseOverrides = Object.fromEntries(entries);
+        }
         const baseId = String(item?.id || '').trim().slice(0, 64) || `p${i + 1}`;
         let id = baseId;
         if (seenIds.has(id)) {
@@ -106,6 +153,9 @@ function cleanItems(items, { forceNoRefs = false, isAdmin = false } = {}) {
             ...(steps !== undefined ? { steps } : {}),
             ...(refs.length ? { ref_images: Object.fromEntries(refs) } : {}),
             ...(imageModel ? { image_model: imageModel } : {}),
+            ...(editMode ? { edit_mode: editMode } : {}),
+            ...(excludeNames.length ? { exclude_names: excludeNames } : {}),
+            ...(poseOverrides && Object.keys(poseOverrides).length ? { pose_overrides: poseOverrides } : {}),
         };
     });
 }
@@ -123,6 +173,8 @@ export function createPainter(o) {
     let httpBusy = false;
     const jobs = new Map();
     const memberGpuUsage = new Map(); // user -> [{ at, ms }]
+    const evictHooks = new Set();
+    const closeHooks = new Set();
 
     function hasActiveExclusivePaint() {
         for (const job of jobs.values()) {
@@ -347,18 +399,23 @@ export function createPainter(o) {
                     job.items = [];
                     resolve();
                 });
-                const fallbackStd = !(o.model && fs.existsSync(o.model))
-                    ? scanImageCategory(o.imageModelsDir, 'standard')[0] || null
-                    : null;
-                const dispatchedItems = job.items.map((it) => {
-                    const next = {
-                        ...it,
-                        prompt: applyPromptRewrites(it.prompt, job.painterRules),
-                    };
-                    if (!next.image_model && fallbackStd) next.image_model = pickImageModel(fallbackStd);
-                    return next;
-                });
-                child.stdin.end(JSON.stringify({ model: o.model, quality: 90, items: dispatchedItems, painterRules: job.painterRules || {} }));
+                const hasDefaultModel = Boolean(o.model && fs.existsSync(o.model));
+                const stdModels = hasDefaultModel ? [] : scanImageCategory(o.imageModelsDir, 'standard');
+                const zimageStd = stdModels.find(m => m.kind === 'z-image-turbo') || null;
+                const fallbackStd = zimageStd || stdModels[0] || null;
+                const effectiveModel = hasDefaultModel ? o.model : (zimageStd?.path || o.model);
+                const fallbackModel = !hasDefaultModel && fallbackStd ? pickImageModel(fallbackStd) : null;
+                const dispatchedItems = job.items.map((it) => ({
+                    ...it,
+                    prompt: applyPromptRewrites(it.prompt, job.painterRules),
+                }));
+                child.stdin.end(JSON.stringify({
+                    model: effectiveModel,
+                    ...(fallbackModel ? { fallback_model: fallbackModel } : {}),
+                    quality: 90,
+                    items: dispatchedItems,
+                    painterRules: job.painterRules || {},
+                }));
             });
         } catch (error) {
             if (child && child.exitCode === null) safeKill(child, 'SIGKILL');
@@ -463,6 +520,17 @@ export function createPainter(o) {
 
     return {
         provider,
+        model: o.model || '',
+        onEvictUser(fn) {
+            if (typeof fn !== 'function') return () => {};
+            evictHooks.add(fn);
+            return () => { evictHooks.delete(fn); };
+        },
+        onClose(fn) {
+            if (typeof fn !== 'function') return () => {};
+            closeHooks.add(fn);
+            return () => { closeHooks.delete(fn); };
+        },
         startPruneTimer,
         problems,
         listModels,
@@ -588,6 +656,9 @@ export function createPainter(o) {
         cancelAllForUser(user) {
             const owner = String(user || '');
             memberGpuUsage.delete(owner);
+            for (const fn of [...evictHooks]) {
+                try { fn(owner); } catch { /* non-fatal */ }
+            }
             return evictMatchingJobs(job => job.user === owner);
         },
         cancelFor(chat, { user, avatar = '', tryId } = {}) {
@@ -597,6 +668,9 @@ export function createPainter(o) {
             clearInterval(pruneTimer);
             pruneTimer = null;
             for (const job of jobs.values()) if (job.child) safeKill(job.child, 'SIGKILL');
+            for (const fn of [...closeHooks]) {
+                try { fn(); } catch { /* non-fatal */ }
+            }
         },
         async close() {
             this.killActiveChildren();

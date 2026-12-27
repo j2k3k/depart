@@ -1,12 +1,62 @@
 /** Story Card evidence, drafting and prompt composition. No browser, storage or network dependencies. */
 import { classifyMessage, parseCardDraft, stripFencedOutput, stripThinkingTags, wordBoundaryRegex } from './text.js';
 import { cardNames, cardEvidence, mentionSentences, isStructuredCard } from './memory.js';
-import { cardTextWithLooks } from './pictures.js';
+import { CHARACTER_SCALES, cardTextWithLooks, isSafeAltRefKey, parseMoodWords } from './pictures.js';
 
 export const CARD_TYPES = ['character', 'location', 'item', 'faction', 'race', 'class', 'lore', 'other'];
 export const CARD_EXTRA_FIELDS = Object.freeze([
     'depart_fixed', 'depart_looks', 'depart_personality', 'depart_voice', 'depart_context', 'depart_hidden',
 ]);
+export const CARD_CAST_FIELDS = Object.freeze([
+    'depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words',
+]);
+
+/**
+ * Validates and sanitizes optional Cast & Portrait Studio Story Card fields,
+ * omitting any empty or unrecognized keys so saved Story Cards have zero bloat.
+ */
+export function sanitizeCardCastFields(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    if (!CARD_CAST_FIELDS.some(field => Object.hasOwn(raw, field))) return {};
+    const out = {};
+    const scale = typeof raw.depart_scale === 'string' ? raw.depart_scale.trim().toLowerCase() : '';
+    if (scale && Object.hasOwn(CHARACTER_SCALES, scale)) out.depart_scale = scale;
+
+    const scaleNote = typeof raw.depart_scale_note === 'string'
+        ? raw.depart_scale_note.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+        : '';
+    if (scaleNote) out.depart_scale_note = scaleNote;
+
+    const exprCues = typeof raw.depart_expression_cues === 'string'
+        ? raw.depart_expression_cues.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+        : '';
+    if (exprCues) out.depart_expression_cues = exprCues;
+
+    if (raw.depart_mood_words && typeof raw.depart_mood_words === 'object' && !Array.isArray(raw.depart_mood_words)) {
+        const moodMap = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(raw.depart_mood_words)) {
+            if (count >= 16) break;
+            const key = String(k || '').trim();
+            if (!isSafeAltRefKey(key)) continue;
+            const words = parseMoodWords(v, { maxWords: 16, maxWordLen: 40 });
+            if (!words.length) continue;
+            const kept = [];
+            let len = 0;
+            for (const w of words) {
+                const nextLen = len ? len + 2 + w.length : w.length;
+                if (nextLen > 240) break;
+                kept.push(w);
+                len = nextLen;
+            }
+            if (!kept.length) continue;
+            moodMap[key] = kept.join(', ');
+            count++;
+        }
+        if (count > 0) out.depart_mood_words = moodMap;
+    }
+    return out;
+}
 
 export function createDefaultCardEntry(overrides = {}) {
     return {
@@ -191,13 +241,25 @@ export function readCardDraft(raw, entry, mode) {
     return draft;
 }
 
-// Only a copy for the current scan is modified. Do not allow writing directions or the
-// unabridged notes to become part of card trigger matching, log entries, or hash.
+// Only a copy for the current scan is modified. Do not allow writing directions,
+// painter-only cues/mood words, or unabridged notes to become part of card trigger matching, log entries, or hash.
 export function narratorCard(entry) {
-    const { depart_writer, depart_context, depart_fixed, depart_personality, depart_hidden, ...copy } = entry;
+    const {
+        depart_writer,
+        depart_context,
+        depart_fixed,
+        depart_personality,
+        depart_hidden,
+        depart_expression_cues,
+        depart_mood_words,
+        ...copy
+    } = entry;
     const fixed = String(depart_fixed || '').trim();
     const content = fixed ? [entry.content, `Fixed facts about ${entry.comment || 'this subject'}: ${fixed}`].filter(Boolean).join('\n') : entry.content;
-    copy.content = cardTextWithLooks(content, entry.comment, entry.depart_looks);
+    copy.content = cardTextWithLooks(content, entry.comment, entry.depart_looks, {
+        scale: entry.depart_scale,
+        scaleNote: entry.depart_scale_note,
+    });
     return copy;
 }
 

@@ -25,7 +25,9 @@
     "dimMultiple": 32,
     "minSide": 512,
     "supportsLoras": false,
-    "supportsRefs": false
+    "supportsRefs": true,
+    "maxRefs": 6,
+    "refTagStyle": "angle"
   },
   "qwen-image-2.1": {
     "label": "Qwen-Image 2.1",
@@ -35,7 +37,9 @@
     "dimMultiple": 32,
     "minSide": 512,
     "supportsLoras": false,
-    "supportsRefs": false
+    "supportsRefs": true,
+    "maxRefs": 6,
+    "refTagStyle": "angle"
   },
   "flux2-klein-4b": {
     "label": "FLUX.2 klein 4B",
@@ -45,7 +49,9 @@
     "quantLabel": "4-bit",
     "dimMultiple": 16,
     "supportsLoras": false,
-    "supportsRefs": true
+    "supportsRefs": true,
+    "maxRefs": 4,
+    "refTagStyle": "image"
   },
   "flux2-klein-9b": {
     "label": "FLUX.2 klein 9B",
@@ -55,7 +61,9 @@
     "quantLabel": "4-bit",
     "dimMultiple": 16,
     "supportsLoras": false,
-    "supportsRefs": true
+    "supportsRefs": true,
+    "maxRefs": 4,
+    "refTagStyle": "image"
   },
   "flux-schnell": {
     "label": "FLUX.1 schnell",

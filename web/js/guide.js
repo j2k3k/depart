@@ -248,11 +248,13 @@ function bootGuidePage() {
 
     const shellEl = document.querySelector('.dep-docs-shell');
     const toolbarEl = document.querySelector('.dep-guide-toolbar');
+    const syncToolbarHeight = () => {
+        if (!shellEl || !toolbarEl) return 0;
+        const h = Math.ceil(toolbarEl.getBoundingClientRect().height);
+        if (h > 0) shellEl.style.setProperty('--guide-toolbar-h', `${h}px`);
+        return h;
+    };
     if (shellEl && toolbarEl) {
-        const syncToolbarHeight = () => {
-            const h = Math.ceil(toolbarEl.getBoundingClientRect().height);
-            if (h > 0) shellEl.style.setProperty('--guide-toolbar-h', `${h}px`);
-        };
         syncToolbarHeight();
         if (typeof globalThis.ResizeObserver === 'function') {
             new globalThis.ResizeObserver(syncToolbarHeight).observe(toolbarEl);
@@ -367,6 +369,7 @@ function bootGuidePage() {
                 countEl.textContent = `Showing ${shownChapters} of ${chapters.length} chapters`;
             }
         }
+        syncToolbarHeight();
     }
 
     function resetFilters() {
@@ -411,13 +414,14 @@ function bootGuidePage() {
         applyFilter();
     });
 
-    // Clicking a TOC link to a filtered-out or partially filtered chapter resets filters so the full chapter displays
+    // Clicking a TOC or in-guide anchor link to a filtered-out or partially filtered chapter resets filters so the target displays
     const chaptersById = new Map(chapters.map(ch => [ch.id, ch]));
-    document.querySelectorAll('.dep-guide-toc-link, .dep-guide-mobile-toc-list a').forEach((a) => {
+    document.querySelectorAll('.dep-guide-toc-link, .dep-guide-mobile-toc-list a, .dep-guide-content a[href^="#"]').forEach((a) => {
         a.addEventListener('click', () => {
             const id = a.getAttribute('href')?.replace(/^#/, '') || '';
-            const ch = chaptersById.get(id);
-            if (ch && (ch.el.hidden || ch.partiallyFiltered)) resetFilters();
+            const targetEl = id ? document.getElementById(id) : null;
+            const ch = chaptersById.get(id) || chaptersById.get(targetEl?.closest?.('.dep-guide-chapter')?.id || '');
+            if ((ch && (ch.el.hidden || ch.partiallyFiltered)) || targetEl?.hidden) resetFilters();
             const mobToc = document.getElementById('guideMobileToc');
             if (mobToc?.open) mobToc.open = false;
         });
@@ -475,6 +479,29 @@ function bootGuidePage() {
     } catch { /* ignore */ }
 
     applyFilter();
+
+    const alignHashTarget = () => {
+        let hashId = '';
+        try { hashId = decodeURIComponent(String(globalThis.location?.hash || '').replace(/^#/, '')); } catch { return; }
+        if (!hashId) return;
+        const targetEl = document.getElementById(hashId);
+        if (!targetEl || targetEl.hidden) return;
+        syncToolbarHeight();
+        const toolbarBottom = toolbarEl ? Math.ceil(toolbarEl.getBoundingClientRect().bottom) : 0;
+        const targetTop = targetEl.getBoundingClientRect().top;
+        if (toolbarBottom > 0 && targetTop > -toolbarBottom && targetTop < toolbarBottom + 8) {
+            targetEl.scrollIntoView({ block: 'start' });
+        }
+    };
+    alignHashTarget();
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+        globalThis.requestAnimationFrame(alignHashTarget);
+    }
+    window.addEventListener('load', alignHashTarget, { once: true });
+    window.addEventListener('hashchange', () => {
+        if (typeof globalThis.requestAnimationFrame === 'function') globalThis.requestAnimationFrame(alignHashTarget);
+        else alignHashTarget();
+    });
 }
 
 if (typeof document !== 'undefined' && document.getElementById('guideContent')) {

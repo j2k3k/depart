@@ -561,3 +561,395 @@ test('Wave 2 Pillar 6 regressions (budgetTurnEntries, escapeControlTokens, Mistr
     assert.equal(rewritten.includes(',,'), false);
     assert.match(rewritten, /glowing sprite/);
 });
+
+test('Cast & Portrait Studio: constants, mood word compiler JS+Python ReDoS parity, expression slots, ref caps, and resolveShotCast', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const { STAGED_PICTURE_PREFIX, STAGED_FILE_RE, STAGED_URL_RE } = await import('../shared/lib/constants.js');
+    const { compileSafeUserRegex } = await import('../shared/lib/text.js');
+    const {
+        REF_TAG_RE,
+        CHARACTER_SCALES,
+        PORTRAIT_FRAMINGS,
+        formatPortraitFraming,
+        formatRefTag,
+        entryIdentityText,
+        isSafeAltRefKey,
+        orderExpressionSlots,
+        parseMoodWords,
+        compileMoodWordsPattern,
+        resolveExpressionSlots,
+        resolveScenePortraitRefs,
+        resolveRefCapabilities,
+        resolveShotCast,
+    } = await import('../shared/lib/pictures.js');
+
+    // 1. Staged URL constants & frozen enums
+    assert.equal(STAGED_PICTURE_PREFIX, 'api/relay/paint/staged/');
+    assert.equal(STAGED_FILE_RE.test('0123456789abcdef0123456789abcdef.jpg'), true);
+    assert.equal(STAGED_FILE_RE.test('0123456789abcdef0123456789abcdef.webp'), true);
+    assert.equal(STAGED_FILE_RE.test('0123456789abcdef0123456789abcdef.png'), true);
+    assert.equal(STAGED_FILE_RE.test('0123456789abcdef0123456789abcdef'), false);
+    assert.equal(STAGED_FILE_RE.test('../0123456789abcdef0123456789abcdef.jpg'), false);
+    assert.equal(STAGED_URL_RE.test('api/relay/paint/staged/0123456789abcdef0123456789abcdef.jpg'), true);
+    assert.deepEqual(Object.keys(CHARACTER_SCALES), ['tiny', 'child', 'short', 'average', 'tall', 'giant']);
+    assert.equal(Object.isFrozen(CHARACTER_SCALES), true);
+    assert.equal(Object.isFrozen(CHARACTER_SCALES.tiny), true);
+    assert.deepEqual(Object.keys(PORTRAIT_FRAMINGS), ['chest-up', 'head-shoulders', 'full-body']);
+    assert.equal(Object.isFrozen(PORTRAIT_FRAMINGS), true);
+
+    // 2. parseMoodWords edge punctuation, wildcards, and >=2 ASCII alphanumeric guard
+    assert.deepEqual(
+        parseMoodWords(" 'tis, a, i, !, ..., a*, terrif*, b*c, wide-eyed, tickled  pink!, don’t panic, CHUFFED, chuffed "),
+        ['tis', 'terrif*', 'bc', 'wide-eyed', 'tickled pink', "don't panic", 'chuffed'],
+    );
+    assert.deepEqual(parseMoodWords(['ears-flat!', 'frown***', 'x-y*']), ['ears-flat', 'frown*', 'x-y']);
+    assert.equal(parseMoodWords(Array.from({ length: 30 }, (_, i) => `mood${i}`), { maxWords: 16 }).length, 16);
+
+    // 3. compileMoodWordsPattern: 32 mixed words pass BOTH JS compileSafeUserRegex & Python painter.py _safe_regex
+    const mixedWords = [
+        'terrif*', 'horrif*', 'panic*', 'frown*',
+        'tickled pink', 'wide-eyed', 'ears flat', "don't panic", 'bared teeth', 'clenched jaw',
+        'smile', 'glare', 'wince', 'tremble', 'fume', 'seethe',
+        'cry', 'worry', 'sulky', 'angry', 'weary', 'grumpy',
+        'grin', 'sob', 'snap', 'shrug', 'pout', 'sulk', 'blush', 'scowl', 'cat', 'chuffed',
+    ];
+    const compiledPat = compileMoodWordsPattern(mixedWords, { maxLen: 800 });
+    assert.ok(compiledPat.length > 0 && compiledPat.length <= 800, `compiled pattern length ${compiledPat.length} must be in (0, 800]`);
+    const jsRe = compileSafeUserRegex(compiledPat, 'i', 800);
+    assert.ok(jsRe, 'compiled pattern must pass JS compileSafeUserRegex');
+
+    // Verify expected inflections & zero false-positive prefix leaks (cat != cathedral)
+    for (const hit of [
+        'Mira looks terrified.',
+        'Pipkin is tickled-pink today.',
+        'Pipkin is tickled pink today.',
+        'Rook stares wide eyed.',
+        'Clara mutters don’t panic.',
+        'Mira was smiling softly.',
+        'Rook glared across the hall.',
+        'Pipkin worried all evening.',
+        'Clara grew sulkier by the minute.',
+        'Mira spoke angrily.',
+        'Pipkin was grinning and sobbing.',
+        'Rook snapped and shrugged.',
+        'Brasswick sat pouting with a cat nearby.',
+    ]) {
+        assert.equal(jsRe.test(hit), true, `expected match for: ${hit}`);
+    }
+    for (const miss of ['The cathedral stood silent.', 'Dust began to scatter.', 'A calm morning at Brasswick Hall.']) {
+        assert.equal(jsRe.test(miss), false, `expected non-match for: ${miss}`);
+    }
+
+    // Verify tight maxLen truncation produces a valid shorter pattern
+    const shortPat = compileMoodWordsPattern(mixedWords, { maxLen: 90 });
+    assert.ok(shortPat.length > 0 && shortPat.length <= 90);
+    assert.ok(compileSafeUserRegex(shortPat, 'i', 90));
+
+    // Python subprocess parity check against server/relay/painter.py _safe_regex + structural metrics
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const pyScript = [
+        'import importlib.util, json, re, sys',
+        'spec = importlib.util.spec_from_file_location("depart_painter", sys.argv[1])',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        'pat = sys.argv[2]',
+        'compiled = mod._safe_regex(pat, re.I, max_len=800)',
+        'assert compiled is not None, "Python _safe_regex rejected pattern"',
+        '# Measure rep_quants, max_branch_opts, and max_depth directly',
+        'depth = max_depth = rep_quants = branch_opts = max_branch_opts = 0',
+        'in_cls = False',
+        'i = 0',
+        'while i < len(pat):',
+        '    ch = pat[i]',
+        '    if ch == "\\\\": i += 2; continue',
+        '    if in_cls:',
+        '        if ch == "]": in_cls = False',
+        '        i += 1; continue',
+        '    if ch == "[": in_cls = True; i += 1; continue',
+        '    if ch == "(":',
+        '        depth += 1; max_depth = max(max_depth, depth)',
+        '        if i + 2 < len(pat) and pat[i + 1] == "?" and pat[i + 2] in (":", "=", "!"):',
+        '            i += 3; continue',
+        '        i += 1; continue',
+        '    if ch == ")": depth -= 1; i += 1; continue',
+        '    if ch == "|": max_branch_opts = max(max_branch_opts, branch_opts); branch_opts = 0; i += 1; continue',
+        '    is_q, rep_m, _, nxt = mod._parse_quantifier_at(pat, i)',
+        '    if is_q:',
+        '        if rep_m: rep_quants += 1',
+        '        else: branch_opts += 1',
+        '        i = nxt; continue',
+        '    i += 1',
+        'max_branch_opts = max(max_branch_opts, branch_opts)',
+        'samples = json.loads(sys.argv[3])',
+        'matches = [bool(compiled.search(s)) for s in samples]',
+        'print(json.dumps({"ok": True, "rep": rep_quants, "opt": max_branch_opts, "depth": max_depth, "matches": matches}))',
+    ].join('\n');
+    const paritySamples = [
+        'Mira was smiling softly.',
+        'Pipkin is tickled-pink today.',
+        'Clara mutters don’t panic.',
+        'Pipkin was grinning and sobbing.',
+        'The cathedral stood silent.',
+    ];
+    const pyRes = spawnSync('python3', ['-c', pyScript, path.join(repoRoot, 'server/relay/painter.py'), compiledPat, JSON.stringify(paritySamples)], {
+        encoding: 'utf8',
+    });
+    assert.equal(pyRes.status, 0, `Python parity check failed: ${pyRes.stderr || pyRes.stdout}`);
+    const pyOut = JSON.parse(pyRes.stdout.trim());
+    assert.equal(pyOut.ok, true);
+    assert.ok(pyOut.rep <= 1, `expected repQuants <= 1, got ${pyOut.rep}`);
+    assert.ok(pyOut.opt <= 1, `expected branchOptQuants <= 1, got ${pyOut.opt}`);
+    assert.ok(pyOut.depth <= 3, `expected group depth <= 3, got ${pyOut.depth}`);
+    assert.deepEqual(pyOut.matches, paritySamples.map(s => jsRe.test(s)), 'JS and Python regex match results must agree 100%');
+
+    // 4. resolveExpressionSlots merges poseStates + moodWords + STANDARD_EXPRESSION_PRESETS
+    const mergedSlots = resolveExpressionSlots(
+        [{ id: 'custom-alert', altRefKey: 'ref_up', matchPattern: '\\bprick(?:ed|s)\\b' }],
+        [
+            { key: 'ref_smiling', label: 'Smiling', words: ['chuffed', 'tickled pink'] },
+            { key: 'ref_sulky', label: 'Sulky', words: ['sulky', 'pouting'] },
+        ],
+    );
+    assert.equal(mergedSlots[0].key, 'ref_up', 'World Rules poseStates must stay ahead of presets');
+    const smilingSlot = mergedSlots.find(s => s.key === 'ref_smiling');
+    assert.equal(smilingSlot.custom, false);
+    assert.ok(smilingSlot.matchPattern.length <= 800);
+    const smilingRe = compileSafeUserRegex(smilingSlot.matchPattern, 'i', 800);
+    assert.equal(smilingRe.test('Mira smiled warmly'), true, 'built-in preset words must still match');
+    assert.equal(smilingRe.test('Mira looked chuffed'), true, 'additive moodWords must match');
+    assert.equal(smilingRe.test('Mira was tickled-pink'), true);
+    const sulkySlot = mergedSlots.find(s => s.key === 'ref_sulky');
+    assert.equal(sulkySlot.custom, true);
+    assert.equal(sulkySlot.label, 'Sulky');
+    assert.equal(sulkySlot.paintPrompt, 'sulky expression');
+    assert.equal(compileSafeUserRegex(sulkySlot.matchPattern, 'i', 800).test('Pipkin sat pouting'), true);
+
+    // 5. resolveRefCapabilities
+    const stdModels = {
+        standard: [
+            { id: 'auto', kind: 'auto' },
+            { id: 'qwen-21', kind: 'qwen-image-2.1-turbo', supportsRefs: true, maxRefs: 6 },
+            { id: 'klein-4b', kind: 'flux2-klein-4b', supportsRefs: true, maxRefs: 4 },
+            { id: 'zimage', kind: 'z-image-turbo', supportsRefs: false, maxRefs: 0 },
+        ],
+    };
+    assert.deepEqual(resolveRefCapabilities({ tryId: 'try-1', selectedStandardModel: 'auto', ping: { provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6 }, imageModels: stdModels }), { refsEnabled: false, maxRefs: 0, offReason: 'try' });
+    assert.deepEqual(resolveRefCapabilities({ mature: true, selectedStandardModel: 'auto', ping: { provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6 }, imageModels: stdModels }), { refsEnabled: false, maxRefs: 0, offReason: 'nsfw' });
+    assert.deepEqual(resolveRefCapabilities({ selectedStandardModel: 'auto', ping: { provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6 }, imageModels: stdModels }), { refsEnabled: true, maxRefs: 6, offReason: '' });
+    assert.deepEqual(resolveRefCapabilities({ selectedStandardModel: 'auto', ping: { provider: 'mflux', autoSupportsRefs: false, autoMaxRefs: 0 }, imageModels: stdModels }), { refsEnabled: false, maxRefs: 0, offReason: 'model' });
+    assert.deepEqual(resolveRefCapabilities({ selectedStandardModel: 'klein-4b', ping: { provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6 }, imageModels: stdModels }), { refsEnabled: true, maxRefs: 4, offReason: '' });
+    assert.deepEqual(resolveRefCapabilities({ selectedStandardModel: 'zimage', ping: { provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6 }, imageModels: stdModels }), { refsEnabled: false, maxRefs: 0, offReason: 'model' });
+
+    // 6. resolveShotCast: dedup, hasSee passage-mood fallback, per-card mood words, Leave out, Neutral override, cap 4 vs 6, addonFirst
+    const cardMira = {
+        uid: 1, comment: 'Mira', depart_type: 'character', key: ['Mira'],
+        depart_looks: 'dark wool coat, silver brooch', depart_scale: 'short', depart_scale_note: 'shorter than Rook',
+        depart_portrait: { url: '/user/images/mira.jpg' },
+        depart_pose_portraits: {
+            ref_smiling: { url: 'user/images/mira_smile.jpg' },
+            ref_angry: { url: 'user/images/mira_angry.jpg' },
+        },
+        depart_mood_words: { ref_smiling: 'chuffed' },
+    };
+    const cardPipkin = {
+        uid: 2, comment: 'Pipkin', depart_type: 'character', key: ['Pipkin', 'Pip'],
+        depart_looks: 'emerald vest, brass goggles', depart_scale: 'tiny', depart_scale_note: "comes up to Mira's knee",
+        depart_portrait: { url: 'user/images/pipkin.jpg' },
+        depart_pose_portraits: { ref_angry: { url: 'user/images/pipkin_angry.jpg' } },
+        depart_mood_words: { ref_angry: 'ears flat' },
+    };
+    const cardRook = {
+        uid: 3, comment: 'Rook', depart_type: 'character', key: ['Rook'],
+        depart_looks: 'heavy watch cloak',
+        depart_portrait: { url: 'user/images/rook.jpg' },
+    };
+    const cardClara = {
+        uid: 4, comment: 'Clara', depart_type: 'character', key: ['Clara'],
+        depart_looks: 'amber scarf',
+        depart_portrait: { url: 'user/images/clara.jpg' },
+    };
+    const cardBrasswick = {
+        uid: 5, comment: 'Brasswick', depart_type: 'character', key: ['Brasswick'],
+        depart_looks: 'iron spectacles',
+        depart_portrait: { url: 'user/images/brasswick.jpg' },
+    };
+    const cardHarbour = {
+        uid: 6, comment: 'Brasswick Pier', depart_type: 'location', key: ['pier'],
+        depart_looks: 'rain-slick timber planks under brass lanterns',
+    };
+
+    // 6a. hasSee strict cast membership + passageText mood fallback (without bleeding Rook's laugh onto Mira!)
+    const seeFallbackShot = resolveShotCast({
+        seeText: 'Close-up of Mira beside the table',
+        passageText: 'Mira glared furiously at the ledger while Rook laughed loudly by the pier.',
+        entries: [cardMira, cardRook, cardHarbour],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    assert.deepEqual(seeFallbackShot.activeCast.map(m => m.name), ['Mira'], 'hasSee must restrict cast strictly to seeText');
+    assert.equal(seeFallbackShot.activeCast[0].autoPoseKey, 'ref_angry', 'Mira must inherit angry mood from passageText without Rook bleed');
+    assert.equal(seeFallbackShot.activeCast[0].resolvedUrl, 'user/images/mira_angry.jpg');
+    assert.deepEqual(seeFallbackShot.poseOverrides, { mira: 'ref_angry' });
+    assert.deepEqual(seeFallbackShot.refTags, ['[ref: Mira = user/images/mira_angry.jpg]']);
+    assert.ok(seeFallbackShot.allLooks.some(l => l.includes('short petite stature; shorter than Rook')), 'scene allLooks must include scale + scaleNote');
+    assert.ok(seeFallbackShot.placeLooks.some(p => p.name === 'Brasswick Pier'), 'locations still match contextText');
+
+    // 6b. Per-card depart_mood_words + single-subject possessive + loras.json deduplication
+    const loraDedupShot = resolveShotCast({
+        seeText: "Pipkin's ears flat while Mira looked chuffed.",
+        entries: [cardMira, cardPipkin],
+        loraChars: [{ name: 'Mira', trigger: 'mira_lora', hasRef: true, addonFirst: false, refAlways: true, refOnly: false, poseKeys: ['ref_smiling'] }],
+        pictureCards: [{ id: 'pc-mira', name: 'Mira', keys: ['Mira'], looks: 'weathered brass compass', named: true, off: false }],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    assert.deepEqual(loraDedupShot.activeCast.map(m => m.name), ['Mira', 'Pipkin'], 'Mira in loras + Story Card + Picture Card must deduplicate to 1 member');
+    assert.equal(loraDedupShot.poseOverrides.mira, 'ref_smiling', 'per-card depart_mood_words must trigger Mira smiling');
+    assert.equal(loraDedupShot.activeCast[0].refUsed, true);
+    assert.equal(loraDedupShot.activeCast[0].resolvedUrl, '', 'host loraChars with hasRef must not emit duplicate [ref: ...] tag');
+    assert.equal(loraDedupShot.refCount, 2);
+    assert.deepEqual(loraDedupShot.refTags, ['[ref: Pipkin = user/images/pipkin.jpg]']);
+
+    // Single-subject possessive matches per-card depart_mood_words cleanly
+    const soloPossessive = resolveShotCast({
+        seeText: "Pipkin's ears flat against his head",
+        entries: [cardPipkin],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    assert.equal(soloPossessive.poseOverrides.pipkin, 'ref_angry');
+    assert.equal(soloPossessive.activeCast[0].resolvedUrl, 'user/images/pipkin_angry.jpg');
+
+    // 6c. Klein 4-ref vs Qwen 6-ref cap overflow & ref priority (lora > player > story cards > deferred picture card)
+    const fiveCastOpts = {
+        passageText: 'Brasswick, Mira, Pipkin, Rook, and you watch Clara arrive.',
+        player: { name: 'Traveler', looks: 'grey coat', portraitUrl: 'user/images/player.jpg' },
+        entries: [cardBrasswick, cardMira, cardPipkin, cardRook, cardClara],
+        pictureCards: [{ id: 'pc-bw', name: 'Brasswick', keys: ['Brasswick'], looks: 'brass monocle', named: true, off: false }],
+    };
+    const kleinShot = resolveShotCast({ ...fiveCastOpts, refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' } });
+    assert.equal(kleinShot.refCount, 4);
+    const bwKlein = kleinShot.activeCast.find(m => m.name === 'Brasswick');
+    assert.equal(bwKlein.refUsed, false);
+    assert.equal(bwKlein.reason, 'cap', 'deferred named Picture Card must overflow past 4-ref cap before player/Story Cards');
+    assert.equal(kleinShot.activeCast.find(m => m.isPlayer).refUsed, true, 'Player portrait must hold priority tier -1');
+    assert.equal(Object.keys(kleinShot.poseOverrides).length, 6, 'poseOverrides must be populated for EVERY active cast member');
+
+    const qwenShot = resolveShotCast({ ...fiveCastOpts, refCaps: { refsEnabled: true, maxRefs: 6, offReason: '' } });
+    assert.equal(qwenShot.refCount, 6);
+    assert.equal(qwenShot.activeCast.find(m => m.name === 'Brasswick').refUsed, true, 'Qwen 6-ref cap must include all 6 portraits');
+
+    // 6d. Leave out exclusion + Neutral override + pinned mood override
+    const overrideShot = resolveShotCast({
+        passageText: 'Mira smiled brightly beside Rook and Pipkin.',
+        entries: [cardMira, cardRook, cardPipkin],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+        overrides: {
+            excluded: new Set(['card::3']),
+            moods: { 'card::1': 'neutral', 'card::2': 'ref_angry' },
+        },
+    });
+    assert.deepEqual(overrideShot.excludedNames, ['Rook']);
+    assert.equal(overrideShot.cast.find(m => m.name === 'Rook').excluded, true);
+    assert.equal(overrideShot.cast.find(m => m.name === 'Rook').reason, 'excluded');
+    assert.equal(overrideShot.poseOverrides.rook, undefined);
+    assert.equal(overrideShot.poseOverrides.mira, 'neutral');
+    assert.equal(overrideShot.activeCast.find(m => m.name === 'Mira').resolvedUrl, 'user/images/mira.jpg', 'Neutral override must force base portrait');
+    assert.ok(overrideShot.allLooks.some(l => l.includes('Mira:') && l.includes('calm neutral expression')));
+    assert.equal(overrideShot.poseOverrides.pipkin, 'ref_angry');
+    assert.equal(overrideShot.activeCast.find(m => m.name === 'Pipkin').resolvedUrl, 'user/images/pipkin_angry.jpg');
+    assert.ok(overrideShot.allLooks.some(l => l.includes('Pipkin:') && l.includes('fierce angry expression')));
+
+    // 6e. addonFirst LoRA blocking & Try/NSFW offReason
+    const addonBlocked = resolveShotCast({
+        passageText: 'Mira stands alone.',
+        entries: [cardMira],
+        loraChars: [{ name: 'Mira', trigger: 'mira_lora', hasRef: true, addonFirst: true, refAlways: false, refOnly: false, poseKeys: [] }],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    assert.equal(addonBlocked.activeCast[0].refUsed, false);
+    assert.equal(addonBlocked.activeCast[0].reason, 'lora');
+
+    const tryOffShot = resolveShotCast({
+        passageText: 'Mira smiles.',
+        entries: [cardMira],
+        refCaps: { refsEnabled: false, maxRefs: 0, offReason: 'try' },
+    });
+    assert.equal(tryOffShot.activeCast[0].refUsed, false);
+    assert.equal(tryOffShot.activeCast[0].reason, 'try');
+    assert.equal(tryOffShot.refTags.length, 0);
+
+    // 7. Carbon review helpers: orderExpressionSlots, entryIdentityText, formatRefTag, formatPortraitFraming, hyphenated Picture Card mentionPos
+    const ordered = orderExpressionSlots(mergedSlots);
+    assert.deepEqual(
+        ordered.slice(0, 5).map(s => s.key),
+        ['ref_smiling', 'ref_angry', 'ref_scared', 'ref_terrified', 'ref_up'],
+        'orderExpressionSlots must place presets in canonical UI display order ahead of custom slots',
+    );
+    assert.equal(ordered[5].key, 'ref_sulky');
+
+    assert.match(entryIdentityText({ depart_looks: 'brass goggles', content: 'A clockwork tinker.\nSpecies: sprite' }), /brass goggles[\s\S]*Species: sprite/);
+
+    const safeLongTag = formatRefTag('Lady [Mira=The] Archivist of the Eastern Clocktower Guild', '/user/images/mira.jpg');
+    assert.match(safeLongTag, /^\[ref: [^=[\]]{1,40} = user\/images\/mira\.jpg\]$/);
+    REF_TAG_RE.lastIndex = 0;
+    assert.equal(REF_TAG_RE.test(safeLongTag), true, 'formatRefTag output must always satisfy REF_TAG_RE');
+    assert.equal(formatRefTag('[===]', 'user/images/mira.jpg'), '[ref: Character = user/images/mira.jpg]');
+
+    assert.equal(formatPortraitFraming('chest-up', 'Mira'), 'clear chest-up character portrait of Mira');
+    assert.equal(formatPortraitFraming('head-shoulders', 'Mira'), 'clear head-and-shoulders character portrait of Mira');
+    assert.equal(
+        formatPortraitFraming('full-body', 'Mira'),
+        'clear full-body standing character portrait of Mira, showing full outfit and footwear',
+    );
+    assert.match(formatPortraitFraming('full-body', 'Mira'), /\bportrait\s+of\s+Mira\b/);
+
+    // Hyphenated named Picture Card matching space-separated key never produces negative mentionPos or drops [ref:]
+    const hyphenShot = resolveShotCast({
+        seeText: 'Mira-Vance steps beside Rook at the pier.',
+        entries: [
+            { uid: 11, comment: 'Mira Vance', depart_type: 'character', key: ['Mira Vance'], depart_portrait: { url: 'user/images/mira_v.jpg' } },
+            cardRook,
+        ],
+        pictureCards: [{ id: 'pc-mv', name: 'Mira Vance', keys: ['mira vance'], looks: 'brass compass', named: true, off: false }],
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    const mvMember = hyphenShot.activeCast.find(m => m.name === 'Mira Vance');
+    assert.ok(mvMember, 'hyphenated Mira-Vance must reconcile with Mira Vance');
+    assert.ok(mvMember.mentionPos >= 0, `mentionPos must never be negative (got ${mvMember.mentionPos})`);
+    assert.equal(mvMember.refUsed, true);
+    assert.ok(hyphenShot.refTags.some(t => t.includes('user/images/mira_v.jpg')), 'hyphenated character must never drop [ref:] tag');
+
+    // 8. Security finding #4: isSafeAltRefKey + prototype/reserved key guards in expression slots & context lookups
+    for (const badKey of ['__proto__', 'prototype', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'path', 'ref', 'ref_only', 'ref_always', '"><img src=x>', '']) {
+        assert.equal(isSafeAltRefKey(badKey), false, `isSafeAltRefKey must reject ${JSON.stringify(badKey)}`);
+    }
+    for (const goodKey of ['ref_smiling', 'ref_sulky', 'ref_custom-1']) {
+        assert.equal(isSafeAltRefKey(goodKey), true, `isSafeAltRefKey must accept ${JSON.stringify(goodKey)}`);
+    }
+    const guardedSlots = resolveExpressionSlots(
+        [
+            { id: 'bad1', altRefKey: '__proto__', matchPattern: '\\bfoo\\b' },
+            { id: 'bad2', altRefKey: 'constructor', matchPattern: '\\bfoo\\b' },
+            { id: 'bad3', altRefKey: 'path', matchPattern: '\\bfoo\\b' },
+            { id: 'bad4', altRefKey: '"><svg>', matchPattern: '\\bfoo\\b' },
+        ],
+        [
+            { key: 'constructor', label: 'Bad', words: ['foo'] },
+            { key: 'path', label: 'BadPath', words: ['foo'] },
+        ],
+    );
+    assert.equal(guardedSlots.some(s => ['__proto__', 'constructor', 'path', '"><svg>'].includes(s.key)), false);
+
+    // Alias 'toString' / 'constructor' never hits Object.prototype in resolveScenePortraitRefs
+    const protoAliasCheck = resolveScenePortraitRefs(
+        'Mira stands quietly.',
+        [{
+            name: 'Mira',
+            url: 'user/images/mira.jpg',
+            contextAliases: ['constructor', 'toString'],
+            posePortraits: { ref_custom: { url: 'user/images/mira_bad.jpg' } },
+        }],
+        [{ id: 'native', altRefKey: 'ref_custom', matchPattern: '\\bnative\\b' }],
+    );
+    assert.equal(protoAliasCheck[0].matchedPose, undefined, 'ctxMap must not read Object.prototype.toString/constructor');
+});

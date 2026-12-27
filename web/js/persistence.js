@@ -359,7 +359,7 @@ export function createPersistenceController({
         const run = persistStoryInFlight.catch(() => {}).then(async () => {
             const { session } = store.state;
             if (!store.isCurrent(gen) || !session.avatar || !session.file) return;
-            const localLinesSnapshot = structuredClone(session.lines);
+            const rawChatJson = session.tryId ? '' : JSON.stringify(session.lines);
             storySavingCount++;
             try {
                 const res = await api.saveStory({
@@ -367,6 +367,7 @@ export function createPersistenceController({
                     file: session.file,
                     tryId: session.tryId,
                     lines: session.lines,
+                    ...(rawChatJson ? { rawChatJson } : {}),
                     expectedStamp: session.stamp,
                 }, session.controller.signal);
                 if (store.isCurrent(gen) && res?.stamp) session.stamp = res.stamp;
@@ -375,6 +376,7 @@ export function createPersistenceController({
                 // Multi-device conflict (HTTP 409): preserve local-only turns as a Sync copy and reload!
                 if (err?.status === 409 && err?.code !== 'account-changed' && !session.tryId && store.isCurrent(gen)) {
                     try {
+                        const localLinesSnapshot = rawChatJson ? JSON.parse(rawChatJson) : structuredClone(session.lines);
                         const server = await api.loadStory({ avatar: session.avatar, file: session.file }, session.controller.signal);
                         const serverKeys = server.lines.slice(1).map(m => ({
                             d: String(m?.send_date ?? ''),

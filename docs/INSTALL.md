@@ -177,8 +177,8 @@ Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
 
 - **Apple Silicon: mflux** (`"painter": { "provider": "auto" }` or `"mflux"`). Install it with `uv tool install mflux`, then put model folders in `models/image_models/standard/<name>/`. The standard picks are:
   - **Z-Image-Turbo**, the fast 9-step default
-  - **FLUX.2-klein-4B**, fast at 4 steps, with reference images for consistent portraits
-  - **Qwen-Image-2.1-Turbo**, 8 steps, for general scenes
+  - **FLUX.2-klein-4B**, fast at 4 steps, with up to 4 reference images for consistent portraits
+  - **Qwen-Image-2.1-Turbo**, 8 steps, with up to 6 reference images for scenes and portraits
 - **Windows / Linux / Intel macOS: KoboldCpp Built-In SD / sd-webui / openai-images.**
   - `"painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:5011" }` for `koboldcpp --sdmodel ...`
   - `"http://127.0.0.1:7860"` for Forge, Automatic1111, or SD.Next

@@ -120,6 +120,8 @@ export function scanImageCategory(rootDir, category) {
             steps: 8,
             quantize: 4,
             quantLabel: '4-bit',
+            supportsRefs: false,
+            maxRefs: 0,
         };
         const preq = isPrequantized(ent.name, real);
         const quantize = meta && 'quantize' in meta ? meta.quantize : (preq ? null : defs.quantize);
@@ -137,6 +139,8 @@ export function scanImageCategory(rootDir, category) {
             quant: quantTag,
             steps,
             blurb: String(meta?.blurb || defs.label),
+            supportsRefs: Boolean(defs.supportsRefs),
+            maxRefs: Number(defs.maxRefs) || 0,
         });
     }
     return out;

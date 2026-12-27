@@ -386,6 +386,181 @@ export function createRenderer({
         while (art.children.length > pos) art.lastElementChild.remove();
     }
 
+    function syncArticle(art, m, idx, { session, generating, messagesLen, bookmarkedSet }) {
+        const kind = classifyMessage(m);
+        const selected = session.selectedPassage === idx;
+        const inlineEditing = !editorEl && session.editingPassage === idx;
+        const isBookmarked = bookmarkedSet.has(idx);
+        const isSpeaking = speakingPassageIdx === idx;
+        const isLast = idx === messagesLen - 1;
+        const isLive = !inlineEditing && kind === 'narration' && generating.active && generating.liveIndex === idx;
+
+        if (art.dataset.kind !== kind) art.dataset.kind = kind;
+        art.classList.toggle('is-selected', selected);
+        art.classList.toggle('is-bookmarked', isBookmarked);
+        art.classList.toggle('is-speaking', isSpeaking);
+
+        let slotsDirty = false;
+
+        // 1. Passage body — O(1) reference equality avoids allocating megabytes of prose strings on large stories
+        const bodyText = inlineEditing || isLive ? '' : m.mes;
+        const bodyChanged = art._bodyKind !== kind
+            || art._bodyEditing !== inlineEditing
+            || art._bodyLive !== isLive
+            || (!inlineEditing && !isLive && art._bodyText !== bodyText)
+            || (isLive && !liveReveal);
+        if (bodyChanged) {
+            art._bodyEl = buildBodyElement(m, idx, kind, inlineEditing, isLive);
+            art._bodyKind = kind;
+            art._bodyEditing = inlineEditing;
+            art._bodyLive = isLive;
+            art._bodyText = bodyText;
+            slotsDirty = true;
+        }
+
+        // 2. Swipe version switcher on last narrator passage
+        const swipes = Array.isArray(m.swipes) ? m.swipes : null;
+        const showVer = !inlineEditing && isLast && !m.is_user && swipes && swipes.length > 1 && !generating.active;
+        const sid = Number.isInteger(m.swipe_id) ? m.swipe_id : 0;
+        const note = showVer ? (m.swipe_info?.[sid]?.extra?.retry_note || m.extra?.retry_note || '') : '';
+        const verSig = showVer ? `${sid}/${swipes.length}/${note}` : '';
+        if (art._verSig !== verSig) {
+            if (verSig) {
+                const verRow = document.createElement('div');
+                verRow.className = 'dep-ver-row';
+                verRow.innerHTML = `
+                    <span class="dep-ver-pill">
+                        <button type="button" class="dep-ver-btn" data-swipe="-1" ${sid <= 0 ? 'disabled' : ''} aria-label="Previous version">&lsaquo;</button>
+                        <span>Version ${sid + 1} of ${swipes.length}</span>
+                        <button type="button" class="dep-ver-btn" data-swipe="1" ${sid >= swipes.length - 1 ? 'disabled' : ''} aria-label="Next version">&rsaquo;</button>
+                    </span>
+                    <button type="button" class="dep-chip" data-act="compare">Compare</button>
+                    ${note ? `<span class="dep-muted">Note: ${escapeHtml(note)}</span>` : ''}`;
+                art._verEl = verRow;
+            } else {
+                art._verEl = null;
+            }
+            art._verSig = verSig;
+            slotsDirty = true;
+        }
+
+        // 3. Inline painted image gallery — reuses mounted .dep-media-box & <img> in place so flipping never jumps layout!
+        const media = inlineEditing ? { current: null, list: [], index: 0 } : getPassageMedia(m);
+        const mediaUrl = media.current ? normalizeImageUrl(media.current.url) : '';
+        const totalImgs = media.list.length;
+        const mediaMetaSig = mediaUrl ? `${media.index}/${totalImgs}|${media.current.title || ''}` : '';
+        if (!mediaUrl) {
+            if (art._mediaEl) {
+                art._mediaEl = null;
+                art._mediaUrl = '';
+                art._mediaMetaSig = '';
+                slotsDirty = true;
+            }
+        } else if (art._mediaEl) {
+            if (art._mediaUrl !== mediaUrl) {
+                const img = art._mediaEl.querySelector('.dep-media-img');
+                if (img) {
+                    const prevH = img.getBoundingClientRect?.().height || img.offsetHeight || 0;
+                    const seq = String((Number(img.dataset.loadSeq) || 0) + 1);
+                    img.dataset.loadSeq = seq;
+                    if (prevH > 40) img.style.minHeight = `${Math.round(prevH)}px`;
+                    img.style.opacity = '0.72';
+                    const settle = () => {
+                        if (img.dataset.loadSeq !== seq) return;
+                        img.style.minHeight = '';
+                        img.style.opacity = '';
+                    };
+                    img.onload = settle;
+                    img.onerror = settle;
+                    img.src = mediaUrl;
+                    img.alt = media.current.title || 'Story picture';
+                    if (img.complete && img.naturalWidth > 0) settle();
+                }
+                art._mediaUrl = mediaUrl;
+            }
+            if (art._mediaMetaSig !== mediaMetaSig) {
+                const nav = art._mediaEl.querySelector('.dep-media-nav');
+                if (nav) {
+                    nav.innerHTML = totalImgs > 1
+                        ? `<button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
+                           <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
+                           <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>`
+                        : '<span class="dep-muted">Picture</span>';
+                }
+                art._mediaMetaSig = mediaMetaSig;
+            }
+        } else {
+            const box = document.createElement('div');
+            box.className = 'dep-media-box';
+            box.innerHTML = `
+                <img class="dep-media-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(media.current.title || 'Story picture')}" loading="lazy" decoding="async" />
+                <div class="dep-media-bar">
+                    <div class="dep-media-nav">
+                        ${totalImgs > 1 ? `
+                            <button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
+                            <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
+                            <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>` : '<span class="dep-muted">Picture</span>'}
+                    </div>
+                    <div class="dep-media-ops">
+                        <button type="button" class="dep-chip" data-img-act="add" title="Paint another">+</button>
+                        <button type="button" class="dep-chip" data-img-act="repaint" title="Repaint in place">Repaint</button>
+                        <button type="button" class="dep-chip dep-chip-danger" data-img-act="delete" title="Delete picture">&times;</button>
+                    </div>
+                </div>`;
+            art._mediaEl = box;
+            art._mediaUrl = mediaUrl;
+            art._mediaMetaSig = mediaMetaSig;
+            slotsDirty = true;
+        }
+
+        // 4. Inline passage toolbar when tapped
+        let barSig = '';
+        let canRead = false;
+        let canPaint = false;
+        const inTry = !!session.tryId;
+        if (!inlineEditing && selected && !generating.active) {
+            const rawMes = String(m.mes || '').trim();
+            const isSayLine = !!m.is_user && matchSayLine(rawMes) !== null;
+            canRead = rawMes.length > 0 && ((!m.is_user && !m.is_system && kind !== 'direction') || isSayLine);
+            canPaint = !m.is_user && kind === 'narration';
+            barSig = `${canRead ? 1 : 0}${canPaint ? 1 : 0}${isBookmarked ? 1 : 0}${inTry ? 1 : 0}`;
+        }
+        if (art._barSig !== barSig) {
+            if (barSig) {
+                const bar = document.createElement('div');
+                bar.className = 'dep-passage-bar';
+                bar.innerHTML = `
+                    ${canRead ? '<button type="button" class="dep-chip dep-chip-accent" data-act="read">Read</button>' : ''}
+                    ${canPaint ? '<button type="button" class="dep-chip" data-act="paint">Paint</button>' : ''}
+                    <button type="button" class="dep-chip ${isBookmarked ? 'is-active' : ''}" data-act="bookmark">${isBookmarked ? 'Bookmarked *' : 'Bookmark'}</button>
+                    <button type="button" class="dep-chip" data-act="edit">Edit</button>
+                    ${inTry ? '' : '<button type="button" class="dep-chip dep-chip-try" data-act="try-here">Try from here</button>'}
+                    ${inTry ? '' : '<button type="button" class="dep-chip" data-act="fork-here">Fork here</button>'}
+                    <button type="button" class="dep-chip dep-chip-danger" data-act="delete">Delete</button>`;
+                art._barEl = bar;
+            } else {
+                art._barEl = null;
+            }
+            art._barSig = barSig;
+            slotsDirty = true;
+        }
+
+        if (slotsDirty) syncSlots(art);
+    }
+
+    function renderPassage(idx) {
+        if (!listEl || !Number.isInteger(idx) || idx < 0) return render();
+        const { session, generating } = store.state;
+        const messages = store.getMessages();
+        const m = messages[idx];
+        const art = listEl.querySelector?.(`article.dep-passage[data-index="${idx}"]`);
+        if (!m || m.is_system || !art || lastRenderedGen !== session.generation) return render();
+        const meta = store.getMeta() || {};
+        const bookmarkedSet = new Set((Array.isArray(meta.bookmarks) ? meta.bookmarks : []).map(b => b?.index));
+        syncArticle(art, m, idx, { session, generating, messagesLen: messages.length, bookmarkedSet });
+        updateLatestButton();
+    }
+
     function render() {
         const { session, generating } = store.state;
         const messages = store.getMessages();
@@ -441,16 +616,10 @@ export function createRenderer({
         let visiblePos = 0;
         let placedDivider = false;
         let lastNonSystemMsg = null;
+        const articleCtx = { session, generating, messagesLen: messages.length, bookmarkedSet };
         messages.forEach((m, idx) => {
             if (!m || m.is_system) return;
             lastNonSystemMsg = m;
-            const kind = classifyMessage(m);
-            const selected = session.selectedPassage === idx;
-            const inlineEditing = !editorEl && session.editingPassage === idx;
-            const isBookmarked = bookmarkedSet.has(idx);
-            const isSpeaking = speakingPassageIdx === idx;
-            const isLast = idx === messages.length - 1;
-            const isLive = !inlineEditing && kind === 'narration' && generating.active && generating.liveIndex === idx;
 
             let art = existing.get(idx);
             if (art) {
@@ -460,130 +629,7 @@ export function createRenderer({
                 art.className = 'dep-passage';
                 art.dataset.index = String(idx);
             }
-            if (art.dataset.kind !== kind) art.dataset.kind = kind;
-            art.classList.toggle('is-selected', selected);
-            art.classList.toggle('is-bookmarked', isBookmarked);
-            art.classList.toggle('is-speaking', isSpeaking);
-
-            let slotsDirty = false;
-
-            // 1. Passage body (reused untouched when only selection/toolbar changes or while live streaming!)
-            const bodySig = inlineEditing
-                ? `edit:${idx}`
-                : (isLive ? `live:${idx}` : `${kind}:${String(m.mes || '')}`);
-            if (art._bodySig !== bodySig || (isLive && !liveReveal)) {
-                art._bodyEl = buildBodyElement(m, idx, kind, inlineEditing, isLive);
-                art._bodySig = bodySig;
-                slotsDirty = true;
-            }
-
-            // 2. Swipe version switcher on last narrator passage
-            const swipes = Array.isArray(m.swipes) ? m.swipes : null;
-            const showVer = !inlineEditing && isLast && !m.is_user && swipes && swipes.length > 1 && !generating.active;
-            const sid = Number.isInteger(m.swipe_id) ? m.swipe_id : 0;
-            const note = showVer ? (m.swipe_info?.[sid]?.extra?.retry_note || m.extra?.retry_note || '') : '';
-            const verSig = showVer ? `${sid}/${swipes.length}/${note}` : '';
-            if (art._verSig !== verSig) {
-                if (verSig) {
-                    const verRow = document.createElement('div');
-                    verRow.className = 'dep-ver-row';
-                    verRow.innerHTML = `
-                        <span class="dep-ver-pill">
-                            <button type="button" class="dep-ver-btn" data-swipe="-1" ${sid <= 0 ? 'disabled' : ''} aria-label="Previous version">&lsaquo;</button>
-                            <span>Version ${sid + 1} of ${swipes.length}</span>
-                            <button type="button" class="dep-ver-btn" data-swipe="1" ${sid >= swipes.length - 1 ? 'disabled' : ''} aria-label="Next version">&rsaquo;</button>
-                        </span>
-                        <button type="button" class="dep-chip" data-act="compare">Compare</button>
-                        ${note ? `<span class="dep-muted">Note: ${escapeHtml(note)}</span>` : ''}`;
-                    art._verEl = verRow;
-                } else {
-                    art._verEl = null;
-                }
-                art._verSig = verSig;
-                slotsDirty = true;
-            }
-
-            // 3. Inline painted image gallery — preserves mounted <img> node so Safari never re-downloads no-store images!
-            const media = inlineEditing ? { current: null, list: [], index: 0 } : getPassageMedia(m);
-            const mediaUrl = media.current ? normalizeImageUrl(media.current.url) : '';
-            const totalImgs = media.list.length;
-            const mediaMetaSig = mediaUrl ? `${media.index}/${totalImgs}|${media.current.title || ''}` : '';
-            if (!mediaUrl) {
-                if (art._mediaEl) {
-                    art._mediaEl = null;
-                    art._mediaUrl = '';
-                    art._mediaMetaSig = '';
-                    slotsDirty = true;
-                }
-            } else if (art._mediaEl && art._mediaUrl === mediaUrl) {
-                if (art._mediaMetaSig !== mediaMetaSig) {
-                    const nav = art._mediaEl.querySelector('.dep-media-nav');
-                    if (nav) {
-                        nav.innerHTML = totalImgs > 1
-                            ? `<button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
-                               <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
-                               <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>`
-                            : '<span class="dep-muted">Picture</span>';
-                    }
-                    art._mediaMetaSig = mediaMetaSig;
-                }
-            } else {
-                const box = document.createElement('div');
-                box.className = 'dep-media-box';
-                box.innerHTML = `
-                    <img class="dep-media-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(media.current.title || 'Story picture')}" loading="lazy" decoding="async" />
-                    <div class="dep-media-bar">
-                        <div class="dep-media-nav">
-                            ${totalImgs > 1 ? `
-                                <button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
-                                <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
-                                <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>` : '<span class="dep-muted">Picture</span>'}
-                        </div>
-                        <div class="dep-media-ops">
-                            <button type="button" class="dep-chip" data-img-act="add" title="Paint another">+</button>
-                            <button type="button" class="dep-chip" data-img-act="repaint" title="Repaint in place">Repaint</button>
-                            <button type="button" class="dep-chip dep-chip-danger" data-img-act="delete" title="Delete picture">&times;</button>
-                        </div>
-                    </div>`;
-                art._mediaEl = box;
-                art._mediaUrl = mediaUrl;
-                art._mediaMetaSig = mediaMetaSig;
-                slotsDirty = true;
-            }
-
-            // 4. Inline passage toolbar when tapped
-            let barSig = '';
-            let canRead = false;
-            let canPaint = false;
-            const inTry = !!session.tryId;
-            if (!inlineEditing && selected && !generating.active) {
-                const rawMes = String(m.mes || '').trim();
-                const isSayLine = !!m.is_user && matchSayLine(rawMes) !== null;
-                canRead = rawMes.length > 0 && ((!m.is_user && !m.is_system && kind !== 'direction') || isSayLine);
-                canPaint = !m.is_user && kind === 'narration';
-                barSig = `${canRead ? 1 : 0}${canPaint ? 1 : 0}${isBookmarked ? 1 : 0}${inTry ? 1 : 0}`;
-            }
-            if (art._barSig !== barSig) {
-                if (barSig) {
-                    const bar = document.createElement('div');
-                    bar.className = 'dep-passage-bar';
-                    bar.innerHTML = `
-                        ${canRead ? '<button type="button" class="dep-chip dep-chip-accent" data-act="read">Read</button>' : ''}
-                        ${canPaint ? '<button type="button" class="dep-chip" data-act="paint">Paint</button>' : ''}
-                        <button type="button" class="dep-chip ${isBookmarked ? 'is-active' : ''}" data-act="bookmark">${isBookmarked ? 'Bookmarked *' : 'Bookmark'}</button>
-                        <button type="button" class="dep-chip" data-act="edit">Edit</button>
-                        ${inTry ? '' : '<button type="button" class="dep-chip dep-chip-try" data-act="try-here">Try from here</button>'}
-                        ${inTry ? '' : '<button type="button" class="dep-chip" data-act="fork-here">Fork here</button>'}
-                        <button type="button" class="dep-chip dep-chip-danger" data-act="delete">Delete</button>`;
-                    art._barEl = bar;
-                } else {
-                    art._barEl = null;
-                }
-                art._barSig = barSig;
-                slotsDirty = true;
-            }
-
-            if (slotsDirty) syncSlots(art);
+            syncArticle(art, m, idx, articleCtx);
 
             if (listEl.children[visiblePos] !== art) {
                 listEl.insertBefore(art, listEl.children[visiblePos] || null);
@@ -689,5 +735,5 @@ export function createRenderer({
         }
     }
 
-    return { render, updateLiveText, finishLiveReveal, stopLiveReveal, scrollToBottom, isNearBottom, scrollToPassage, setSpeakingPassage, updateLatestButton, openEditor, closeEditor };
+    return { render, renderPassage, updateLiveText, finishLiveReveal, stopLiveReveal, scrollToBottom, isNearBottom, scrollToPassage, setSpeakingPassage, updateLatestButton, openEditor, closeEditor };
 }

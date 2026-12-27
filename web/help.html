@@ -127,6 +127,30 @@
             </div>
           </details>
 
+          <details class="dep-faq-item" data-cat="painting" data-keywords="consistent cast portraits tweak match another character derive compare a b c expression portraits generate missing paint missing size scale chest-up">
+            <summary>How do I keep a character's face, size, and expressions consistent across scenes?</summary>
+            <div class="dep-faq-body">
+              <p>Open any character's Story Card under <strong>Story Tools -&gt; Cards</strong>, fill in <strong>Appearance</strong> and optional <strong>Size</strong> chips (plus <strong>+ compared to…</strong>), and click <strong>Paint portrait</strong> (chest-up by default) or <strong>Upload photo</strong>. Use <strong>Tweak…</strong> (with <strong>1 version</strong> or <strong>3 to compare</strong>) to refine details, <strong>Match another character…</strong> to derive a companion's species and art style, and <strong>Expression portraits -&gt; Paint missing (N)</strong> to generate all missing expressions in one batch. In <strong>See</strong> mode, tap the <strong>Cast</strong> token before painting to preview or override moods.</p>
+              <p><a class="dep-inline-link" href="/guide#cast-portraits">Read the 3-step Building a Consistent Cast guide -&gt;</a></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="painting" data-keywords="disabled tweak match another character expression portraits text only reference model standard image model auto z-image flux klein qwen try mode direct prompt sd-webui forge">
+            <summary>Why are Tweak, Match another character, or Expression portraits disabled (or "text only" in See)?</summary>
+            <div class="dep-faq-body">
+              <p>Reference-based portrait edits and consistent cast scenes require a reference-capable image model on Apple Silicon <code>mflux</code> (<strong>Qwen-Image-2.1-Turbo</strong> supports up to 6 references; <strong>FLUX.2-klein-4B</strong> supports up to 4). If you see <em>"Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab."</em>, switch <strong>Standard image model</strong> back to <strong>Auto</strong> in <strong>Story Tools -&gt; AI</strong> — text-only models like <code>Z-Image-Turbo</code> or HTTP backends (<code>sd-webui</code> / <code>openai-images</code>) still paint base portraits and scenes without reference photos. Portrait references are also turned off inside a <strong>Try</strong> or when direct-prompt mode is enabled in <strong>See</strong>.</p>
+              <p><a class="dep-inline-link" href="/guide#see-cast-preview">See Cast &amp; Mood preview rules -&gt;</a> · <a class="dep-inline-link" href="#painting">Scene Painting models -&gt;</a></p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="painting" data-keywords="mood words trigger words expression cues switch expressions regex world rules painter rules pose states add mood batch">
+            <summary>How do Mood words switch expressions — and do I need regex?</summary>
+            <div class="dep-faq-body">
+              <p>No regex is needed. Built-in mood words automatically switch a character's expression portrait when matching words appear in a scene, and you can add extra comma-separated words (or optional <code>stem*</code> prefix wildcards) per character under <strong>Expression portraits -&gt; Mood words for {Name}</strong> or globally under <strong>World Rules -&gt; Painter Rules -&gt; Mood words</strong> (click <strong>+ Add mood</strong> to add a custom slot to every character card, and use <strong>Expression cues (optional)</strong> to keep recurring visual details consistent across expressions). Power users who want hand-written regex can expand <strong>Advanced: pose states &amp; regex</strong>.</p>
+              <p><a class="dep-inline-link" href="/guide#mood-words">Mood words vs. Advanced regex -&gt;</a> · <a class="dep-inline-link" href="/guide#expression-portraits">Expression portraits guide -&gt;</a></p>
+            </div>
+          </details>
+
           <details class="dep-faq-item" data-cat="voices" data-keywords="custom voice clone wav studio archetype character speaking">
             <summary>How do I give characters their own voices or clone a custom voice?</summary>
             <div class="dep-faq-body">
@@ -409,9 +433,9 @@ shasum -a 256 pip.wav          # or: sha256sum pip.wav
           <li>Optionally, add a <code>model.json</code> in each folder, e.g. <code>{ "name": "Z-Image Turbo", "kind": "z-image-turbo" }</code>.</li>
         </ol>
         <ul>
-          <li><strong>Z-Image-Turbo</strong>: the fast 9-step default for scenes.</li>
-          <li><strong>FLUX.2-klein-4B</strong>: fast, 4 steps, and supports reference images, which keeps portraits consistent.</li>
-          <li><strong>Qwen-Image-2.1-Turbo</strong>: 8 steps, good for general scenes.</li>
+          <li><strong>Z-Image-Turbo</strong>: the fast 9-step default for text-only scenes.</li>
+          <li><strong>FLUX.2-klein-4B</strong>: fast, 4 steps, and supports up to 4 reference images for Tweaks, <strong>Match another character…</strong>, Expression portraits, and Cast scenes.</li>
+          <li><strong>Qwen-Image-2.1-Turbo</strong>: 8 steps, and supports up to 6 reference images for Tweaks, <strong>Match another character…</strong>, Expression portraits, and Cast scenes when <strong>Standard image model</strong> is set to <strong>Auto</strong>.</li>
         </ul>
         <p>While a picture paints, Depart frees memory by unloading the story model briefly, then reloads it.</p>
 
@@ -420,6 +444,7 @@ shasum -a 256 pip.wav          # or: sha256sum pip.wav
 <pre><code>"painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:5011" }       // KoboldCpp started with --sdmodel
 "painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:7860" }       // Forge / Automatic1111 / SD.Next
 "painter": { "provider": "openai-images", "endpoint": "http://127.0.0.1:8080" }  // local OpenAI Images API</code></pre>
+        <p>See the <a class="dep-inline-link" href="/guide#cast-portraits">User Guide: Building a Consistent Cast -&gt;</a> for Tweaks, A/B/C comparison, Expressions, Size, Mood words, and See Cast preview.</p>
       </section>
 
       <!-- ============================================================ -->

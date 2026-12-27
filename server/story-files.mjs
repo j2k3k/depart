@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isPathUnderParent, isRealPathUnderParent, safeFileName, safeUnlinkUnder } from './util.mjs';
 import { safeChmodSync } from './platform.mjs';
-import { MEMORY_PICTURE_PREFIX, MEMORY_URL_RE } from '../shared/lib/constants.js';
+import { MEMORY_URL_RE, STAGED_URL_RE } from '../shared/lib/constants.js';
 
 export { MEMORY_URL_RE };
 export const TRY_BOOK_RE = /^Chat Book Depart Try [0-9a-f-]{16,36}$/i;
@@ -206,7 +206,7 @@ export function isTryArtifact({ baseName = '', meta = null, serialized = '' } = 
         || dep?.forkOf?.temporary
         || dep?.tryPictureCards
         || (cleanBase && TRY_CHAT_RE.test(cleanBase) && !dep?.forkOf?.keptAt)
-        || (serialized ? String(serialized).includes(MEMORY_PICTURE_PREFIX) : false),
+        || (serialized ? (MEMORY_URL_RE.test(String(serialized)) || STAGED_URL_RE.test(String(serialized))) : false),
     );
 }
 
@@ -215,7 +215,7 @@ export function containsTryMarker(obj) {
     const walk = (val) => {
         if (val == null) return false;
         if (typeof val === 'string') {
-            return MEMORY_URL_RE.test(val) || TRY_STRING_MARKER_RE.test(val);
+            return MEMORY_URL_RE.test(val) || STAGED_URL_RE.test(val) || TRY_STRING_MARKER_RE.test(val);
         }
         if (typeof val !== 'object') return false;
         if (ArrayBuffer.isView(val) || val instanceof ArrayBuffer) return false;
@@ -232,7 +232,7 @@ export function containsTryMarker(obj) {
             if (k === 'depart_try_id' || k === 'tryPictureCards') return true;
             if (k === 'tryId' && typeof v === 'string' && v.length > 0) return true;
             if (k === 'forkOf' && v && typeof v === 'object' && !Array.isArray(v) && v.temporary === true) return true;
-            if (MEMORY_URL_RE.test(k)) return true;
+            if (MEMORY_URL_RE.test(k) || STAGED_URL_RE.test(k)) return true;
             if (walk(v)) return true;
         }
         return false;

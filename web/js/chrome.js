@@ -31,8 +31,8 @@ export function collectShellElements() {
             composerFooter: $('composerFooter'), modeTrigger: $('btnModeTrigger'), modeTriggerLabel: $('modeTriggerLabel'),
             toneToken: $('btnToneToken'), toneTokenLabel: $('toneTokenLabel'), vibeToken: $('btnVibeToken'),
             vibeTokenLabel: $('vibeTokenLabel'), btnCueExact: $('btnCueExact'), btnSeeNsfw: $('btnSeeNsfw'),
-            btnCloseComposer: $('btnCloseComposer'), composerStrip: $('composerStrip'), btnStripBack: $('btnStripBack'),
-            stripBody: $('composerStripBody'), input: $('composerInput'), btnSend: $('btnSend'),
+            btnSeeCast: $('btnSeeCast'), btnCloseComposer: $('btnCloseComposer'), composerStrip: $('composerStrip'),
+            btnStripBack: $('btnStripBack'), stripBody: $('composerStripBody'), input: $('composerInput'), btnSend: $('btnSend'),
         },
     };
 }

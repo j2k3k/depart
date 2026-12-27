@@ -2058,12 +2058,14 @@ test('Modular painter pipeline: species Picture Cards via member Story Cards, po
             ],
             poseStates: [
                 { id: 'up', trigger: 'with ears standing straight up', stripPattern: boundedStrip, editPrompt: 'Lift {who} ears.' },
+                { id: 'smiling', matchPattern: '\\b(?:smil|grin)\\w*', altRefKey: 'ref_smiling' },
             ],
         },
     });
     assert.equal(richPack.painter.othersPattern, longOthers, 'normalizeWorldRules must preserve long othersPattern up to 2400 chars');
     assert.equal(richPack.painter.detailTriggers?.length, 1, 'detailTriggers with plural ? suffixes must not be stripped');
     assert.equal(richPack.painter.poseStates?.[0]?.stripPattern, boundedStrip, 'bounded poseState stripPattern must be preserved');
+    assert.equal(richPack.painter.poseStates?.[1]?.matchPattern, '\\b(?:smil|grin)\\w*', 'per-character poseState matchPattern without trigger must be preserved');
     assert.equal(isValidRegex(longOthers, { maxLen: PAINTER_REGEX_LIMITS.othersPattern, flags: 'i' }), true);
     assert.equal(isValidRegex(boundedStrip, { maxLen: PAINTER_REGEX_LIMITS.poseStripPattern, flags: 'i' }), true);
 
@@ -2185,4 +2187,949 @@ test('Modular painter pipeline: species Picture Cards via member Story Cards, po
     assert.ok(portPrompt.includes('small bald hearth-sprite with huge ears'), 'paintPortrait must pull matched Picture Card looks');
     assert.ok(portPrompt.includes('sprA, Pipkin the hearth-sprite'), 'paintPortrait must include matched Picture Card hint');
     assert.equal(portPrompt.includes('long biography history'), false, 'paintPortrait must not dump raw biography when Picture Card exists');
+});
+
+test('per-card expression portraits & portrait upload/remove lifecycle: independent mood routing, World Rules precedence, and base-ref pose painting', async () => {
+    const {
+        STANDARD_EXPRESSION_PRESETS,
+        resolveExpressionSlots,
+        resolveScenePortraitRefs,
+        REF_TAG_RE,
+    } = await import('../shared/lib/pictures.js');
+    const { compileSafeUserRegex } = await import('../shared/lib/text.js');
+
+    // 0. Every built-in expression preset regex must pass the ReDoS safety guard
+    for (const preset of STANDARD_EXPRESSION_PRESETS) {
+        assert.ok(compileSafeUserRegex(preset.matchPattern, 'i', 800), `${preset.key} matchPattern must compile safely`);
+    }
+
+    // 1. WebP ref tags match REF_TAG_RE
+    const webpMatches = [...'Mira stands here. [ref: Mira = user/images/N/depart-upload-1.webp]'.matchAll(REF_TAG_RE)];
+    assert.equal(webpMatches.length, 1);
+    assert.equal(webpMatches[0][1], 'user/images/N/depart-upload-1.webp');
+
+    // 2. resolveExpressionSlots merges custom World Rules poseStates ahead of built-in presets without duplicates
+    const slots = resolveExpressionSlots([
+        { id: 'battle-ready', altRefKey: 'ref_battle', matchPattern: '\\bsword\\b' },
+        { id: 'smiling', altRefKey: 'ref_smiling', matchPattern: '\\bsmirk\\w*\\b' },
+    ]);
+    assert.equal(slots[0].key, 'ref_battle');
+    assert.equal(slots[0].custom, true);
+    assert.equal(slots[1].key, 'ref_smiling');
+    assert.equal(slots[1].matchPattern, '\\bsmirk\\w*\\b', 'World Rules regex overrides built-in preset for same altRefKey');
+    assert.equal(slots.filter(s => s.key === 'ref_smiling').length, 1, 'must not duplicate overridden preset');
+    assert.ok(slots.some(s => s.key === 'ref_terrified' && s.custom === false));
+
+    // 3. resolveScenePortraitRefs picks each character's own mood portrait independently (zero cross-bleed)
+    const people = [
+        {
+            name: 'Mira Vance',
+            url: 'user/images/N/mira-neutral.jpg',
+            posePortraits: {
+                ref_smiling: { url: 'user/images/N/mira-smile.jpg' },
+                ref_terrified: { url: 'user/images/N/mira-terrified.jpg' },
+            },
+        },
+        {
+            name: 'Bram',
+            url: 'user/images/N/bram-neutral.jpg',
+            posePortraits: {
+                ref_smiling: { url: 'user/images/N/bram-smile.jpg' },
+                ref_scared: { url: 'user/images/N/bram-worried.jpg' },
+            },
+        },
+    ];
+    const resolved = resolveScenePortraitRefs(
+        'Mira stands quietly by the doorway with a steady gaze. Bram laughs and beams across the table.',
+        people,
+        [],
+    );
+    assert.equal(resolved[0].url, 'user/images/N/mira-neutral.jpg', 'quiet Mira stays on neutral base portrait');
+    assert.equal(resolved[1].url, 'user/images/N/bram-smile.jpg', 'beaming Bram switches to ref_smiling');
+
+    const resolved2 = resolveScenePortraitRefs(
+        'Mira cowers in tears beside the pillar while Bram looks anxious and worried.',
+        people,
+        [],
+    );
+    assert.equal(resolved2[0].url, 'user/images/N/mira-terrified.jpg');
+    assert.equal(resolved2[1].url, 'user/images/N/bram-worried.jpg');
+
+    // 4. End-to-end painter controller: uploadCardPortrait, paintPosePortrait (with base portrait ref), paintPassage mood switch, and removeCardPortrait
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Workshop',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Workshop',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0,
+                    comment: 'Mira',
+                    key: ['Mira'],
+                    depart_type: 'character',
+                    depart_looks: 'brass goggles and oil-stained coat',
+                    content: 'Mira is the clockwork mechanic.',
+                },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Alex' } } },
+            { is_user: false, mes: 'Mira smiles warmly as she tunes the lantern.' },
+        ],
+    });
+    const uploaded = [];
+    const deleted = [];
+    const paintCalls = [];
+    const fakePng = {
+        size: 16,
+        type: 'image/png',
+        arrayBuffer: async () => Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]).buffer,
+    };
+    const painter = createPainterController({
+        store,
+        api: {
+            uploadImage: async (body) => {
+                uploaded.push(body);
+                return { ok: true, url: `user/images/Narrator/depart-upload-${uploaded.length}.png` };
+            },
+            deleteImage: async (body) => { deleted.push(body.path); return { ok: true }; },
+            paintPing: async () => ({ available: true }),
+            paintStart: async (body) => { paintCalls.push(body); return { job: `j-expr-${paintCalls.length}` }; },
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'r1', url: `user/images/Narrator/depart-pose-${paintCalls.length}.jpg`, seed: 7 }] }),
+            paintCancel: async () => ({}),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async () => 'Inside the workshop, Mira smiles warmly while adjusting a brass lantern.',
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+
+    // Upload base portrait
+    await painter.uploadCardPortrait(0, fakePng, () => {});
+    assert.equal(store.state.session.bookData.entries[0].depart_portrait?.url, 'user/images/Narrator/depart-upload-1.png');
+
+    // Paint Smiling expression directly from base portrait (must send refs: true + base portrait [ref: Mira = ...])
+    const smileSlot = painter.getExpressionSlots().find(s => s.key === 'ref_smiling');
+    await painter.paintPosePortrait(0, smileSlot, () => {});
+    assert.equal(paintCalls.length, 1);
+    assert.equal(paintCalls[0].items[0].refs, true, 'paintPosePortrait must enable refs');
+    assert.ok(paintCalls[0].items[0].prompt.includes('[ref: Mira = user/images/Narrator/depart-upload-1.png]'));
+    assert.equal(
+        store.state.session.bookData.entries[0].depart_pose_portraits?.ref_smiling?.url,
+        'user/images/Narrator/depart-pose-1.jpg',
+    );
+
+    // Painting a smiling scene must automatically attach Mira's smiling expression portrait instead of her base portrait
+    await painter.paintPassage(0);
+    assert.equal(paintCalls.length, 2);
+    assert.ok(
+        paintCalls[1].items[0].prompt.includes('[ref: Mira = user/images/Narrator/depart-pose-1.jpg]'),
+        'paintPassage must swap in card expression portrait when mood matches',
+    );
+
+    // Removing the expression portrait cleans up depart_pose_portraits and requests safe image delete
+    await painter.removeCardPortrait(0, () => {}, { poseKey: 'ref_smiling' });
+    assert.equal(store.state.session.bookData.entries[0].depart_pose_portraits, undefined);
+    assert.ok(deleted.includes('user/images/Narrator/depart-pose-1.jpg'));
+
+    // Upload & remove player portrait
+    await painter.uploadPlayerPortrait(fakePng, () => {});
+    assert.equal(store.getMeta().portraits?.player?.url, 'user/images/Narrator/depart-upload-2.png');
+    await painter.removePlayerPortrait(() => {});
+    assert.equal(store.getMeta().portraits, undefined);
+    assert.ok(deleted.includes('user/images/Narrator/depart-upload-2.png'));
+
+    // 5. buildKindMembers does NOT misclassify a character as another species just because their bio mentions pets,
+    //    and explicit See mode fetches earlier story context for subjects mentioned in seeText without leaking passage cast.
+    const store2 = createStore({ storage: null });
+    store2.state.rawSettings = {
+        userName: 'Alex',
+        pictureCards: [
+            { id: 'puffling', name: 'Puffling', keys: ['puffling', 'pufflings'], looks: 'tiny fluffy creature with puff tail', note: 'the puffling has a fluffy cottontail' },
+        ],
+    };
+    store2.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Estate',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Estate',
+        bookData: {
+            entries: {
+                0: { uid: 0, comment: 'Pipkin', key: ['Pipkin'], depart_type: 'character', depart_looks: 'small hearth-sprite in burlap tunic', content: 'Pipkin is a loyal hearth-sprite. He loves caring for the pufflings in the kitchen.' },
+                1: { uid: 1, comment: 'Bram', key: ['Bram'], depart_type: 'character', depart_looks: 'flour-dusted young apprentice grinning widely', content: 'Bram is a cheerful kitchen apprentice.' },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Alex', storySummary: 'Earlier, a nervous boy named Maren watched from outside the stone cottage.' } } },
+            { is_user: false, mes: 'Maren stood shivering outside the wooden hut in the cold grey rain, amber eyes wide.' },
+            { is_user: false, mes: 'Later back inside, Bram waves a floury spoon.' },
+            { is_user: false, mes: 'Bram pours hot porridge while chatting happily in the warm kitchen.' },
+            { is_user: false, mes: 'Bram tugs your sleeve beside the hearth.' },
+            { is_user: false, mes: 'Bram laughs loudly near the stove while Pipkin nods politely.' },
+        ],
+    });
+    const helperReqs = [];
+    const paintReqs = [];
+    const painter2 = createPainterController({
+        store: store2,
+        api: {
+            paintPing: async () => ({ available: true }),
+            paintStart: async (b) => { paintReqs.push(b); return { job: 'j-see-1' }; },
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'r1', url: 'user/images/Narrator/depart-see-1.jpg', seed: 9 }] }),
+            paintCancel: async () => ({}),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async (req) => {
+            helperReqs.push(req);
+            return 'Over-the-shoulder view from inside as Pipkin looks out the rain-streaked window at Maren standing outside the wooden hut.';
+        },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+    await painter2.paintPassage(4, { seeText: 'Pipkin looks out the window at Maren standing outside his hut' });
+    assert.equal(helperReqs.length, 1);
+    assert.ok(helperReqs[0].prompt.includes('amber eyes wide'), 'explicit See mode must pull earlier story background for Maren');
+    assert.equal(helperReqs[0].prompt.includes('flour-dusted young apprentice'), false, 'explicit See mode must not inject unrelated passage characters into Established visual appearances');
+    assert.equal(helperReqs[0].prompt.includes('Puffling:'), false, 'Pipkin bio mentioning pufflings must not misclassify Pipkin as a Puffling');
+    assert.equal(paintReqs[0].items[0].prompt.includes('cottontail'), false, 'puffling species note must NOT leak into Pipkin-only scene');
+});
+
+test('Cast & Portrait Studio (Phase 3A): staged URLs, api.js staging, sync previewNextShot, zero-drift paintPassage, and chest-up solo portraits', async () => {
+    // 1. normalizeImageUrl allows strict 32-hex staged URLs and blocks malformed/traversal/script URLs
+    const hex32 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    assert.equal(normalizeImageUrl(`api/relay/paint/staged/${hex32}.jpg`), `/api/relay/paint/staged/${hex32}.jpg`);
+    assert.equal(normalizeImageUrl(`/api/relay/paint/staged/${hex32}.webp`), `/api/relay/paint/staged/${hex32}.webp`);
+    assert.equal(normalizeImageUrl(`/api/relay/paint/staged/${hex32}.png`), `/api/relay/paint/staged/${hex32}.png`);
+    assert.equal(normalizeImageUrl(`/api/relay/paint/staged/${hex32}.svg`), '');
+    assert.equal(normalizeImageUrl('/api/relay/paint/staged/short.jpg'), '');
+    assert.equal(normalizeImageUrl(`/api/relay/paint/staged/../${hex32}.jpg`), '');
+    assert.equal(normalizeImageUrl(`//evil.example/api/relay/paint/staged/${hex32}.jpg`), '');
+    assert.equal(normalizeImageUrl('/user/images/../../guide'), '');
+    assert.equal(normalizeImageUrl('/user/images/x.svg'), '');
+    assert.equal(normalizeImageUrl('/api/relay/memory/../../api/ping'), '');
+    assert.equal(normalizeImageUrl('/user/images/N/a.jpg?x=1'), '');
+    assert.equal(normalizeImageUrl('/user/images/N/a\\b.jpg'), '');
+    assert.equal(normalizeImageUrl('/user/images/Dr. Smith/mira.webp'), '/user/images/Dr. Smith/mira.webp');
+
+    // 2. api.js paintPing(lorasFile), paintCommitStaged, paintDiscardStaged, paintCancel
+    const fetchLog = [];
+    let tryActive = false;
+    const api = createApi({
+        isTryActive: () => tryActive,
+        fetchImpl: async (url, opts) => {
+            fetchLog.push({ url, method: opts.method, headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
+            if (String(url).includes('/paint/staged/commit')) {
+                return new Response(JSON.stringify({ ok: true, committed: { [`api/relay/paint/staged/${hex32}.jpg`]: 'user/images/N/kept.jpg' } }), { status: 200 });
+            }
+            if (String(url).includes('/paint/cancel')) {
+                return new Response(JSON.stringify({ ok: true, results: [{ id: 'p1', url: `api/relay/paint/staged/${hex32}.jpg` }] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ ok: true, available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: [] }), { status: 200 });
+        },
+    });
+    await api.paintPing('loras.json');
+    assert.equal(fetchLog.at(-1).url, '/api/relay/paint/ping?lorasFile=loras.json');
+    tryActive = true;
+    await api.paintCommitStaged({ keepUrls: [`api/relay/paint/staged/${hex32}.jpg`], discardUrls: [] });
+    assert.equal(fetchLog.at(-1).url, '/api/relay/paint/staged/commit');
+    assert.equal(fetchLog.at(-1).headers['X-Depart-Try'], '1', 'paintCommitStaged must send X-Depart-Try when Try is active');
+    tryActive = false;
+    await api.paintDiscardStaged([`api/relay/paint/staged/${hex32}.jpg`]);
+    assert.equal(fetchLog.at(-1).url, '/api/relay/paint/staged/discard');
+    const cancelRes = await api.paintCancel('job-1');
+    assert.equal(cancelRes.results.length, 1, 'paintCancel must return parsed results array');
+
+    // 3. Synchronous previewNextShot + zero-drift paintPassage + chest-up solo portrait omitting depart_scale
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Brasswick',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Brasswick',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character',
+                    depart_looks: 'brass goggles and patched leather apron',
+                    depart_scale: 'tiny',
+                    depart_scale_note: "comes up to Rook's knee",
+                    depart_mood_words: { ref_smiling: 'chuffed, beamed' },
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                    depart_pose_portraits: {
+                        ref_smiling: { url: 'user/images/Narrator/mira-smile.jpg' },
+                        ref_angry: { url: 'user/images/Narrator/mira-angry.jpg' },
+                    },
+                },
+                1: {
+                    uid: 1, comment: 'Rook', key: ['Rook'], depart_type: 'character',
+                    depart_looks: 'tall lantern-keeper in grey wool cloak',
+                    depart_scale: 'tall',
+                    depart_portrait: { url: 'user/images/Narrator/rook.jpg' },
+                },
+            },
+        },
+        lines: [
+            {
+                chat_metadata: {
+                    depart: {
+                        playerName: 'Clara',
+                        worldRules: { enabled: true, name: 'Clockwork', painter: { lorasFile: 'loras.json' } },
+                    },
+                },
+            },
+            { is_user: false, mes: 'Mira looks chuffed beside the workbench while Rook studies the ledger.' },
+        ],
+    });
+    let pingCount = 0;
+    const paintCalls = [];
+    const helperCalls = [];
+    const painter = createPainterController({
+        store,
+        api: {
+            listImageModels: async () => ({ standard: [{ id: 'klein', kind: 'flux2-klein-4b', supportsRefs: true, maxRefs: 4 }], nsfw: [] }),
+            paintPing: async (lorasFile) => {
+                pingCount++;
+                return { available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: lorasFile ? [{ name: 'Pipkin', trigger: 'pipk', hasRef: false }] : [] };
+            },
+            paintStart: async (b) => { paintCalls.push(b); return { job: `j-${paintCalls.length}` }; },
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'r1', url: `user/images/Narrator/out-${paintCalls.length}.jpg`, seed: 12 }] }),
+            paintCancel: async () => ({ ok: true, results: [] }),
+            deleteImage: async () => ({ ok: true }),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async (req) => {
+            helperCalls.push(req);
+            // LLM paraphrases Mira's mood without smiling words; locked pose_overrides + shot.refTags must preserve Smiling!
+            return 'Warm workshop lighting illuminates Mira beside the wooden workbench.';
+        },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+
+    await painter.refreshImageModels();
+    assert.equal(pingCount, 1);
+
+    // Synchronous previewNextShot: 0 network calls, uses passageText mood fallback + per-card mood words + Leave out
+    const preview = painter.previewNextShot({
+        seeText: 'Mira and Rook stand by the bench',
+        overrides: { excluded: new Set(['card::1']), moods: {} },
+    });
+    assert.equal(pingCount, 1, 'previewNextShot must be strictly synchronous with 0 network calls');
+    assert.equal(preview.available, true);
+    const miraMember = preview.cast.find(m => m.name === 'Mira');
+    const rookMember = preview.cast.find(m => m.name === 'Rook');
+    assert.equal(miraMember.effectivePoseKey, 'ref_smiling', 'passageText mood fallback + depart_mood_words must detect Smiling');
+    assert.equal(miraMember.avatarUrl, '/user/images/Narrator/mira-smile.jpg');
+    assert.equal(rookMember.excluded, true);
+
+    // Zero-drift paintPassage sends identical ref tag, exclude_names, and pose_overrides
+    await painter.paintPassage(0, {
+        seeText: 'Mira and Rook stand by the bench',
+        seeOverrides: { excluded: new Set(['card::1']), moods: {} },
+    });
+    assert.equal(helperCalls.length, 1);
+    assert.ok(helperCalls[0].prompt.includes('Omit from frame: Rook'));
+    assert.ok(helperCalls[0].prompt.includes("tiny pet-sized stature; comes up to Rook's knee"), 'scene prompt must include character scale + note');
+    const sceneItem = paintCalls[0].items[0];
+    assert.ok(sceneItem.prompt.includes('[ref: Mira = user/images/Narrator/mira-smile.jpg]'), 'must emit previewed smiling ref directly');
+    assert.deepEqual(sceneItem.exclude_names, ['Rook']);
+    assert.deepEqual(sceneItem.pose_overrides, { mira: 'ref_smiling' });
+
+    // Solo paintPortrait defaults to chest-up framing and omits depart_scale / depart_scale_note
+    await painter.paintPortrait(0, () => {});
+    const soloPrompt = paintCalls[1].items[0].prompt;
+    assert.ok(soloPrompt.includes('clear chest-up character portrait of Mira'), 'solo portrait must default to chest-up framing');
+    assert.equal(soloPrompt.includes('tiny pet-sized'), false, 'solo portrait must omit depart_scale');
+    assert.equal(soloPrompt.includes("Rook's knee"), false, 'solo portrait must omit depart_scale_note');
+});
+
+test('Cast & Portrait Studio (Phase 3A): member-4 batch chunking, single activeJob, cancel partial keep, partial failure, and Portrait Studio A/B/C modal lifecycle', async () => {
+    const { createUiDialogs } = await import('../web/js/modals.js');
+    const { openPortraitStudio } = await import('../web/js/portrait-studio.js');
+    const { createTools } = await import('../web/js/tools.js');
+
+    const store = createStore({ storage: null });
+    store.state.account = { isAdmin: false, role: 'member', handle: 'm1' };
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Lanterns',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Lanterns',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character',
+                    depart_looks: 'copper curls and brass goggles',
+                    depart_expression_cues: 'goggles push up when surprised',
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                },
+                1: {
+                    uid: 1, comment: 'Pipkin', key: ['Pipkin'], depart_type: 'character',
+                    depart_looks: 'small hearth-sprite in linen tunic',
+                    depart_portrait: { url: 'user/images/Narrator/pipkin.jpg' },
+                },
+            },
+        },
+        lines: [{ chat_metadata: { depart: { playerName: 'Clara' } } }, { is_user: false, mes: 'Mira tinkers.' }],
+    });
+
+    const hex = (n) => String(n).padStart(32, '0');
+    const paintStarts = [];
+    const discarded = [];
+    const committedCalls = [];
+    const toasts = [];
+    const paintingTimeline = [];
+    store.subscribe((_, topic) => {
+        if (topic === 'painting') paintingTimeline.push(store.state.painting ? store.state.painting.text : null);
+    });
+
+    let mode = 'all-ok';
+    let cancelTrigger = null;
+    const painter = createPainterController({
+        store,
+        api: {
+            listImageModels: async () => ({ standard: [{ id: 'qwen', kind: 'qwen-image-2.1-turbo', supportsRefs: true, maxRefs: 6 }], nsfw: [] }),
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6, loraChars: [] }),
+            paintStart: async (body) => {
+                paintStarts.push(body);
+                return { job: `chunk-${paintStarts.length}` };
+            },
+            paintStatus: async ({ job }) => {
+                const idx = Number(job.split('-')[1]) - 1;
+                const req = paintStarts[idx];
+                if (mode === 'cancel-mid' && cancelTrigger) {
+                    const fn = cancelTrigger;
+                    cancelTrigger = null;
+                    setTimeout(fn, 0);
+                    return { phase: 'painting', done: 2, total: req.items.length, etaSeconds: 5, results: [], failed: [] };
+                }
+                if (mode === 'partial-fail') {
+                    return {
+                        phase: 'done', endedAt: Date.now(), done: 2, total: req.items.length,
+                        results: req.items.slice(0, 2).map((it, i) => ({ id: it.id, url: `api/relay/paint/staged/${hex(200 + i)}.jpg`, seed: i + 1 })),
+                        failed: [{ id: req.items[2].id, message: 'Out of memory' }],
+                    };
+                }
+                return {
+                    phase: 'done', endedAt: Date.now(), done: req.items.length, total: req.items.length,
+                    results: req.items.map((it, i) => ({ id: it.id, url: `api/relay/paint/staged/${hex(idx * 10 + i + 1)}.jpg`, seed: i + 10 })),
+                    failed: [],
+                };
+            },
+            paintCancel: async (job) => {
+                const idx = Number(job.split('-')[1]) - 1;
+                const req = paintStarts[idx];
+                return {
+                    ok: true,
+                    results: req.items.slice(0, 2).map((it, i) => ({ id: it.id, url: `api/relay/paint/staged/${hex(100 + i)}.jpg`, seed: i + 1 })),
+                };
+            },
+            paintCommitStaged: async ({ keepUrls, discardUrls }) => {
+                committedCalls.push({ keepUrls, discardUrls });
+                const committed = {};
+                keepUrls.forEach((u, i) => { committed[u] = `user/images/Narrator/committed-${committedCalls.length}-${i}.jpg`; });
+                return { ok: true, committed };
+            },
+            paintDiscardStaged: async (urls) => { discarded.push(...urls); return { ok: true }; },
+            deleteImage: async () => ({ ok: true }),
+        },
+        toast: (m, k) => toasts.push({ m, k }),
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async () => 'ok',
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 5,
+    });
+
+    // 1. Member account (max 4) painting all 5 slots chunks into 4 + 1 under ONE activeJob (zero null flicker between chunks)
+    const slots = painter.getExpressionSlots();
+    assert.equal(slots.length, 5);
+    await painter.paintMissingExpressions(0, slots, () => {});
+    assert.equal(paintStarts.length, 2, 'member 5-slot batch must chunk into 2 server batches');
+    assert.equal(paintStarts[0].items.length, 4);
+    assert.equal(paintStarts[1].items.length, 1);
+    assert.equal(paintStarts[0].ephemeral, true);
+    assert.equal(paintStarts[0].items[0].edit_mode, 'pose');
+    assert.ok(paintStarts[0].items[0].prompt.includes('goggles push up when surprised'), 'expression cues must be injected');
+    assert.equal(paintingTimeline.filter(x => x === null).length, 1, 'store.state.painting must clear ONLY once at batch end (zero mid-chunk flicker)');
+    assert.ok(paintingTimeline.some(x => x && /\(1 of 5\)/.test(x)), 'banner must count (1 of 5)');
+    assert.equal(Object.keys(painter.getStagedPoses('', 0)).length, 5);
+
+    // Keeping one staged pose commits via paintCommitStaged and saves depart_pose_portraits
+    await painter.keepStagedPoses(0, ['ref_smiling'], () => {});
+    assert.equal(committedCalls.length, 1);
+    assert.equal(store.state.session.bookData.entries[0].depart_pose_portraits?.ref_smiling?.url, 'user/images/Narrator/committed-1-0.jpg');
+    assert.equal(Object.keys(painter.getStagedPoses('', 0)).length, 4);
+
+    // tools.js clearCardEdit() discards remaining unkept staged poses on Back/Done/tab switch
+    const tools = createTools({
+        sheetEl: { hidden: true, querySelector: () => null },
+        tabsEl: { querySelectorAll: () => [] },
+        bodyEl: { innerHTML: '', querySelector: () => ({ addEventListener() {}, value: '', checked: false }), querySelectorAll: () => [] },
+        store, api: {}, toast: () => {}, openModal: () => {}, voices: null, painter, continuity: null,
+        onSaveMeta: async () => ({}), onSaveBook: async () => ({}), onSaveSettings: async () => {},
+        onRefreshModels: async () => {}, onSwitchModel: async () => {},
+    });
+    tools.openCard(0);
+    tools.close();
+    assert.equal(Object.keys(painter.getStagedPoses('', 0)).length, 0, 'clearCardEdit via tools.close must clear stagedPoses');
+    assert.equal(discarded.length, 4, 'clearCardEdit must discard all 4 remaining staged URLs');
+
+    // 2. Mid-batch Cancel keeps finished results as .is-new tiles with exact toast
+    mode = 'cancel-mid';
+    cancelTrigger = () => { void painter.cancelActivePaint(); };
+    await painter.paintMissingExpressions(0, slots.slice(0, 4), () => {});
+    assert.equal(Object.keys(painter.getStagedPoses('', 0)).length, 2, 'cancelled batch must retain 2 finished tiles as .is-new');
+    assert.ok(toasts.some(t => t.m === 'Stopped — 2 new expressions ready to review'));
+    painter.discardStagedForCard('', 0);
+
+    // 3. Partial failure marks failed tile and toasts exact message
+    mode = 'partial-fail';
+    await painter.paintMissingExpressions(0, slots.slice(0, 3), () => {});
+    const stPartial = painter.getStagedPoses('', 0);
+    assert.equal(stPartial[slots[2].key]?.failed, true);
+    assert.equal(stPartial[slots[2].key]?.message, 'Out of memory');
+    assert.ok(toasts.some(t => t.m === 'Painted 2 of 3 — tap the red tile to retry'));
+
+    // 4. Portrait Studio modal (A/B/C 3-to-compare, unsaved-close footer swap, Try again discard, Keep B, and clearSession force-close)
+    mode = 'all-ok';
+    const makeEl = (tag = 'div') => {
+        const listeners = new Map();
+        const children = [];
+        const classes = new Set();
+        let _html = '';
+        const el = {
+            tagName: tag.toUpperCase(),
+            hidden: true,
+            disabled: false,
+            textContent: '',
+            get innerHTML() { return _html; },
+            set innerHTML(v) { _html = String(v ?? ''); children.length = 0; },
+            value: '',
+            dataset: {},
+            children,
+            classList: {
+                add: (...cs) => cs.forEach(c => classes.add(c)),
+                remove: (...cs) => cs.forEach(c => classes.delete(c)),
+                contains: c => classes.has(c),
+            },
+            addEventListener: (ev, fn) => {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(fn);
+            },
+            dispatch: (ev, e = {}) => {
+                for (const fn of listeners.get(ev) || []) fn(e);
+            },
+            appendChild: (c) => { children.push(c); return c; },
+            prepend: (c) => { children.unshift(c); return c; },
+            contains: () => false,
+            querySelector: (sel) => el._qs?.(sel) || null,
+            querySelectorAll: (sel) => el._qsa?.(sel) || [],
+            focus() {},
+        };
+        return el;
+    };
+    const modalBackdropEl = makeEl();
+    const modalTitleEl = makeEl();
+    const modalBodyEl = makeEl();
+    const modalFooterEl = makeEl();
+    const closeBtn = makeEl('button');
+    let reqInputVal = 'add round brass spectacles';
+    modalBodyEl._qs = (sel) => {
+        if (sel === '#psRequest') return { value: reqInputVal };
+        if (sel === '#psFraming') return { value: 'head-shoulders' };
+        return null;
+    };
+    const origDoc = globalThis.document;
+    globalThis.document = {
+        body: makeEl('body'),
+        documentElement: { style: { setProperty() {}, removeProperty() {} } },
+        createElement: (tag) => makeEl(tag),
+        activeElement: null,
+        contains: () => false,
+    };
+    try {
+        const dialogs = createUiDialogs({
+            toastStackEl: makeEl(),
+            modalBackdropEl,
+            modalTitleEl,
+            modalBodyEl,
+            modalFooterEl,
+            closeBtn,
+            dialogEl: modalBackdropEl,
+        });
+        let updatedCount = 0;
+        openPortraitStudio({
+            openModal: dialogs.openModal,
+            painter,
+            store,
+            toast: (m, k) => toasts.push({ m, k }),
+            card: store.state.session.bookData.entries[0],
+            cardUid: 0,
+            bookName: '',
+            mode: 'tweak',
+            onUpdated: () => { updatedCount++; },
+        });
+        assert.equal(modalTitleEl.textContent, 'Tweak portrait — Mira');
+        assert.ok(modalBodyEl.innerHTML.includes('What should change?'));
+        assert.ok(modalBodyEl.innerHTML.includes('/guide#portrait-tweak'));
+        assert.ok(modalBodyEl.innerHTML.includes('Framing'));
+        assert.equal(modalBodyEl.innerHTML.includes('Change strength'), false, 'placebo Change strength must be omitted');
+
+        // Switch to 3 to compare + input request -> click Paint tweak
+        modalBodyEl.dispatch('input', { target: { id: 'psRequest' } });
+        modalBodyEl.dispatch('click', { target: { closest: (s) => (s === '[data-ps-count]' ? { dataset: { psCount: '3' } } : null) } });
+        const paintBtn = modalFooterEl.children.find(b => b.textContent === 'Paint tweak');
+        assert.ok(paintBtn && !paintBtn.disabled);
+        const startCountBefore = paintStarts.length;
+        paintBtn.dispatch('click');
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(paintStarts.length, startCountBefore + 1);
+        assert.equal(paintStarts.at(-1).items.length, 3);
+        assert.equal(paintStarts.at(-1).items[0].edit_mode, 'tweak');
+        assert.ok(paintStarts.at(-1).items[0].prompt.includes('head-and-shoulders'));
+        assert.ok(modalBodyEl.innerHTML.includes('Edit request'));
+        assert.ok(modalBodyEl.innerHTML.includes('·</span> <button'), 'middle dot must stay inside muted quote span so wrapped Edit request never starts with a dot');
+
+        // Unsaved-close guard: closeModal returns false and swaps footer to "Discard 3 unsaved versions?"
+        assert.equal(dialogs.closeModal(), false, 'closing with 3 unkept candidates must trigger inline footer guard');
+        const qSpan = modalFooterEl.children.find(c => c.textContent === 'Discard 3 unsaved versions?');
+        assert.ok(qSpan && /\bdep-modal-confirm-q\b/.test(qSpan.className || ''));
+        const keepLookingBtn = modalFooterEl.children.find(b => b.textContent === 'Keep looking');
+        assert.ok(keepLookingBtn);
+        keepLookingBtn.dispatch('click');
+
+        // Try again discards prior 3 candidates BEFORE starting retry batch
+        const discardedBeforeRetry = discarded.length;
+        const tryAgainBtn = modalFooterEl.children.find(b => b.textContent === 'Try again');
+        tryAgainBtn.dispatch('click');
+        assert.equal(discarded.length, discardedBeforeRetry + 3, 'Try again must discard prior 3 candidates before retrying');
+        await new Promise(r => setTimeout(r, 30));
+
+        // Pick B (index 1) and click Keep B
+        modalBodyEl.dispatch('click', { target: { closest: (s) => (s === '[data-ps-pick]' ? { dataset: { psPick: '1' } } : null) } });
+        const keepB = modalFooterEl.children.find(b => b.textContent === 'Keep B');
+        assert.ok(keepB, 'selecting index 1 must label primary button Keep B');
+        keepB.dispatch('click');
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(committedCalls.at(-1).keepUrls.length, 1);
+        assert.equal(committedCalls.at(-1).discardUrls.length, 2, 'Keep B must discard siblings A & C');
+        assert.equal(updatedCount, 1);
+        assert.equal(modalBackdropEl.hidden, true);
+        assert.ok(toasts.some(t => t.m === 'Portrait updated' && t.k === 'ok'));
+
+        // Derive mode: Match another character -> enabled immediately without request, sends edit_mode: 'derive'
+        reqInputVal = '';
+        openPortraitStudio({
+            openModal: dialogs.openModal,
+            painter,
+            store,
+            toast: (m, k) => toasts.push({ m, k }),
+            card: store.state.session.bookData.entries[0],
+            cardUid: 0,
+            bookName: '',
+            mode: 'derive',
+            onUpdated: () => {},
+        });
+        assert.equal(modalTitleEl.textContent, 'Match another character — Mira');
+        assert.ok(modalBodyEl.innerHTML.includes('Anything else? (optional)'));
+        const deriveBtn = modalFooterEl.children.find(b => b.textContent === 'Paint from Pipkin');
+        assert.ok(deriveBtn && !deriveBtn.disabled, 'derive primary button must be enabled immediately');
+        deriveBtn.dispatch('click');
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(paintStarts.at(-1).items[0].edit_mode, 'derive');
+        assert.ok(paintStarts.at(-1).items[0].prompt.includes('[ref: Pipkin = user/images/Narrator/pipkin.jpg]'));
+
+        // clearSession() force-closes open modal and discards all staged candidates
+        const discardedBeforeClear = discarded.length;
+        painter.clearSession();
+        assert.equal(modalBackdropEl.hidden, true, 'clearSession must force-close open Portrait Studio modal');
+        assert.ok(discarded.length > discardedBeforeClear, 'clearSession must discard staged candidates');
+    } finally {
+        globalThis.document = origDoc;
+    }
+});
+
+test('Cast & Portrait Studio (Phase 3A): tools-cards Size chips, 5-tile contact sheet, saveCardBeforePaint, non-ref/offline copy, and XSS escaping', async () => {
+    const { renderCardsTab } = await import('../web/js/tools-cards.js');
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Clockwork',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Clockwork',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0,
+                    comment: 'Mira <img src=x onerror=alert(1)>',
+                    key: ['Mira'],
+                    depart_type: 'character',
+                    depart_looks: 'brass goggles',
+                    depart_scale: 'short',
+                    depart_scale_note: 'shorter than <script>x</script>',
+                    depart_expression_cues: '<b>ears</b> flatten',
+                    depart_mood_words: { ref_smiling: 'chuffed' },
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                    depart_pose_portraits: { ref_smiling: { url: 'user/images/Narrator/mira-smile.jpg' } },
+                },
+            },
+        },
+        lines: [{ chat_metadata: { depart: { playerName: 'Clara' } } }, { is_user: false, mes: 'Mira arrives.' }],
+    });
+
+    const paintCalls = [];
+    let savedBooks = 0;
+    let refState = { offline: false, refsEnabled: false, offReason: 'model' };
+    const { STANDARD_EXPRESSION_PRESETS } = await import('../shared/lib/pictures.js');
+    const stubPainter = {
+        getCardPortrait: (e) => e.depart_portrait || null,
+        getCardPosePortraits: (e) => e.depart_pose_portraits || {},
+        getStagedPoses: () => ({}),
+        busyPoseKeys: () => [],
+        getExpressionSlots: () => STANDARD_EXPRESSION_PRESETS,
+        portraitRefState: () => refState,
+        paintPortrait: async (uid) => { paintCalls.push(uid); },
+    };
+
+    let paintClick = null;
+    const makeCardBody = () => ({
+        innerHTML: '',
+        querySelector(sel) {
+            if (sel === '#btnPaintPortrait') return { disabled: false, dataset: { idleLabel: 'Repaint portrait' }, isConnected: true, addEventListener: (ev, fn) => { if (ev === 'click') paintClick = fn; } };
+            if (sel === '#cName') return { value: 'Mira', addEventListener() {} };
+            if (sel === '#cKind') return { value: 'character', addEventListener() {} };
+            if (sel === '#cKeys') return { value: 'Mira', addEventListener() {} };
+            if (sel === '#cLooks') return { value: 'updated brass goggles', addEventListener() {} };
+            if (sel === '#cScaleNote') return { value: "comes up to Rook's knee", addEventListener() {} };
+            if (sel === '#cExprCues') return { value: 'ears perk up', addEventListener() {} };
+            return { addEventListener() {}, value: '', checked: false };
+        },
+        querySelectorAll(sel) {
+            if (sel === '[data-card-scale]') {
+                return [{ dataset: { cardScale: 'tiny' }, classList: { contains: c => c === 'is-active' }, addEventListener() {} }];
+            }
+            if (sel === '[data-mood-words]') {
+                return [{ dataset: { moodWords: 'ref_smiling' }, value: 'chuffed, beaming', addEventListener() {} }];
+            }
+            return [];
+        },
+    });
+
+    const body1 = makeCardBody();
+    const state1 = { editingCardUid: 0, editingCardBook: '', editingDraft: null, draftNewEntry: null, aiDraftState: null, cardExprOpen: true, cardExprSel: 'ref_terrified', showScaleNote: false };
+    renderCardsTab({
+        bodyEl: body1, store, toast: () => {}, openModal: () => {}, voices: null,
+        painter: stubPainter, continuity: null,
+        onSaveBook: async () => { savedBooks++; return { stamp: 'b2' }; },
+        onSaveMeta: async () => ({}), state: state1,
+    });
+
+    // Non-ref copy verbatim + XSS escaping + 5-tile contact sheet captions & Size radiogroup
+    assert.ok(body1.innerHTML.includes("Your image model can&#39;t paint from a reference. Set Standard image model to Auto in the AI tab.")
+        || body1.innerHTML.includes("Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab."));
+    assert.ok(body1.innerHTML.includes('Expression portraits (1/5)'));
+    const tileKeys = [...body1.innerHTML.matchAll(/data-expr-tile="([^"]+)"/g)].map(m => m[1]);
+    assert.deepEqual(tileKeys, ['ref_smiling', 'ref_angry', 'ref_scared', 'ref_terrified', 'ref_up'], 'contact sheet must follow UX display order');
+    const moodKeys = [...body1.innerHTML.matchAll(/data-mood-words="([^"]+)"/g)].map(m => m[1]);
+    assert.deepEqual(moodKeys, ['ref_smiling', 'ref_angry', 'ref_scared', 'ref_terrified', 'ref_up'], 'nested Mood words must follow UX display order');
+    assert.ok(body1.innerHTML.includes('>Very Scared<'), 'contact tile caption must use short label before " / "');
+    assert.ok(body1.innerHTML.includes('Very Scared / Upset'), 'selected divider must show full label');
+    assert.ok(body1.innerHTML.includes('/guide#cast-portraits'));
+    assert.ok(body1.innerHTML.includes('/guide#expression-portraits'));
+    assert.ok(body1.innerHTML.includes('/guide#character-size'));
+    assert.ok(body1.innerHTML.includes('Tiny / Pet'));
+    assert.ok(body1.innerHTML.includes('Compared to (optional)'));
+    assert.equal(body1.innerHTML.includes('<img src=x onerror='), false, 'XSS in card name must be escaped');
+    assert.equal(body1.innerHTML.includes('<script>x</script>'), false, 'XSS in scale note must be escaped');
+    assert.equal(body1.innerHTML.includes('<b>ears</b>'), false, 'XSS in expression cues must be escaped');
+
+    // saveCardBeforePaint flushes dirty Appearance, Size, Expression cues, and Mood words before painting
+    await paintClick();
+    assert.equal(savedBooks, 1, 'saveCardBeforePaint must save dirty card before painting');
+    assert.equal(paintCalls.length, 1);
+    const savedCard = store.state.session.bookData.entries[0];
+    assert.equal(savedCard.depart_looks, 'updated brass goggles');
+    assert.equal(savedCard.depart_scale, 'tiny');
+    assert.equal(savedCard.depart_scale_note, "comes up to Rook's knee");
+    assert.equal(savedCard.depart_expression_cues, 'ears perk up');
+    assert.deepEqual(savedCard.depart_mood_words, { ref_smiling: 'chuffed, beaming' });
+    assert.equal(savedCard.depart_portrait?.url, 'user/images/Narrator/mira.jpg', 'live portrait must be preserved');
+
+    // Painter offline renders /help#painting link
+    refState = { offline: true, refsEnabled: false, offReason: 'model' };
+    const body2 = makeCardBody();
+    renderCardsTab({
+        bodyEl: body2, store, toast: () => {}, openModal: () => {}, voices: null,
+        painter: stubPainter, continuity: null,
+        onSaveBook: async () => ({ stamp: 'b3' }), onSaveMeta: async () => ({}), state: state1,
+    });
+    assert.ok(body2.innerHTML.includes('/help#painting'));
+    assert.ok(body2.innerHTML.includes('Set up painting'));
+
+    // Clean-card saveCardBeforePaint skips redundant onSaveBook when form equals stored entry
+    refState = { offline: false, refsEnabled: true, offReason: '' };
+    const cleanBody = makeCardBody();
+    const savedNow = store.state.session.bookData.entries[0];
+    const cleanOrigQs = cleanBody.querySelector.bind(cleanBody);
+    cleanBody.querySelector = (sel) => {
+        if (sel === '#cContent') return { value: savedNow.content || '', addEventListener() {} };
+        return cleanOrigQs(sel);
+    };
+    renderCardsTab({
+        bodyEl: cleanBody, store, toast: () => {}, openModal: () => {}, voices: null,
+        painter: stubPainter, continuity: null,
+        onSaveBook: async () => { savedBooks++; return { stamp: 'b4' }; },
+        onSaveMeta: async () => ({}), state: state1,
+    });
+    const savesBefore = savedBooks;
+    await paintClick();
+    assert.equal(savedBooks, savesBefore, 'saveCardBeforePaint must skip save round-trip when card is clean');
+
+    // Rejected portrait URL omits empty <img src=""> and readOnlyTry disables #cExprCues / [data-mood-words] / #cardPoseFile
+    store.state.session.tryId = 'try-ro';
+    store.state.session.extraBooksData = new Map([['Shared Lore', {
+        data: {
+            entries: {
+                5: {
+                    uid: 5, comment: 'Rook', key: ['Rook'], depart_type: 'character',
+                    depart_portrait: { url: '/user/images/x.svg' },
+                    depart_expression_cues: 'squints',
+                    depart_mood_words: { ref_smiling: 'chuckle' },
+                },
+            },
+        },
+    }]]);
+    const roBody = makeCardBody();
+    renderCardsTab({
+        bodyEl: roBody, store, toast: () => {}, openModal: () => {}, voices: null,
+        painter: stubPainter, continuity: null,
+        onSaveBook: async () => ({}), onSaveMeta: async () => ({}),
+        state: { editingCardUid: 5, editingCardBook: 'Shared Lore', editingDraft: null, draftNewEntry: null, aiDraftState: null, cardExprOpen: true, cardExprSel: '', showScaleNote: false },
+    });
+    assert.equal(roBody.innerHTML.includes('<img id="cardPortraitImg"'), false, 'rejected portrait URL must render empty fallback instead of <img src="">');
+    assert.match(roBody.innerHTML, /id="cardPoseFile"[^>]*disabled/);
+    assert.match(roBody.innerHTML, /id="cExprCues"[^>]*disabled/);
+    assert.match(roBody.innerHTML, /data-mood-words="ref_smiling"[^>]*disabled/);
+
+    // Double-click commit guard + consumed recovery when persistBook fails after paintCommitStaged
+    const hex32 = 'b1c2d3e4f5061728394a5b6c7d8e9f01';
+    const failStore = createStore({ storage: null });
+    failStore.beginSession({
+        avatar: 'Narrator.png', file: 'Guard', character: { name: 'Narrator' }, book: 'Chat Book Guard',
+        bookData: { entries: { 0: { uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character', depart_portrait: { url: 'user/images/Narrator/mira.jpg' } } } },
+        lines: [{ chat_metadata: { depart: { playerName: 'Clara' } } }, { is_user: false, mes: 'Mira stands.' }],
+    });
+    let commitApiCalls = 0;
+    const deletedDisk = [];
+    const failPainter = createPainterController({
+        store: failStore,
+        api: {
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: [] }),
+            paintStart: async () => ({ job: 'j-fail' }),
+            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'p1', url: `api/relay/paint/staged/${hex32}.jpg`, seed: 1 }] }),
+            paintCommitStaged: async ({ keepUrls }) => {
+                commitApiCalls++;
+                await new Promise(r => setTimeout(r, 10));
+                return { ok: true, committed: { [keepUrls[0]]: 'user/images/Narrator/disk-orphan.jpg' } };
+            },
+            paintDiscardStaged: async () => ({ ok: true }),
+            deleteImage: async ({ path }) => { deletedDisk.push(path); return { ok: true }; },
+        },
+        toast: () => {},
+        bannerEl: { hidden: true }, bannerTextEl: { textContent: '' }, bannerCancelBtn: null, lightboxEl: null,
+        runFaithfulHelper: async () => 'ok',
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => { throw new Error('disk full'); },
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+    const outCommit = await failPainter.commitStagedPortraits({
+        cardUid: 0, bookName: '',
+        picks: [{ slotKey: 'ref_smiling', label: 'Smiling', url: `api/relay/paint/staged/${hex32}.jpg` }],
+    });
+    assert.equal(commitApiCalls, 1);
+    assert.equal(outCommit.consumed, true, 'post-commit book save failure must signal consumed: true');
+    assert.ok(deletedDisk.includes('user/images/Narrator/disk-orphan.jpg'), 'orphaned committed disk file must be unlinked on book save failure');
+
+    // 7. Optimistic debounced flipPassageImage: rapid flips update immediately without blocking, coalesce into 1 save, and skip save on net-zero flip
+    const flipStore = createStore({ storage: null });
+    flipStore.beginSession({
+        avatar: 'Narrator.png',
+        file: 'LongStory',
+        lines: [
+            { chat_metadata: { depart: {} } },
+            {
+                is_user: false,
+                mes: 'A lantern flickers.',
+                extra: {
+                    media_index: 2,
+                    media: [
+                        { url: 'user/images/Narrator/depart-1.jpg' },
+                        { url: 'user/images/Narrator/depart-2.jpg' },
+                        { url: 'user/images/Narrator/depart-3.jpg' },
+                    ],
+                },
+            },
+        ],
+    });
+    let persistCalls = 0;
+    const renderCalls = [];
+    const flipPainter = createPainterController({
+        store: flipStore,
+        api: {},
+        toast: () => {},
+        bannerEl: { hidden: true }, bannerTextEl: { textContent: '' }, bannerCancelBtn: null, lightboxEl: null,
+        runFaithfulHelper: async () => '',
+        persistStory: async () => { persistCalls++; return { stamp: `s${persistCalls}` }; },
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: (onlyIdx) => renderCalls.push(onlyIdx),
+        pollMs: 0,
+        flipSaveDelayMs: 30,
+    });
+    // Flip back then forward to original index -> 0 saves!
+    flipPainter.flipPassageImage(0, -1);
+    assert.equal(flipStore.state.session.lines[1].extra.media_index, 1);
+    flipPainter.flipPassageImage(0, 1);
+    assert.equal(flipStore.state.session.lines[1].extra.media_index, 2);
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(persistCalls, 0, 'net-zero flip back to original index must trigger 0 story saves');
+    // 2 rapid flips -> instant sync UI updates, targeted single-passage render(0), and 1 coalesced save!
+    flipPainter.flipPassageImage(0, -1);
+    flipPainter.flipPassageImage(0, -1);
+    assert.equal(flipStore.state.session.lines[1].extra.media_index, 0);
+    assert.deepEqual(renderCalls, [0, 0, 0, 0], 'flipPassageImage must request targeted single-passage render');
+    assert.equal(persistCalls, 0, 'debounce must not save synchronously during rapid flips');
+    await new Promise(r => setTimeout(r, 70));
+    assert.equal(persistCalls, 1, 'rapid flips must coalesce into exactly 1 story save');
 });

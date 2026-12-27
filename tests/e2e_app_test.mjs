@@ -14,6 +14,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createDepartServer } from '../server/app.mjs';
@@ -668,4 +669,514 @@ test(`Real browser full-app E2E (${BROWSER_ENGINE || 'none'}): story play, Try l
     // 15. Zero console errors or uncaught exceptions across the entire run!
     const errors = await browser.errors();
     assert.deepEqual(errors, [], `Expected 0 browser errors, got: ${JSON.stringify(errors)}`);
+});
+
+test(`Real browser Cast & Portrait Studio E2E (${BROWSER_ENGINE || 'none'}): World Rules Mood words, Story Card Size/Contact Sheet/Portrait Studio, See Cast strip (mobile+desktop) & /guide anchors`, { skip: !BROWSER_ENGINE }, async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-e2e-cast-'));
+    const pwFile = path.join(tmp, '.kcpp-admin-pw');
+    fs.writeFileSync(pwFile, 'e2e-cast-secret\n', { mode: 0o600 });
+
+    const tinyPng = createTinyPng();
+    const modelsRoot = path.join(tmp, 'models');
+    const zimageModel = path.join(modelsRoot, 'zimage', 'mflux-4bit');
+    fs.mkdirSync(zimageModel, { recursive: true });
+    const imgModelsDir = path.join(modelsRoot, 'image_models');
+    const kleinDir = path.join(imgModelsDir, 'standard', 'Klein-4B');
+    fs.mkdirSync(kleinDir, { recursive: true });
+    fs.writeFileSync(path.join(kleinDir, 'model.json'), JSON.stringify({ name: 'Klein 4B', kind: 'flux2-klein-4b' }));
+
+    const hfCache = path.join(tmp, 'hf-cache');
+    fs.mkdirSync(path.join(hfCache, 'models--black-forest-labs--FLUX.2-klein-4B', 'snapshots', 'rev1', 'transformer'), { recursive: true });
+    const prevHfHub = process.env.HF_HUB_CACHE;
+    process.env.HF_HUB_CACHE = hfCache;
+
+    const paintLogPath = path.join(tmp, 'paint-jobs.jsonl');
+    const fakePainterScript = path.join(tmp, 'fake_painter.mjs');
+    fs.writeFileSync(fakePainterScript, `
+import fs from 'node:fs';
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const job = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+fs.appendFileSync(${JSON.stringify(paintLogPath)}, JSON.stringify(job) + '\\n');
+const pngB64 = ${JSON.stringify(tinyPng.toString('base64'))};
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+emit({ event: 'loaded', seconds: 0.01 });
+for (const it of job.items) {
+    emit({ event: 'done', id: it.id, seconds: 0.01, jpeg: pngB64, engine: 'FLUX.2-klein-4B' });
+}
+emit({ event: 'finished', seconds: 0.02 });
+`);
+
+    // Fake KoboldCpp supporting admin unload/reload so real Relay exclusive paint jobs execute instantaneously
+    let modelLoaded = true;
+    const fakeKcpp = await new Promise((resolve) => {
+        const s = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                let body = null;
+                try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); } catch { /* ignore */ }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                if (req.url === '/api/v1/model') return res.end(JSON.stringify({ result: modelLoaded ? 'koboldcpp/glistening-gem-31b-v2.2' : 'Inactive' }));
+                if (req.url === '/props') return res.end(JSON.stringify({ default_generation_settings: { n_ctx: 32768 } }));
+                if (req.url === '/api/extra/perf') return res.end(JSON.stringify({ idle: true, queue: 0, quiet: true, total_gens: 0 }));
+                if (req.url === '/api/admin/reload_config') {
+                    modelLoaded = body?.filename !== 'unload_model';
+                    return res.end(JSON.stringify({ success: true }));
+                }
+                if (req.url === '/api/admin/check_state') return res.end(JSON.stringify({ success: true, old_states: [{ tokens: 0, size: 0 }], new_tokens: 0, new_state_size: 0 }));
+                if (req.url === '/api/admin/clear_state' || req.url === '/api/extra/abort') return res.end(JSON.stringify({ success: true, ok: true }));
+                if (req.url === '/api/extra/tokencount') return res.end(JSON.stringify({ value: 2, ids: [1, 2] }));
+                if (req.url === '/api/extra/detokenize') return res.end(JSON.stringify({ result: 'Ja' }));
+                if (req.url === '/v1/completions') {
+                    return res.end(JSON.stringify({ choices: [{ text: 'Inside the lantern workshop, Mira glares beside Rook under warm amber lamplight.' }] }));
+                }
+                res.end(JSON.stringify({ ok: true }));
+            });
+        });
+        s.listen(0, '127.0.0.1', () => resolve({
+            port: s.address().port,
+            close: () => new Promise(r => { s.close(r); s.closeAllConnections?.(); }),
+        }));
+    });
+
+    const srv = await createDepartServer({
+        port: 0,
+        dataRoot: tmp,
+        modelsDir: modelsRoot,
+        imageModelsDir: imgModelsDir,
+        kcpp: { port: fakeKcpp.port, adminPasswordFile: pwFile, minFreeGB: 0.001 },
+        painter: {
+            provider: 'mflux',
+            python: process.execPath,
+            script: fakePainterScript,
+            model: zimageModel,
+            minFreeGB: 0.001,
+        },
+        disableTidy: true,
+        log: () => {},
+        relayLog: () => {},
+    });
+    const port = await srv.listen();
+    const browser = await launchBrowser({ engine: BROWSER_ENGINE, width: 402, height: 812 });
+
+    t.after(async () => {
+        if (prevHfHub === undefined) delete process.env.HF_HUB_CACHE;
+        else process.env.HF_HUB_CACHE = prevHfHub;
+        await browser.close().catch(() => {});
+        await srv.close().catch(() => {});
+        await fakeKcpp.close().catch(() => {});
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    const baseUrl = `http://127.0.0.1:${port}/`;
+    const pingRes = await (await fetch(`${baseUrl}api/relay/paint/ping`)).json();
+    assert.equal(pingRes.available, true, `Expected fake painter ping available=true, got ${JSON.stringify(pingRes)}`);
+    assert.equal(pingRes.autoSupportsRefs, true, `Expected autoSupportsRefs=true, got ${JSON.stringify(pingRes)}`);
+    await browser.goto(baseUrl);
+    await browser.waitFor(() => document.getElementById('app')?.dataset.ready === '1' && !document.getElementById('emptyState').hidden, { label: 'cast E2E initial boot' });
+    // Offscreen WKWebView reports document.hidden=true, which pauses painter.js status polling.
+    // Simulate a foreground Safari window so real paint polling runs normally.
+    await browser.eval(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    // 1. Create a story so we have an active story + primary Story Card book
+    await browser.eval(() => document.getElementById('btnEmptyNew').click());
+    await browser.waitFor(() => Boolean(document.getElementById('btnStartNew')), { label: 'New Story form' });
+    await browser.eval(() => document.getElementById('btnStartNew').click());
+    await browser.waitFor(() => document.querySelectorAll('#storyList article').length === 1, { label: 'opening passage rendered' });
+    await browser.waitFor(() => Boolean(window.__departTest?.painter?.imageModels?.checked && window.__departTest?.painter?.imageModels?.available), { label: 'painter ping & image models ready' });
+
+    // 2. World Rules -> Painter Rules: casual Mood words above Detail Triggers + Advanced disclosure
+    await browser.eval(() => {
+        document.getElementById('btnTools').click();
+        document.querySelector('[data-tab="plot"]').click();
+        document.getElementById('btnEditWorldRules').click();
+    });
+    await browser.waitFor(() => !document.getElementById('modalBackdrop').hidden && Boolean(document.getElementById('btnWrEditPainter')), { label: 'World Rules overview open' });
+    await browser.eval(() => document.getElementById('btnWrEditPainter').click());
+    await browser.waitFor(() => Boolean(document.getElementById('btnWrAddMood')), { label: 'Painter Rules subeditor open' });
+
+    const wrCheck = await browser.eval(() => {
+        const body = document.getElementById('modalBody');
+        const htmlText = body.innerHTML;
+        const moodIdx = htmlText.indexOf('Mood words');
+        const trigIdx = htmlText.indexOf('Visual Detail Triggers');
+        const learnLink = body.querySelector('a[href="/guide#mood-words"]');
+        const smileRow = body.querySelector('[data-wr-mood-row][data-mood-key="ref_smiling"]');
+        const smileLabelInput = smileRow?.querySelector('[data-f="label"]');
+        const smileWordsInput = smileRow?.querySelector('[data-f="words"]');
+        const poseDetails = body.querySelector('details[data-wr-details="poseStates"]');
+        const poseSummary = poseDetails?.querySelector('summary')?.textContent?.trim() || '';
+        const poseWasCollapsed = Boolean(poseDetails && !poseDetails.open);
+        // Add extra word to Smiling preset
+        if (smileWordsInput) smileWordsInput.value = 'chuffed, tickled pink';
+        document.getElementById('btnWrAddMood').click();
+        return {
+            moodAboveTriggers: moodIdx > 0 && trigIdx > moodIdx,
+            learnHref: learnLink?.getAttribute('href') || '',
+            learnTarget: learnLink?.getAttribute('target') || '',
+            learnRel: learnLink?.getAttribute('rel') || '',
+            smileReadOnly: Boolean(smileLabelInput?.readOnly),
+            smilePh: smileWordsInput?.placeholder || '',
+            poseSummary,
+            poseWasCollapsed,
+        };
+    });
+    assert.equal(wrCheck.moodAboveTriggers, true, 'Mood words card must appear above Visual Detail Triggers');
+    assert.equal(wrCheck.learnHref, '/guide#mood-words');
+    assert.equal(wrCheck.learnTarget, '_blank');
+    assert.equal(wrCheck.learnRel, 'noopener');
+    assert.equal(wrCheck.smileReadOnly, true, 'built-in preset mood label must be read-only');
+    assert.match(wrCheck.smilePh, /built-in:/i);
+    assert.equal(wrCheck.poseSummary, 'Advanced: pose states & regex');
+    assert.equal(wrCheck.poseWasCollapsed, true, 'Advanced pose states disclosure must start collapsed');
+
+    // Fill new custom mood "Sulky" and save World Rules to story
+    await browser.eval(() => {
+        const customRow = [...document.querySelectorAll('[data-wr-mood-row][data-mood-preset="0"]')].at(-1);
+        customRow.querySelector('[data-f="label"]').value = 'Sulky';
+        customRow.querySelector('[data-f="words"]').value = 'pout, sulk';
+        const saveBtn = [...document.querySelectorAll('#modalFooter button')].find(b => b.textContent.includes('Save to story'));
+        saveBtn.click();
+    });
+    await browser.waitFor(() => document.getElementById('modalBackdrop').hidden, { label: 'World Rules saved to story' });
+
+    // 3. Story Card: Mira with Size + Compared to, Paint base portrait, 6-tile Expression Contact Sheet, and Portrait Studio 3-to-compare A/B/C
+    await browser.eval(() => {
+        document.querySelector('[data-tab="cards"]').click();
+        document.getElementById('btnAddCard').click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('cName')), { label: 'new card editor open' });
+    const sizeCheck = await browser.eval(() => {
+        document.getElementById('cName').value = 'Mira';
+        document.getElementById('cKeys').value = 'Mira';
+        document.getElementById('cContent').value = 'Mira is a clockwork mechanic.';
+        document.getElementById('cLooks').value = 'copper goggles and dark wool coat';
+        const sizeHelp = document.querySelector('#cSizeField a[href="/guide#character-size"]');
+        document.querySelector('[data-card-scale="short"]').click();
+        document.getElementById('btnAddScaleNote').click();
+        document.getElementById('cScaleNote').value = 'shorter than Rook';
+        document.getElementById('btnCardSave').click();
+        return { sizeHelpHref: sizeHelp?.getAttribute('href') || '', sizeHelpTarget: sizeHelp?.getAttribute('target') || '' };
+    });
+    assert.equal(sizeCheck.sizeHelpHref, '/guide#character-size');
+    assert.equal(sizeCheck.sizeHelpTarget, '_blank');
+    await browser.waitFor(() => document.getElementById('toolsBody').textContent.includes('Mira') && Boolean(document.getElementById('btnAddCard')), { label: 'Mira card saved' });
+
+    // Re-open Mira and verify Size persisted + Paint base portrait
+    await browser.eval(() => {
+        const cardBtn = [...document.querySelectorAll('#toolsBody [data-edit-card]')].find(b => b.closest('.dep-card')?.textContent?.includes('Mira'));
+        cardBtn.click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('btnPaintPortrait')), { label: 'Mira editor reopened' });
+    const miraCardCheck = await browser.eval(() => ({
+        shortActive: document.querySelector('[data-card-scale="short"]')?.classList.contains('is-active') || false,
+        scaleNoteVal: document.getElementById('cScaleNote')?.value || '',
+        castHelpHref: document.querySelector('a[href="/guide#cast-portraits"]')?.getAttribute('href') || '',
+        exprHelpHref: document.querySelector('#cardExpressionsBox a[href="/guide#expression-portraits"]')?.getAttribute('href') || '',
+        tileCount: document.querySelectorAll('#cardExpressionsBox [data-expr-tile]').length,
+        hasSulkySlot: Boolean(document.querySelector('#cardExpressionsBox [data-expr-tile="ref_sulky"]')),
+        terrifiedCap: document.querySelector('#cardExpressionsBox [data-expr-tile="ref_terrified"] .dep-contact-cap')?.textContent?.trim() || '',
+        hasExprCues: Boolean(document.getElementById('cExprCues')),
+    }));
+    assert.equal(miraCardCheck.shortActive, true, 'Size Short chip must persist active');
+    assert.equal(miraCardCheck.scaleNoteVal, 'shorter than Rook');
+    assert.equal(miraCardCheck.castHelpHref, '/guide#cast-portraits');
+    assert.equal(miraCardCheck.exprHelpHref, '/guide#expression-portraits');
+    assert.equal(miraCardCheck.tileCount, 6, '5 presets + 1 custom Sulky slot from World Rules');
+    assert.equal(miraCardCheck.hasSulkySlot, true);
+    assert.equal(miraCardCheck.terrifiedCap, 'Very Scared', 'tile caption must use short label before /');
+    assert.equal(miraCardCheck.hasExprCues, true);
+
+    // Paint base portrait for Mira
+    await browser.eval(() => document.getElementById('btnPaintPortrait').click());
+    await browser.waitFor(() => Boolean(document.getElementById('btnTweakPortrait')), { label: 'Mira base portrait painted & Tweak chip shown', timeoutMs: 15000 });
+
+    // Open Portrait Studio (Tweak…) -> verify 480px modal, Framing only (no Change strength), 3 to compare, unsaved-close guard, Keep B
+    await browser.eval(() => document.getElementById('btnTweakPortrait').click());
+    await browser.waitFor(() => !document.getElementById('modalBackdrop').hidden && Boolean(document.getElementById('psRequest')), { label: 'Portrait Studio Step 1 open' });
+    const studioStep1 = await browser.eval(() => {
+        const modalW = Math.round(document.getElementById('modalDialog').getBoundingClientRect().width);
+        const bodyText = document.getElementById('modalBody').textContent || '';
+        const helpLink = document.querySelector('#modalBody a[href="/guide#portrait-tweak"]');
+        document.getElementById('psRequest').value = 'add round brass glasses';
+        document.getElementById('psRequest').dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-ps-count="3"]').click();
+        return {
+            modalW,
+            hasFraming: Boolean(document.getElementById('psFraming')),
+            hasChangeStrength: /change strength/i.test(bodyText),
+            helpHref: helpLink?.getAttribute('href') || '',
+        };
+    });
+    assert.ok(studioStep1.modalW <= 482, `Portrait Studio must fit existing 480px modal (got ${studioStep1.modalW}px)`);
+    assert.equal(studioStep1.hasFraming, true);
+    assert.equal(studioStep1.hasChangeStrength, false, 'placebo Change strength must be omitted');
+    assert.equal(studioStep1.helpHref, '/guide#portrait-tweak');
+
+    await browser.eval(() => [...document.querySelectorAll('#modalFooter button')].find(b => b.textContent.includes('Paint tweak')).click());
+    await browser.waitFor(() => document.querySelectorAll('#modalBody [data-ps-pick]').length === 4, { label: 'Portrait Studio Step 3 A/B/C/Original rendered', timeoutMs: 15000 });
+
+    const studioStep3 = await browser.eval(() => {
+        // Pick B (index 1), test unsaved-close guard, cancel back to Keep looking, then Keep B
+        document.querySelectorAll('#modalBody [data-ps-pick]')[1].click();
+        const keepBeforeClose = [...document.querySelectorAll('#modalFooter button')].map(b => b.textContent.trim());
+        document.getElementById('btnCloseModal').click();
+        const confirmFooter = document.getElementById('modalFooter').textContent.trim();
+        [...document.querySelectorAll('#modalFooter button')].find(b => b.textContent.includes('Keep looking')).click();
+        const restoredFooter = [...document.querySelectorAll('#modalFooter button')].map(b => b.textContent.trim());
+        [...document.querySelectorAll('#modalFooter button')].find(b => b.textContent.trim() === 'Keep B').click();
+        return { keepBeforeClose, confirmFooter, restoredFooter };
+    });
+    assert.ok(studioStep3.keepBeforeClose.includes('Keep B'));
+    assert.match(studioStep3.confirmFooter, /Discard 3 unsaved versions\?/);
+    assert.ok(studioStep3.restoredFooter.includes('Keep B'));
+    await browser.waitFor(() => document.getElementById('modalBackdrop').hidden, { label: 'Portrait Studio closed after Keep B' });
+
+    // Create Pipkin (paint portrait; verify Match another character… chip is present before painting) and Rook (text-only, no portrait)
+    await browser.eval(() => {
+        document.getElementById('btnCardBack').click();
+        document.getElementById('btnAddCard').click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('cName')), { label: 'Pipkin new card form' });
+    await browser.eval(() => {
+        document.getElementById('cName').value = 'Pipkin';
+        document.getElementById('cKeys').value = 'Pipkin';
+        document.getElementById('cContent').value = 'Pipkin is a nimble lantern apprentice.';
+        document.getElementById('cLooks').value = 'green vest and bright eyes';
+        document.getElementById('btnCardSave').click();
+    });
+    await browser.waitFor(() => document.getElementById('toolsBody').textContent.includes('Pipkin') && Boolean(document.getElementById('btnAddCard')), { label: 'Pipkin saved' });
+    await browser.eval(() => {
+        const cardBtn = [...document.querySelectorAll('#toolsBody [data-edit-card]')].find(b => b.closest('.dep-card')?.textContent?.includes('Pipkin'));
+        cardBtn.click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('btnPaintPortrait')), { label: 'Pipkin editor open' });
+    const hasMatchChip = await browser.eval(() => Boolean(document.getElementById('btnMatchPortrait')));
+    assert.equal(hasMatchChip, true, 'Match another character… must show when card has no portrait and another card does');
+    await browser.eval(() => document.getElementById('btnPaintPortrait').click());
+    await browser.waitFor(() => Boolean(document.getElementById('btnTweakPortrait')), { label: 'Pipkin portrait painted', timeoutMs: 15000 });
+
+    await browser.eval(() => {
+        document.getElementById('btnCardBack').click();
+        document.getElementById('btnAddCard').click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('cName')), { label: 'Rook new card form' });
+    await browser.eval(() => {
+        document.getElementById('cName').value = 'Rook';
+        document.getElementById('cKeys').value = 'Rook';
+        document.getElementById('cContent').value = 'Rook keeps the harbour bell.';
+        document.getElementById('cLooks').value = 'tall harbour watchman in dark coat';
+        document.getElementById('btnCardSave').click();
+    });
+    await browser.waitFor(() => document.getElementById('toolsBody').textContent.includes('Rook') && Boolean(document.getElementById('btnAddCard')), { label: 'Rook saved' });
+
+    // Verify World Rules Capture story's cards preserves Mira's Size & Compared-to fields
+    await browser.eval(() => {
+        document.querySelector('[data-tab="plot"]').click();
+        document.getElementById('btnEditWorldRules').click();
+    });
+    await browser.waitFor(() => !document.getElementById('modalBackdrop').hidden && Boolean(document.getElementById('btnWrCaptureCards')), { label: 'World Rules capture open' });
+    await browser.eval(() => {
+        document.getElementById('btnWrCaptureCards').click();
+        const saveBtn = [...document.querySelectorAll('#modalFooter button')].find(b => b.textContent.includes('Save to story'));
+        saveBtn.click();
+    });
+    await browser.waitFor(() => document.getElementById('modalBackdrop').hidden, { label: 'World Rules captured cards saved' });
+    const capturedMira = await browser.eval(() => {
+        const cards = window.__departTest.store.getMeta()?.worldRules?.starterCards || [];
+        return cards.find(c => c.comment === 'Mira') || null;
+    });
+    assert.equal(capturedMira?.depart_scale, 'short', 'World Rules capture must preserve depart_scale');
+    assert.equal(capturedMira?.depart_scale_note, 'shorter than Rook', 'World Rules capture must preserve depart_scale_note');
+    await browser.eval(() => document.getElementById('btnCloseTools').click());
+
+    // 4. Mobile See Composer: Live Cast & Moods strip, 0px height change, keyboard focus retention, overrides & NSFW refs-off status
+    await browser.resize(402, 416);
+    await browser.eval(() => {
+        document.getElementById('btnTakeTurn').click();
+        document.getElementById('btnModeTrigger').click();
+        document.querySelector('[data-mode="see"]').click();
+        const inp = document.getElementById('composerInput');
+        inp.focus();
+        inp.value = 'Mira feels chuffed while Pipkin and Rook wait nearby.';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await browser.waitFor(() => !document.getElementById('btnSeeCast').hidden && document.getElementById('btnSeeCast').textContent.includes('Cast 3'), { label: 'See Cast 3 token appeared after 250ms debounce' });
+
+    const mobileCastCheck = await browser.eval(() => {
+        const inp = document.getElementById('composerInput');
+        inp.focus();
+        const compRectBefore = document.getElementById('composer').getBoundingClientRect();
+        const castBtn = document.getElementById('btnSeeCast');
+        const avatarCount = castBtn.querySelectorAll('.dep-avatar-xs').length;
+        const dimBefore = castBtn.classList.contains('is-dim');
+
+        // Tap Cast token with mousedown + click (verifies keepFocusOnButtons)
+        castBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        castBtn.click();
+        const compRectAfter = document.getElementById('composer').getBoundingClientRect();
+        const focusAfterOpenStrip = document.activeElement === inp;
+        const stripText = document.getElementById('composerStripBody').textContent || '';
+        const helpChip = document.querySelector('#composerStripBody a[href="/guide#see-cast-preview"]');
+        helpChip.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        const focusAfterHelpMousedown = document.activeElement === inp;
+        const overflowX = document.documentElement.scrollWidth > window.innerWidth + 1;
+
+        // Tap Mira chip -> Mood sub-strip -> Angry
+        const miraChip = [...document.querySelectorAll('#composerStripBody [data-cast-key]')].find(b => b.textContent.includes('Mira'));
+        miraChip.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        miraChip.click();
+        const moodSubText = document.getElementById('composerStripBody').textContent || '';
+        const angryChip = document.querySelector('#composerStripBody [data-cast-mood="ref_angry"]');
+        angryChip.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        angryChip.click();
+        const focusAfterMood = document.activeElement === inp;
+
+        // Tap Pipkin chip -> Leave out
+        const pipChip = [...document.querySelectorAll('#composerStripBody [data-cast-key]')].find(b => b.textContent.includes('Pipkin'));
+        pipChip.click();
+        document.querySelector('#composerStripBody [data-strip-act="cast-leave-out"]').click();
+        const struckPipkin = Boolean(document.querySelector('#composerStripBody s')?.textContent?.includes('Pipkin'));
+        const hasReset = Boolean(document.querySelector('#composerStripBody [data-strip-act="cast-reset"]'));
+
+        // Return to footer and check accent state + Cast 2 count
+        document.getElementById('btnStripBack').click();
+        const tokenAfterOverride = document.getElementById('btnSeeCast').textContent.trim();
+        const accentAfterOverride = !document.getElementById('btnSeeCast').classList.contains('is-dim');
+
+        // Toggle NSFW: On -> verify refs-off status notice is unclipped at scrollLeft=0 even when Mira has an override, then toggle back Off
+        document.getElementById('btnSeeNsfw').click();
+        document.getElementById('btnSeeCast').click();
+        const stripEl = document.getElementById('composerStripBody');
+        const statusEl = stripEl.querySelector('.dep-strip-status');
+        const nsfwStatus = statusEl?.textContent?.trim() || '';
+        const nsfwScrollLeft = stripEl.scrollLeft;
+        const nsfwStatusUnclipped = Boolean(statusEl && statusEl.getBoundingClientRect().left >= stripEl.getBoundingClientRect().left - 1);
+        document.getElementById('btnStripBack').click();
+        document.getElementById('btnSeeNsfw').click();
+
+        return {
+            heightDelta: Math.abs(compRectAfter.height - compRectBefore.height),
+            avatarCount,
+            dimBefore,
+            focusAfterOpenStrip,
+            focusAfterHelpMousedown,
+            focusAfterMood,
+            overflowX,
+            stripText,
+            helpHref: helpChip?.getAttribute('href') || '',
+            helpTarget: helpChip?.getAttribute('target') || '',
+            helpRel: helpChip?.getAttribute('rel') || '',
+            moodSubText,
+            struckPipkin,
+            hasReset,
+            tokenAfterOverride,
+            accentAfterOverride,
+            nsfwStatus,
+            nsfwScrollLeft,
+            nsfwStatusUnclipped,
+        };
+    });
+    assert.ok(mobileCastCheck.heightDelta <= 1, `Opening Cast strip must add 0px height (delta=${mobileCastCheck.heightDelta}px)`);
+    assert.equal(mobileCastCheck.avatarCount, 2, 'Cast token must show at most 2 overlapped avatars');
+    assert.equal(mobileCastCheck.dimBefore, true);
+    assert.equal(mobileCastCheck.focusAfterOpenStrip, true, 'tapping Cast token must keep #composerInput focused');
+    assert.equal(mobileCastCheck.focusAfterHelpMousedown, true, 'tapping ? link must keep #composerInput focused');
+    assert.equal(mobileCastCheck.focusAfterMood, true, 'tapping mood chip must keep #composerInput focused');
+    assert.equal(mobileCastCheck.overflowX, false, 'Cast strip must not cause horizontal page overflow');
+    assert.ok(mobileCastCheck.stripText.includes('Mira') && mobileCastCheck.stripText.includes('Smiling'), `Expected Mira · Smiling from World Rules word "chuffed", got "${mobileCastCheck.stripText}"`);
+    assert.ok(mobileCastCheck.stripText.includes('Rook') && mobileCastCheck.stripText.includes('text only'));
+    assert.equal(mobileCastCheck.helpHref, '/guide#see-cast-preview');
+    assert.equal(mobileCastCheck.helpTarget, '_blank');
+    assert.equal(mobileCastCheck.helpRel, 'noopener');
+    assert.ok(mobileCastCheck.moodSubText.includes('Auto (Smiling)') && mobileCastCheck.moodSubText.includes('Sulky') && mobileCastCheck.moodSubText.includes('Leave out'));
+    assert.equal(mobileCastCheck.struckPipkin, true, 'left-out character must render struck name');
+    assert.equal(mobileCastCheck.hasReset, true);
+    assert.ok(mobileCastCheck.tokenAfterOverride.includes('Cast 2'));
+    assert.equal(mobileCastCheck.accentAfterOverride, true);
+    assert.equal(mobileCastCheck.nsfwStatus, 'Portraits off with NSFW on');
+    assert.equal(mobileCastCheck.nsfwScrollLeft, 0, 'opening Cast strip with an override must keep scrollLeft at 0');
+    assert.equal(mobileCastCheck.nsfwStatusUnclipped, true, 'refs-off status notice must not be clipped on the left');
+
+    // Submit See paint -> verify dispatched paint job carries exact pose_overrides + exclude_names and clears one-shot overrides
+    const paintLinesBefore = fs.existsSync(paintLogPath) ? fs.readFileSync(paintLogPath, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+    await browser.eval(() => document.getElementById('btnSend').click());
+    await browser.waitFor(() => document.querySelectorAll('#storyList img.dep-media-img').length >= 1, { label: 'See scene picture painted', timeoutMs: 15000 });
+    const paintJobs = fs.readFileSync(paintLogPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    assert.ok(paintJobs.length > paintLinesBefore, 'See Paint must dispatch a paint job');
+    const lastSceneItem = paintJobs.at(-1).items[0];
+    assert.equal(lastSceneItem.pose_overrides?.mira, 'ref_angry', 'dispatched pose_overrides must carry Mira -> ref_angry');
+    assert.ok((lastSceneItem.exclude_names || []).includes('Pipkin'), 'dispatched exclude_names must carry left-out Pipkin');
+    assert.ok(lastSceneItem.prompt.includes('[ref: Mira ='), 'dispatched prompt must include Mira ref');
+    assert.equal(lastSceneItem.prompt.includes('[ref: Pipkin ='), false, 'dispatched prompt must omit left-out Pipkin ref');
+
+    // 5. Desktop split (1280x860): See Cast strip stays live alongside docked Tools, one-shot overrides cleared, & live-refreshes on card save
+    await browser.resize(1280, 860);
+    await browser.eval(() => {
+        document.getElementById('btnTakeTurn').click();
+        document.getElementById('btnModeTrigger').click();
+        document.querySelector('[data-mode="see"]').click();
+        const inp = document.getElementById('composerInput');
+        inp.value = 'Mira waves beside Pipkin and Clara.';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btnTools').click();
+    });
+    await browser.waitFor(() => !document.getElementById('btnSeeCast').hidden && document.getElementById('btnSeeCast').textContent.includes('Cast 2'), { label: 'Desktop split See Cast 2 ready' });
+    const desktopSplit = await browser.eval(() => ({
+        hasSidePanel: document.getElementById('app').classList.contains('has-side-panel'),
+        castIsDim: document.getElementById('btnSeeCast').classList.contains('is-dim'),
+        overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    }));
+    assert.equal(desktopSplit.hasSidePanel, true);
+    assert.equal(desktopSplit.castIsDim, true, 'one-shot overrides must be cleared after Paint');
+    assert.equal(desktopSplit.overflowX, false);
+
+    // Adding Clara card in docked Tools must live-refresh See Cast token to Cast 3 without touching #composerInput
+    await browser.eval(() => {
+        document.querySelector('[data-tab="cards"]').click();
+        document.getElementById('btnAddCard').click();
+    });
+    await browser.waitFor(() => Boolean(document.getElementById('cName')), { label: 'Clara new card form in desktop split' });
+    await browser.eval(() => {
+        document.getElementById('cName').value = 'Clara';
+        document.getElementById('cKeys').value = 'Clara';
+        document.getElementById('cContent').value = 'Clara builds brass compasses.';
+        document.getElementById('cLooks').value = 'navy apron and braided hair';
+        document.getElementById('btnCardSave').click();
+    });
+    await browser.waitFor(() => document.getElementById('btnSeeCast').textContent.includes('Cast 3'), { label: 'Desktop split See Cast live-refreshed to Cast 3 on card save' });
+
+    // 6. /guide#... anchors & filter-reset check in real WebKit
+    await browser.goto(`${baseUrl}guide`);
+    await browser.waitFor(() => Boolean(document.getElementById('cast-portraits')), { label: '/guide page loaded' });
+    const missingAnchors = await browser.eval(() => {
+        const expectedAnchors = ['cast-portraits', 'portrait-tweak', 'expression-portraits', 'character-size', 'mood-words', 'see-cast-preview'];
+        const missing = expectedAnchors.filter(id => !document.getElementById(id));
+        const search = document.getElementById('guideSearch');
+        if (search) {
+            search.value = 'nonexistent-xyz-filter';
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return missing;
+    });
+    assert.deepEqual(missingAnchors, [], `All 6 Cast & Portrait Studio /guide anchors must exist, missing: ${missingAnchors}`);
+    await browser.waitFor(() => Boolean(document.getElementById('mood-words')?.closest('.dep-guide-chapter')?.hidden), { label: '/guide search filter hid mood-words chapter' });
+    const guideFilterReset = await browser.eval(() => {
+        const link = document.querySelector('.dep-guide-content a[href="#mood-words"]') || document.querySelector('a[href="#mood-words"]');
+        if (link) link.click();
+        return {
+            hadLink: Boolean(link),
+            visibleAfterClick: !document.getElementById('mood-words')?.closest('.dep-guide-chapter')?.hidden,
+        };
+    });
+    assert.equal(guideFilterReset.hadLink, true, 'expected an in-guide link to #mood-words');
+    assert.equal(guideFilterReset.visibleAfterClick, true, 'clicking in-guide #mood-words link must clear search filter & reveal chapter');
+
+    const errors = await browser.errors();
+    assert.deepEqual(errors, [], `Expected 0 browser errors in Cast & Portrait Studio E2E, got: ${JSON.stringify(errors)}`);
 });
