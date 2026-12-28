@@ -381,11 +381,19 @@ export async function createRelay(router, options = {}) {
     // while local-GPU LLM casting & voice design still respect active local turns/painting.
     const localGpuBusy = () => !!(
         painter?.gpuExclusiveBusy
+        || painter?.daemonActive
         || models?.busy
         || (engine && (engine.busy || engine.door.active || engine.door.holding || !engine.door.listening))
     );
     const llmBusy = () => (engine ? localGpuBusy() : false);
     const ttsBusy = () => (cfg.tts?.backend === 'openai-tts' ? false : localGpuBusy());
+    const onGpuIdle = (fn) => {
+        const unsubs = [];
+        if (engine?.onIdle) unsubs.push(engine.onIdle(fn));
+        if (painter?.onWarmReleased) unsubs.push(painter.onWarmReleased(fn));
+        return () => { for (const u of unsubs) { try { u(); } catch { /* ignore */ } } };
+    };
+    const releaseWarmPainter = () => Boolean(painter?.releaseWarm?.() || engine?.releaseWarmExclusive?.());
     voices = createVoiceRelay({
         memory,
         userKey,
@@ -396,9 +404,12 @@ export async function createRelay(router, options = {}) {
         canPrime: async () => (await availableMemoryGB()) >= 6,
         busy: ttsBusy,
         llmBusy,
+        onIdle: onGpuIdle,
+        onNeedGpu: releaseWarmPainter,
         replayFree,
     });
     router.post('/voices', voices.handle);
+    router.post('/voices/upload', voices.handleUpload);
 
     const adminGuard = typeof options.requireAdmin === 'function'
         ? options.requireAdmin

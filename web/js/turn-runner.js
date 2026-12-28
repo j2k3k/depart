@@ -53,7 +53,7 @@ export function createTurnSlot(store, { isSwipe = false, isExtend = false, retry
         } else {
             existingPrefix = String(msg.mes || '').trimEnd();
         }
-        return { targetMsgIdx, msg, existingPrefix, prevSwipeId, isSwipe, isExtend };
+        return { targetMsgIdx, msg, existingPrefix, prevSwipeId, isSwipe, isExtend, pushedUndo: Boolean(pushUndo) };
     }
     if (pushUndo) store.pushUndoSnapshot();
     const msg = {
@@ -68,7 +68,7 @@ export function createTurnSlot(store, { isSwipe = false, isExtend = false, retry
         extra: { depart_voice_turn: crypto.randomUUID?.() || jobId },
     };
     session.lines.push(msg);
-    return { targetMsgIdx: session.lines.length - 2, msg, existingPrefix: '', prevSwipeId: null, isSwipe: false, isExtend: false };
+    return { targetMsgIdx: session.lines.length - 2, msg, existingPrefix: '', prevSwipeId: null, isSwipe: false, isExtend: false, pushedUndo: Boolean(pushUndo) };
 }
 
 export function applyTurnDelta(slot, text) {
@@ -82,6 +82,10 @@ export function applyTurnDelta(slot, text) {
 
 export function rollbackTurnSlot(session, slot, { restoreExtend = false } = {}) {
     if (!slot || slot.targetMsgIdx < 0) return;
+    if (slot.pushedUndo && Array.isArray(session.undoStack) && session.undoStack.length) {
+        session.undoStack.pop();
+        slot.pushedUndo = false;
+    }
     const target = session.lines[slot.targetMsgIdx + 1] || slot.msg;
     if (!target) return;
     if (slot.isExtend) {
@@ -111,13 +115,27 @@ export async function finalizeTurnOnError(session, slot, { renderer, persistCurr
         return;
     }
     const target = session.lines[slot.targetMsgIdx + 1] || slot.msg;
+    if (slot.isExtend && target) {
+        const fullRaw = String(target.mes || '');
+        const addedRaw = fullRaw.startsWith(slot.existingPrefix)
+            ? fullRaw.slice(slot.existingPrefix.length).trim()
+            : fullRaw.trim();
+        if (!addedRaw) {
+            rollbackTurnSlot(session, slot, { restoreExtend: true });
+        } else {
+            const cleaned = `${slot.existingPrefix}\n\n${trimToLastSentence(addedRaw) || addedRaw}`;
+            target.mes = cleaned;
+            if (Array.isArray(target.swipes)) target.swipes[target.swipe_id ?? 0] = cleaned;
+            renderer?.finishLiveReveal?.(cleaned);
+            await persistCurrentStory?.().catch(() => {});
+        }
+        return;
+    }
     const rawMes = String(target?.mes || '').trim();
     if (!slot.isExtend && target && !rawMes) {
         rollbackTurnSlot(session, slot);
-    } else if (target && rawMes && (!slot.isExtend || rawMes !== slot.existingPrefix)) {
-        const cleaned = slot.isExtend
-            ? `${slot.existingPrefix}\n\n${trimToLastSentence(rawMes.slice(slot.existingPrefix.length).trim()) || rawMes.slice(slot.existingPrefix.length).trim()}`
-            : (trimToLastSentence(rawMes) || rawMes);
+    } else if (target && rawMes) {
+        const cleaned = trimToLastSentence(rawMes) || rawMes;
         target.mes = cleaned;
         if (Array.isArray(target.swipes)) target.swipes[target.swipe_id ?? 0] = cleaned;
         renderer?.finishLiveReveal?.(cleaned);
@@ -582,12 +600,14 @@ export function createTurnRunner({
                     reconnecting = true;
                     beginProgress('Waiting to reconnect…');
                     await waitForForeground(combinedSignal);
-                    if (!store.isCurrent(gen) || combinedSignal.aborted) return;
+                    if (!store.isCurrent(gen)) return;
+                    if (combinedSignal.aborted) throw new DOMException('Aborted', 'AbortError');
 
                     // Deduplicate before retrying: if /api/relay/start already landed on the host,
                     // attach to that exact job instead of starting a second generation.
                     const pending = await checkPendingOnWake();
-                    if (!store.isCurrent(gen) || combinedSignal.aborted) return;
+                    if (!store.isCurrent(gen)) return;
+                    if (combinedSignal.aborted) throw new DOMException('Aborted', 'AbortError');
                     if (pending?.id && ['queued', 'running', 'done'].includes(pending.state)) {
                         activeJobId = pending.id;
                         store.state.generating.jobId = pending.id;
@@ -617,7 +637,7 @@ export function createTurnRunner({
             let finalText = echoFilter ? echoFilter(result.text, true) : result.text;
             finalText = (trimToLastSentence(finalText) || finalText).trim();
             if (!finalText) {
-                rollbackTurnSlot(session, slot);
+                rollbackTurnSlot(session, slot, { restoreExtend: true });
                 clearPendingUserTurn();
                 if (!combinedSignal.aborted) {
                     toast('The story model returned an empty reply — try again.', 'error');
@@ -728,7 +748,15 @@ export function createTurnRunner({
                 if (!globalThis.document?.hidden && !isAppLocked()) clearPendingUserTurn();
                 if (!combinedSignal.aborted) {
                     const errCode = err?.code || err?.data?.code || '';
-                    if (errCode === 'remote-tries-blocked') {
+                    if (errCode === 'no_engine') {
+                        toast(
+                            store.state.account?.isAdmin !== false
+                                ? 'Connect an AI in More -> Setup & Help before generating.'
+                                : 'Ask the host to finish setup.',
+                            'error',
+                            6000,
+                        );
+                    } else if (errCode === 'remote-tries-blocked') {
                         toast(err.message || 'Tries are disabled while using a remote API.', 'error', 6000);
                     } else if (session.tryId && err?.status === 409) {
                         const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
@@ -883,7 +911,9 @@ export function createTurnRunner({
         try {
             const data = await api.listModels();
             applyModelsPayload(data);
-            if (!data.nCtx) {
+            const skipProps = data.backend === 'none'
+                || Boolean(data.routing?.apiEnabled && data.routing.storyRoute === 'api');
+            if (!data.nCtx && !skipProps) {
                 const p = await api.props().catch(() => null);
                 if (p?.default_generation_settings?.n_ctx) store.state.nCtx = p.default_generation_settings.n_ctx;
             }

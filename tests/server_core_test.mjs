@@ -3172,3 +3172,275 @@ test('Wave 2 Pillar 4 regressions (openai-compat unreachable modelName, memory-c
     assert.equal(seenIds.length, 2);
     assert.notEqual(seenIds[0], seenIds[1], 'deduplicated items must save to distinct filenames');
 });
+
+test('Warm persistent painter stays loaded across consecutive paints and unloads cleanly on LLM turn, swapModel, TTS handoff, or Try discard', async (t) => {
+    const { createEngine } = await import('../server/relay/engine.mjs');
+    const { createPainter } = await import('../server/relay/painter.mjs');
+    const repoRoot = path.resolve(TESTS_DIR, '..');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-warm-paint-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Real Python unit test for server/relay/painter.py --daemon (_WarmModelCache reuse, model switch release, and shutdown cleanup)
+    const pyCheck = spawnSync('python3', ['-c', `
+import io, json, sys, types
+sys.path.insert(0, ${JSON.stringify(path.join(repoRoot, 'server/relay'))})
+import painter
+
+events = []
+loads = []
+releases = []
+
+def fake_emit(**kw):
+    events.append(kw)
+
+class FakeImg:
+    def __init__(self, tag):
+        self.tag = tag
+    @property
+    def image(self):
+        return self
+    def convert(self, mode):
+        return self
+    def save(self, buf, fmt, **kw):
+        buf.write(b"\\xff\\xd8\\xff\\xe0" + self.tag.encode("ascii"))
+
+class FakeModel:
+    def __init__(self, spec):
+        self.spec = spec
+    def generate_image(self, **kw):
+        return FakeImg(self.spec.get("kind", "z"))
+
+painter.emit = fake_emit
+painter.load_custom_model = lambda spec, loras=(): (loads.append((spec.get("kind"), spec.get("path"), loras)), FakeModel(spec))[1]
+painter.release_metal_cache = lambda: releases.append("clear")
+painter.editor_available = lambda: False
+painter.qwen21_available = lambda: False
+painter.keep = lambda item, image, q: item.update(_jpeg=b"\\xff\\xd8\\xff\\xe0ok", _pic=image)
+
+lines = [
+    json.dumps({"model": "/fake/z", "quality": 90, "items": [{"id": "a1", "prompt": "forest", "seed": 1, "width": 512, "height": 512, "refs": False, "image_model": {"kind": "z-image-turbo", "path": "/fake/z", "name": "Z"}}]}),
+    json.dumps({"model": "/fake/z", "quality": 90, "items": [{"id": "a2", "prompt": "forest 2", "seed": 2, "width": 512, "height": 512, "steps": 6, "refs": False, "image_model": {"kind": "z-image-turbo", "path": "/fake/z", "name": "Z"}}]}),
+    json.dumps({"model": "/fake/z", "quality": 90, "items": [{"id": "b1", "prompt": "castle", "seed": 3, "width": 512, "height": 512, "refs": False, "image_model": {"kind": "flux-schnell", "path": "/fake/flux", "name": "Flux"}}]}),
+    json.dumps({"cmd": "shutdown"}),
+]
+sys.stdin = io.StringIO("\\n".join(lines) + "\\n")
+painter.run_daemon()
+print(json.dumps({"events": events, "loads": loads, "releases": len(releases)}))
+`], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(pyCheck.status, 0, `painter.py --daemon test failed: ${pyCheck.stderr}`);
+    const pyOut = JSON.parse(pyCheck.stdout.trim());
+    assert.equal(pyOut.loads.length, 2, 'Jobs 1 & 2 with same model must load once; Job 3 with new model loads second');
+    assert.ok(pyOut.releases >= 2, 'Model switch and shutdown must both release Metal cache');
+    const loadedEvents = pyOut.events.filter(e => e.event === 'loaded');
+    assert.equal(loadedEvents.length, 3);
+    assert.equal(loadedEvents[0].reused, false);
+    assert.equal(loadedEvents[1].reused, true, 'Consecutive job on same model must report reused=true');
+    assert.equal(loadedEvents[2].reused, false, 'Switching image model must reload cleanly');
+    assert.equal(pyOut.events.filter(e => e.event === 'done').length, 3);
+    assert.ok(pyOut.events.some(e => e.event === 'bye'));
+
+    // 2. End-to-end Engine + Daemon Painter integration
+    const logFile = path.join(tmp, 'daemon.log');
+    const daemonScript = path.join(tmp, 'fake_daemon.mjs');
+    fs.writeFileSync(daemonScript, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = ${JSON.stringify(logFile)};
+fs.appendFileSync(logPath, 'SPAWN\\n');
+process.stdout.write(JSON.stringify({ event: 'ready' }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    if (msg.cmd === 'shutdown') {
+        fs.appendFileSync(logPath, 'SHUTDOWN\\n');
+        process.stdout.write(JSON.stringify({ event: 'bye' }) + '\\n');
+        process.exit(0);
+    }
+    fs.appendFileSync(logPath, 'JOB:' + (msg.items?.[0]?.id || '') + '\\n');
+    process.stdout.write(JSON.stringify({ event: 'loaded', seconds: 0.01, reused: true }) + '\\n');
+    for (const it of msg.items || []) {
+        process.stdout.write(JSON.stringify({ event: 'done', id: it.id, seconds: 0.02, jpeg: Buffer.from('jpeg-ok').toString('base64'), engine: 'FakeDaemon' }) + '\\n');
+    }
+    process.stdout.write(JSON.stringify({ event: 'finished', seconds: 0.03 }) + '\\n');
+});
+`);
+
+    const timeline = [];
+    let loadedModel = 'main-model';
+    let unloadCalls = 0;
+    let restoreCalls = 0;
+    let swapCalls = 0;
+    let completeCalls = 0;
+    const fakeKcpp = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            let body = {};
+            try { body = raw ? JSON.parse(raw) : {}; } catch { /* ignore */ }
+            if (req.url === '/api/v1/model') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ result: loadedModel }));
+            }
+            if (req.url === '/api/admin/reload_config') {
+                if (body.filename === 'unload_model') {
+                    unloadCalls++;
+                    loadedModel = 'koboldcpp/Inactive';
+                    timeline.push('kcpp:unload');
+                } else {
+                    restoreCalls++;
+                    if (body.filename === 'next.kcpps') swapCalls++;
+                    loadedModel = body.filename === 'next.kcpps' ? 'koboldcpp/next-model' : 'koboldcpp/main-model';
+                    timeline.push(`kcpp:load:${body.filename}`);
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: true }));
+            }
+            if (req.url === '/v1/completions') {
+                completeCalls++;
+                timeline.push('kcpp:complete');
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: 'Story reply.' }], usage: { prompt_tokens: 10, completion_tokens: 3 } }));
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+        });
+    });
+    await new Promise(r => fakeKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => { fakeKcpp.closeAllConnections?.(); fakeKcpp.close(() => r()); }));
+
+    const engine = createEngine({
+        backend: 'koboldcpp',
+        kcppPort: fakeKcpp.address().port,
+        protectTries: false,
+        adminPassword: () => 'pw',
+        memory: async () => 32,
+        timing: { unload: 5000, load: 5000, holdMax: 10000, settle: 10, poll: 15 },
+        log: () => {},
+    });
+    await engine.listen();
+    engine.setRestoreTarget('main.kcpps');
+
+    const modelDir = path.join(tmp, 'model');
+    fs.mkdirSync(modelDir, { recursive: true });
+    const painter = createPainter({
+        engine,
+        adminPassword: () => 'pw',
+        provider: 'mflux',
+        python: process.execPath,
+        script: daemonScript,
+        daemonScript: true,
+        model: modelDir,
+        log: () => {},
+    });
+    t.after(async () => { await painter.close(); });
+
+    const waitPaintDone = async (jid) => {
+        for (let i = 0; i < 200; i++) {
+            const st = painter.status(jid, 'u1');
+            if (st?.endedAt) return st;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        throw new Error(`Paint job ${jid} timed out`);
+    };
+
+    // Paint 1 -> unloads KoboldCpp once, spawns daemon once, stays warm (0 restores!)
+    const j1 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Story',
+        items: [{ id: 'p1', prompt: 'Lantern in rain', seed: 11 }],
+        save: (name) => `/user/images/A/${name}`,
+    });
+    const s1 = await waitPaintDone(j1);
+    assert.equal(s1.phase, 'done');
+    assert.equal(s1.results.length, 1);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(unloadCalls, 1);
+    assert.equal(restoreCalls, 0, 'KoboldCpp must stay unloaded while painter is warm');
+    assert.equal(engine.isWarmExclusive, true);
+    assert.equal(painter.isWarmStandby, true);
+    assert.equal(painter.busy, false);
+
+    // Paint 2 -> reuses BOTH the warm daemon AND unloaded KoboldCpp!
+    const j2 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Story',
+        items: [{ id: 'p2', prompt: 'Lantern in rain 2', seed: 12 }],
+        save: (name) => `/user/images/A/${name}`,
+    });
+    const s2 = await waitPaintDone(j2);
+    assert.equal(s2.phase, 'done');
+    assert.equal(s2.results.length, 1);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(unloadCalls, 1, 'Consecutive paint must NOT re-unload KoboldCpp');
+    assert.equal(restoreCalls, 0, 'Consecutive paint must NOT reload KoboldCpp in between');
+    const logAfter2 = fs.readFileSync(logFile, 'utf8').trim().split('\n');
+    assert.equal(logAfter2.filter(l => l === 'SPAWN').length, 1, 'Consecutive paints must reuse the exact same warm daemon process');
+    assert.deepEqual(logAfter2.filter(l => l.startsWith('JOB:')), ['JOB:p1', 'JOB:p2']);
+
+    // Non-paint LLM turn -> shuts down daemon FIRST, restores KoboldCpp, serves turn!
+    const llmRes = await engine.complete({
+        body: { prompt: 'Hello story', max_tokens: 16, stream: false },
+        ctx: { user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Story' },
+    });
+    assert.equal(llmRes.status, 200);
+    await llmRes.text();
+    assert.equal(restoreCalls, 1, 'LLM turn must restore KoboldCpp from warm painter standby');
+    assert.equal(completeCalls, 1);
+    assert.equal(engine.isWarmExclusive, false);
+    assert.equal(painter.daemonActive, false);
+    assert.ok(fs.readFileSync(logFile, 'utf8').includes('SHUTDOWN'), 'Warm daemon must receive graceful shutdown before LLM restores');
+
+    // Paint 3 -> re-warms -> swapModel hands off directly without restoring old model!
+    const j3 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Story',
+        items: [{ id: 'p3', prompt: 'Third shot', seed: 13 }],
+        save: (name) => `/user/images/A/${name}`,
+    });
+    await waitPaintDone(j3);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(engine.isWarmExclusive, true);
+    assert.equal(await engine.swapModel('next.kcpps'), true);
+    assert.equal(swapCalls, 1);
+    assert.equal(restoreCalls, 2, 'swapModel from warm standby must load next.kcpps directly without restoring old model');
+    assert.equal(painter.daemonActive, false);
+
+    // Paint 4 in a Try -> discarding the Try releases warm daemon & restores active story model (next.kcpps)!
+    const j4 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Depart Try 9', tryId: 'try-priv-9',
+        items: [{ id: 'p4', prompt: 'Private shot', seed: 14 }],
+        save: (name) => `/api/relay/memory/try-priv-9/${name}`,
+    });
+    await waitPaintDone(j4);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(engine.isWarmExclusive, true);
+    painter.cancelFor('Depart Try 9', { user: 'u1', avatar: 'A.png', tryId: 'try-priv-9' });
+    for (let i = 0; i < 100 && (engine.isWarmExclusive || painter.daemonActive || restoreCalls < 3); i++) {
+        await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(engine.isWarmExclusive, false, 'Discarding Try must exit warm painter standby');
+    assert.equal(painter.daemonActive, false, 'Discarding Try must shut down warm daemon');
+    assert.equal(restoreCalls, 3, 'Discarding Try must restore story model');
+    assert.equal(loadedModel, 'koboldcpp/next-model');
+
+    // Paint 5 -> explicit non-paint GPU handoff (e.g. local TTS onNeedGpu calling painter.releaseWarm())
+    const j5 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Story',
+        items: [{ id: 'p5', prompt: 'Fifth shot', seed: 15 }],
+        save: (name) => `/user/images/A/${name}`,
+    });
+    await waitPaintDone(j5);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(painter.isWarmStandby, true);
+    let warmReleasedFired = false;
+    const unsub = painter.onWarmReleased(() => { warmReleasedFired = true; });
+    assert.equal(painter.releaseWarm(), true);
+    for (let i = 0; i < 100 && (engine.isWarmExclusive || painter.daemonActive || restoreCalls < 4); i++) {
+        await new Promise(r => setTimeout(r, 15));
+    }
+    unsub();
+    assert.equal(warmReleasedFired, true, 'onWarmReleased must notify subscribers when daemon exits');
+    assert.equal(engine.isWarmExclusive, false);
+    assert.equal(painter.daemonActive, false);
+    assert.equal(restoreCalls, 4);
+});

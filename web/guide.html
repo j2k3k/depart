@@ -157,7 +157,7 @@
               <thead><tr><th>Control</th><th>What it does</th></tr></thead>
               <tbody>
                 <tr><td>Status pill (top of card)</td><td>Live connection indicator with four states: <strong>Connecting to local AI…</strong> (pulsing while booting), <strong>Ready · &lt;Model Name&gt;</strong> (green dot when a model is loaded), <strong>Local AI ready · N model(s)</strong> (models discovered and ready to load), or <strong>No local AI connected yet</strong> if no backend is running.</td></tr>
-                <tr><td>New story</td><td>Opens the <strong>New Story</strong> creation sheet to start from a custom premise, one of 6 built-in starter scenarios, or a World Pack scenario.</td></tr>
+                <tr><td>New story</td><td>Opens the <strong>New Story</strong> creation sheet to start from a custom premise, one of 7 built-in starter scenarios, or a World Pack scenario.</td></tr>
                 <tr><td>Open Stories</td><td>Opens the <strong>Stories Library</strong> showing your saved stories, grouped fork trees, and any active in-memory Tries.</td></tr>
                 <tr><td>Setup Local AI <span class="dep-guide-badge is-admin">Host admin</span></td><td>Shown inside the splash card whenever no local Story AI is connected (and always accessible via <strong>Local AI Setup</strong> in the footer). Opens the quick backend modal or links to <a class="dep-inline-link" href="/help#setup">Guided Setup</a>.</td></tr>
                 <tr><td>Footer links</td><td><strong>User Guide</strong> opens this full manual (<code>/guide</code>); <strong>Setup &amp; Help</strong> opens the 5-step graphical installer &amp; FAQ (<code>/help</code>); <strong>Local AI Setup</strong> configures engines; <strong>About</strong> opens the About modal.</td></tr>
@@ -176,7 +176,7 @@
                 <tr><td>Redo (curved right arrow)</td><td>Re-applies an undone story change.</td></tr>
                 <tr><td>Scene &amp; Chapters (compass icon)</td><td>Toggles the <strong>Scene &amp; Chapters</strong> drawer (recap, live scene facts, nearby cast, bookmarks, and chapters). Zero LLM calls. Shortcut: <kbd>Cmd/Ctrl+Shift+\</kbd>. On narrow phones (<code>&lt;480px</code>), this header button hides to save space — open it from <strong>⋮ More -&gt; Scene &amp; Chapters</strong>.</td></tr>
                 <tr><td>Story Tools (sliders icon)</td><td>Toggles the 4-tab <strong>Story Tools</strong> drawer (<strong>Plot</strong>, <strong>Cards</strong>, <strong>Memory</strong>, <strong>AI</strong>). Shortcut: <kbd>Cmd/Ctrl+\</kbd>.</td></tr>
-                <tr><td>More menu (<code>⋮</code> three dots)</td><td>Opens the action menu for branching, searching, exporting, diagnostics, Gate security, User Guide, Setup &amp; Help, About, and Reload.</td></tr>
+                <tr><td>More menu (<code>⋮</code> three dots)</td><td>Opens the action menu for branching, <strong>Text &amp; theme</strong>, searching, exporting, diagnostics, Gate security, User Guide, Setup &amp; Help, About, and Reload.</td></tr>
               </tbody>
             </table>
           </div>
@@ -286,7 +286,7 @@
         <!-- ============================================================ -->
         <!-- CHAPTER 3: READING, EDITING & PASSAGE ACTIONS                -->
         <!-- ============================================================ -->
-        <section id="reading-passages" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="reading" data-keywords="passage click action strip read paint bookmark edit try from here fork here delete versions swipe compare focused editor word count inline image gallery undo redo">
+        <section id="reading-passages" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="reading" data-keywords="passage click action strip read paint tweak repaint bookmark edit try from here fork here delete versions swipe compare focused editor word count inline image gallery undo redo">
           <div class="dep-guide-chapter-head">
             <div>
               <span class="dep-guide-chapter-num">Chapter 03</span>
@@ -327,8 +327,9 @@
               <tbody>
                 <tr><td><code>&lt; Version X of Y &gt;</code></td><td>Appears on the <strong>latest narrator passage</strong> whenever it has 2 or more retried takes. Step forward or back through every generated version (keyboard shortcut while reading: <kbd>[</kbd> / <kbd>]</kbd>). Shows the retry steering note if one was used.</td></tr>
                 <tr><td><strong>Compare</strong></td><td>Opens the <strong>Compare Versions</strong> modal showing all generated versions of that passage together so you can tap <strong>Use this</strong> to switch to another take (the active version shows disabled <strong>Current</strong>).</td></tr>
-                <tr><td>Inline image <code>+</code></td><td>Paints an additional image variant on the same passage (adding to its inline gallery).</td></tr>
-                <tr><td>Inline image <code>Repaint</code></td><td>Replaces the currently visible illustration on that passage with a fresh render.</td></tr>
+                <tr><td>Inline image <code>+</code></td><td>Paints an additional image variant on the same passage using the same prompt (adding to its inline gallery while keeping the painter warm).</td></tr>
+                <tr><td>Inline image <code>Tweak</code></td><td>Opens a guided variation dialog to adjust a picture that is slightly off: choose <strong>Edit this picture</strong> (keeps the current composition on reference-capable models) or <strong>New shot with note</strong> (steers the prompt directly — also works inside Tries and Mature mode), with collapsible <strong>Advanced: prompt options</strong> for direct prompt editing or an optional story-AI rewrite, plus <strong>Paint another (+)</strong> or <strong>Replace current</strong>.</td></tr>
+                <tr><td>Inline image <code>Repaint</code></td><td>Replaces the currently visible illustration on that passage with a fresh render using the same prompt.</td></tr>
                 <tr><td>Inline image <code>×</code></td><td>Deletes the currently visible image from the passage (and deletes the image file on disk for saved stories, or from RAM for Tries).</td></tr>
                 <tr><td>Tap image / <code>&lt;</code> <code>&gt;</code></td><td>Tapping any inline illustration opens the <strong>5× Zoom Lightbox</strong>. When a passage holds multiple images, <code>&lt;</code> and <code>&gt;</code> cycle through them inline.</td></tr>
               </tbody>
@@ -682,9 +683,10 @@
             <table class="dep-guide-table">
               <thead><tr><th>Control</th><th>What it does</th></tr></thead>
               <tbody>
-                <tr><td><strong>New replies on this device</strong></td><td>Per-device auto-read mode: <code>Off</code> (manual tap only), <code>Narration and characters</code> (full cast), <code>Dialogue only</code> (spoken lines only), or <code>Narrator only</code>.</td></tr>
-                <tr><td><strong>Hear your voice</strong> + <strong>Stop</strong></td><td>Previews the voice cast for your protagonist (when configured on the story).</td></tr>
-                <tr><td><strong>Forget temporary audio after this many silent turns</strong> (<code>1–1000</code>, default <code>10</code>)</td><td>Controls how many silent turns temporary/auto-cast audio stays cached on the host before being forgotten. Saved per story; discarded immediately when a Try is discarded.</td></tr>
+                <tr><td><strong>New replies on this device</strong></td><td>Per-device auto-read mode: <code>Off</code> (manual tap only), <code>Narration + Cast</code> (full cast), <code>Dialogue only</code> (spoken lines only), or <code>Narrator only</code>.</td></tr>
+                <tr><td><strong>Narrator voice</strong></td><td>Pick from 6 genre presets (<code>Classic Literary</code> through <code>Calm Sci-Fi</code>), or use <strong>Play</strong>, <strong>Tweak…</strong>, <strong>Upload</strong>, and <strong>My Voices…</strong> to customize the story's narrator.</td></tr>
+                <tr><td><strong>Your voice (Player)</strong></td><td>Save a user-wide default voice across all stories, override it per story, preview with <strong>Play</strong>, or toggle <strong>Silent MC</strong>.</td></tr>
+                <tr><td><strong>Advanced audio</strong></td><td>Sets <strong>Forget temporary voices after silent turns</strong> (<code>1–1000</code>, default <code>10</code>) and <strong>Auto cast variety</strong> (spreads ensemble voices automatically). Saved per story; discarded immediately when a Try is discarded.</td></tr>
               </tbody>
             </table>
           </div>
@@ -764,27 +766,38 @@
                 <tr><td>Speed button (<code>1×</code>)</td><td>Cycles playback speed through <code>1× &rarr; 1.1× &rarr; 1.25× &rarr; 0.9× &rarr; 1×</code> and remembers your preferred speed automatically.</td></tr>
                 <tr><td><strong>Pause</strong> / <strong>Resume</strong></td><td>Suspends or resumes the WebAudio playback clock cleanly mid-sentence. Keyboard shortcut while reading: <kbd>Space</kbd>.</td></tr>
                 <tr><td><strong>Skip</strong></td><td>Jumps immediately to the next spoken line or speaker segment in the current passage (hidden on single-part passages and on the final segment).</td></tr>
-                <tr><td><strong>Fix voice</strong></td><td>Hidden when the <code>Narrator</code> is speaking. Otherwise routes straight to the right voice editor: opens <strong>Story Tools -&gt; AI -&gt; Read aloud</strong> for your protagonist, opens the character's Story Card <strong>Speaking voice</strong> section if a card exists, or opens <strong>Story Tools -&gt; Cards -&gt; Recent voices</strong> for auto-cast speakers without a card yet.</td></tr>
+                <tr><td><strong>Fix voice</strong></td><td>Works for the <code>Narrator</code>, your protagonist (<code>Player</code>), saved characters, and auto-cast speakers. Opens the <strong>Voice Studio</strong> modal directly over your story so you can tweak, compare A/B/C takes, upload a clip, or load from <strong>My Voices</strong> without losing your place.</td></tr>
                 <tr><td><code>×</code> (Stop)</td><td>Stops playback, clears the current queue, and dismisses the mini-player.</td></tr>
               </tbody>
             </table>
           </div>
 
-          <h3>Character Speaking Voice Studio (Inside Any Saved Character Card)</h3>
-          <p>Open <strong>Story Tools -&gt; Cards</strong>, select any saved <code>character</code> card with a name, and expand <strong>Speaking voice</strong>:</p>
+          <h3>Read Aloud Settings: Narrator Presets, Your Voice &amp; My Voices (<code>Story Tools -&gt; AI -&gt; Read aloud</code>)</h3>
           <div class="dep-guide-table-wrap">
             <table class="dep-guide-table">
               <thead><tr><th>Control</th><th>What it does</th></tr></thead>
               <tbody>
-                <tr><td><strong>Describe the voice</strong></td><td>Natural-language direction describing accent, age, pitch, texture, and energy (e.g. <em>"A soft northern lilt, quick and slightly breathy"</em>).</td></tr>
-                <tr><td><strong>Say their name like</strong></td><td>Optional phonetic spelling (up to 60 characters) so unusual fantasy or sci-fi names are pronounced properly whenever spoken aloud.</td></tr>
-                <tr><td><strong>Make a voice</strong> / <strong>Stop</strong></td><td>Generates a voice audition on your local TTS backend using your description (and any active World Pack voice archetypes). <strong>Stop</strong> appears while any sample is playing.</td></tr>
-                <tr><td>Unsaved audition bar (<code>Audition ready · unsaved</code>)</td><td>Appears right after generating a sample with three buttons: <strong>Save to this card</strong> (labeled <strong>Save in this Try</strong> inside a Try), <strong>Listen again</strong>, and <strong>Try another</strong>.</td></tr>
-                <tr><td><strong>Listen to saved</strong> / <strong>Listen to current</strong></td><td>Replays the voice currently saved on this card — or, if the character only has a temporary/preset voice so far, plays that current voice.</td></tr>
-                <tr><td><strong>Use current voice</strong> / <strong>Recreate voice</strong></td><td><strong>Use current voice</strong> promotes an auto-cast temporary voice straight onto this card without regenerating. <strong>Recreate voice</strong> rebuilds the audio from remembered voice settings if the recording was previously removed.</td></tr>
-                <tr><td><strong>Hear &lt;preset&gt;</strong></td><td>Shown for each installed reference voice preset so you can audition and attach custom or built-in presets directly.</td></tr>
-                <tr><td><strong>Remove voice</strong> / <strong>Forget voice details</strong></td><td><strong>Remove voice</strong> deletes the saved voice recording while remembering your written description; <strong>Forget voice details</strong> clears the saved voice and all remembered voice settings completely.</td></tr>
-                <tr><td><strong>Custom voice guide</strong> link</td><td>Jumps straight to <a class="dep-inline-link" href="/help#voices">/help#voices</a> for custom cloned reference WAV preparation (24 kHz mono WAV + <code>references.json</code>).</td></tr>
+                <tr><td><strong>Narrator voice</strong> + 6 genre presets</td><td>Defaults to <strong>Classic Literary</strong> and offers 1-tap switching to <em>Warm Modern</em>, <em>Intimate / Close</em>, <em>Light Novel</em>, <em>Hardboiled Noir</em>, and <em>Calm Sci-Fi</em> - plus <strong>Play</strong>, <strong>Tweak...</strong>, <strong>Upload</strong> (MLX), <strong>My Voices...</strong>, and <strong>Reset</strong>.</td></tr>
+                <tr><td><strong>Your voice (Player)</strong></td><td>Set a private user-wide default voice that works automatically across new stories, override it just for the current story, or toggle <strong>Silent MC</strong> to keep player dialogue unvoiced.</td></tr>
+                <tr><td><strong>My Voices</strong></td><td>Your private account-level voice library (up to 24 reusable voices). Load any saved voice onto a Narrator, Player, or character card in one tap. Read-only inside a <strong>Try</strong> so nothing touches disk.</td></tr>
+                <tr><td><strong>Advanced audio</strong></td><td>Configure temporary voice expiration (default <code>10</code> silent turns) and <strong>Auto cast variety</strong> (automatically spreads ensemble cast timbre/voices so similar characters sound distinct).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Character Speaking Voice &amp; Delivery Takes (Inside Any Saved Character Card)</h3>
+          <p>Open <strong>Story Tools -&gt; Cards</strong> and select any saved <code>character</code> card — <strong>Speaking voice</strong> and <strong>Delivery takes (0/5)</strong> sit right below <strong>Expression portraits</strong>:</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table">
+              <thead><tr><th>Control</th><th>What it does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Play</strong> / <strong>Stop</strong></td><td>Plays the character's saved, preset, or temporary voice immediately (<strong>Stop</strong> appears while any sample is playing).</td></tr>
+                <tr><td><strong>Create voice…</strong> / <strong>Tweak…</strong></td><td>Opens the unified <strong>Voice Studio</strong> modal: describe the voice or tap quick <strong>Vibe chips</strong> (or pick a fixed preset, optional blend, and speed on Kokoro), generate <strong>1 take</strong> or <strong>3 to compare</strong> (<code>A</code> / <code>B</code> / <code>C</code> + <code>Original</code>, or <strong>3 speeds to compare</strong> on OpenAI-TTS/Kokoro), and expand <strong>Advanced tuning</strong> for 24 accents, 7 vocal traits, <strong>Vocal size</strong> (VTL), 10 languages, expressiveness, seed locks, pronunciation, or (on OpenAI-TTS/Kokoro) live server voice picker, voice blends, and speed. Check <strong>Also save to My Voices</strong> to keep a reusable copy.</td></tr>
+                <tr><td><strong>Match another…</strong> (MLX)</td><td>Opens Voice Studio in <strong>Blend</strong> mode to derive a voice blended with another character, Narrator, or Player Voice for family/species consistency.</td></tr>
+                <tr><td><strong>Upload clip</strong> (MLX)</td><td>Pick an audio clip from your phone or desktop (<code>.m4a</code>, <code>.mp3</code>, <code>.wav</code>) or record on HTTPS via microphone, trim with touch sliders, and preview before keeping. Browser-side 24 kHz mono conversion + server-side PCM-only reconstruction strips all metadata and needs zero <code>ffmpeg</code>.</td></tr>
+                <tr><td><strong>My Voices…</strong> / <strong>Remove</strong></td><td>Load any voice from your cross-story library, or remove the saved recording and delivery takes (while keeping remembered settings if needed).</td></tr>
+                <tr><td><strong>Delivery takes (0/5)</strong> + <strong>Mood words</strong></td><td>Portrait-parity expressive contact sheet (<code>Whisper</code>, <code>Warm</code>, <code>Angry</code>, <code>Tearful</code>, <code>Excited</code>). Automatic everyday delivery works out of the box on both MLX and OpenAI-TTS; on MLX you can also tap <strong>Generate missing</strong> (fast 2-phase batch), upload per-mood clips, and customize per-character <strong>Mood words</strong> that trigger each delivery from prose.</td></tr>
+                <tr><td><strong>Custom voice guide</strong> link</td><td>Jumps straight to <a class="dep-inline-link" href="/help#voices">/help#voices</a> for Voice Studio tips and optional host-level <code>references.json</code> presets.</td></tr>
               </tbody>
             </table>
           </div>
@@ -793,7 +806,7 @@
         <!-- ============================================================ -->
         <!-- CHAPTER 11: SCENE PAINTING & 5× ZOOM LIGHTBOX                -->
         <!-- ============================================================ -->
-        <section id="painting-lightbox" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="media" data-keywords="scene painting see mode paint portrait picture cards lightbox zoom 5x pinch double tap pan gallery arrows keyboard nsfw direct standard reference consistent cast recipe cast preview mood override leave out neutral auto reset text only lora try ref cap portrait tweak expression portraits mood words size scale">
+        <section id="painting-lightbox" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="media" data-keywords="scene painting see mode paint tweak guided scene_tweak repaint warm painter portrait picture cards lightbox zoom 5x pinch double tap pan gallery arrows keyboard nsfw direct standard reference consistent cast recipe cast preview mood override leave out neutral auto reset text only lora try ref cap portrait tweak expression portraits mood words size scale">
           <div class="dep-guide-chapter-head">
             <div>
               <span class="dep-guide-chapter-num">Chapter 11</span>
@@ -807,7 +820,7 @@
           <ul>
             <li><strong>See mode in Composer:</strong> Open the composer, pick <strong>See</strong>, optionally add framing or mood notes (or leave blank to illustrate the latest scene), toggle <strong>NSFW: Off / On</strong> if you want direct prompt routing to your Direct image model, and tap <strong>Paint</strong>.</li>
             <li><strong>Passage action strip:</strong> Click any narrator passage and tap <strong>Paint</strong> to anchor an illustration to that specific moment.</li>
-            <li><strong>Inline gallery controls:</strong> Tap <strong>+</strong> to add another angle/variant to an illustrated passage, or <strong>Repaint</strong> to regenerate the active image.</li>
+            <li><strong>Inline gallery controls (<code>+</code>, <code>Tweak</code>, <code>Repaint</code>):</strong> Tap <strong>+</strong> to paint another version reusing the exact prompt (no LLM roundtrip), tap <strong>Tweak</strong> when a picture is slightly off to guide a change (<strong>Edit this picture</strong> keeps the composition on reference-capable models; <strong>New shot with note</strong> steers the prompt directly and works inside Tries/Mature mode; expand <strong>Advanced: prompt options</strong> to edit the scene prompt directly or opt in to a story-AI rewrite, then choose <strong>Paint another (+)</strong> or <strong>Replace current</strong>), or tap <strong>Repaint</strong> to replace the active image in place. On local <code>mflux</code> setups, the image model stays warm in memory across consecutive paints and automatically restores the Story AI as soon as you take a turn, read aloud, switch models, or discard a Try.</li>
             <li><strong>Portraits, Expressions &amp; Picture Cards:</strong> Paint or upload your protagonist's portrait under <strong>Plot -&gt; Character &amp; Story Setup</strong> or any character's portrait (and optional per-mood <strong>Expression portraits</strong>) inside their <strong>Story Card</strong> so standard scenes keep faces and expressions consistent automatically. Use <strong>Cards -&gt; Picture Cards</strong> for reusable text-only visual rules for props, species, outfits, or characters.</li>
           </ul>
 
@@ -886,7 +899,7 @@
           </div>
 
           <h3>New Story View</h3>
-          <p>Create a fresh adventure by choosing a <strong>Story title</strong>, <strong>Your character name</strong>, optional <strong>World Rules</strong> (copy from a saved World Pack or an existing story, with a shortcut to <strong>Manage packs</strong>), and picking <strong>Write your own</strong>, one of <strong>6 built-in starter scenarios</strong>, or a scenario bundled in your saved World Packs — then customize <strong>Plot Essentials</strong> and the <strong>Opening passage</strong> before launching. New stories start self-contained by default (you can adjust isolation anytime under <strong>Story Tools -&gt; Plot -&gt; Character &amp; Story Setup</strong>).</p>
+          <p>Create a fresh adventure by choosing a <strong>Story title</strong>, <strong>Your character name</strong>, optional <strong>World Rules</strong> (copy from a saved World Pack or an existing story, with a shortcut to <strong>Manage packs</strong>), and picking <strong>Write your own</strong>, one of <strong>7 built-in starter scenarios</strong>, or a scenario bundled in your saved World Packs — then customize <strong>Plot Essentials</strong> and the <strong>Opening passage</strong> before launching. New stories start self-contained by default (you can adjust isolation anytime under <strong>Story Tools -&gt; Plot -&gt; Character &amp; Story Setup</strong>).</p>
 
           <h3>World Rules &amp; Voice Archetypes Manager (<code>Packs</code>)</h3>
           <p>World Packs bundle reusable voice casting rules, narrator voices, starter scenarios, starter Story Cards, dialogue tone cues, and painting presets into portable <code>.worldpack.json</code> files — editable visually with zero raw JSON editing:</p>
@@ -894,11 +907,11 @@
             <table class="dep-guide-table">
               <thead><tr><th>Overview / Sub-Editor</th><th>What you can configure</th></tr></thead>
               <tbody>
-                <tr><td><strong>Pack Overview &amp; Saved Local World Packs</strong></td><td><strong>Pack name</strong>, <strong>Allow default voice presets</strong> toggle, <strong>Enable voice archetypes</strong> toggle, <strong>Default regional accent</strong>, <strong>Narrator voice</strong> (Default, Preset, or Custom with 7 voice traits, custom instruction, regional anchor + blend <code>0–1</code>, and deterministic seed), plus the <strong>Saved Local World Packs</strong> list to <strong>Load</strong> or <strong>Delete</strong> packs.</td></tr>
+                <tr><td><strong>Pack Overview &amp; Saved Local World Packs</strong></td><td><strong>Pack name</strong>, <strong>Allow default voice presets</strong> toggle, <strong>Enable voice archetypes</strong> toggle, <strong>Default regional accent</strong>, <strong>Narrator voice</strong> (Default, <strong>Genre preset</strong>, Local preset, or Custom with 7 voice traits, custom instruction, regional anchor + blend <code>0–1</code>, deterministic seed, and live <strong>Audition</strong>), plus the <strong>Saved Local World Packs</strong> list to <strong>Load</strong> or <strong>Delete</strong> packs.</td></tr>
                 <tr><td><strong>1. Archetypes &amp; Subtypes</strong></td><td>Define character archetypes by noun regex (e.g. <code>\bdwarf\b</code>) and one or more subtypes with all 7 voice traits (<code>accent</code>, <code>age</code>, <code>register</code>, <code>pitch</code>, <code>texture</code>, <code>pace</code>, <code>tone</code>), vocal tract length scale (<code>0.80–1.25</code>), regional/storybook anchor + blend, and live <strong>Audition</strong> playback.</td></tr>
                 <tr><td><strong>2. Starter Scenarios</strong></td><td>Bundle custom playable starting scenarios (<strong>Title</strong>, <strong>Genre</strong>, <strong>Short blurb</strong>, <strong>Plot Essentials</strong> with <code>{name}</code> placeholder, and <strong>Opening passage</strong> with <code>{name}</code> placeholder) that appear automatically in <strong>New Story</strong>.</td></tr>
                 <tr><td><strong>3. Starter Cards</strong> + <strong>Capture story's cards</strong></td><td>Pre-populate recurring characters, locations, or factions whenever a new story uses this pack, or click <strong>Capture story's cards</strong> to pull cards straight from your open story into the pack.</td></tr>
-                <tr><td><strong>4. Tone Directors &amp; Dramatic Cues</strong></td><td>Customize how Read Aloud directs emotional lines and maps character roles to vocal cues.</td></tr>
+                <tr><td><strong>4. Tone Directors &amp; Dramatic Cues</strong></td><td>Configure world-wide <strong>Delivery Mood Words</strong> (plain comma-separated prose triggers for whisper, warm, angry, tearful, excited, or custom moods) alongside optional mood directors, character role maps, and dramatic cue overrides.</td></tr>
                 <tr><td><strong>5. Painter Rules</strong></td><td>Configure world-specific painting automation: <strong>Local character LoRAs file</strong> (<code>mflux</code> only), <strong>Subject noun</strong>, <strong>Reference similarity note</strong>, the casual <strong>Mood words</strong> table (above regex <strong>Visual Detail Triggers</strong> and <strong>Prompt Rewrites</strong>), plus tucked disclosures for <strong>▸ Advanced: pose states &amp; regex</strong> (<code>mflux</code> only) and <strong>▸ Advanced Scene Patterns</strong>. See <a class="dep-inline-link" href="#mood-words">Painter Rules: Mood Words vs. Advanced Regex</a>.</td></tr>
                 <tr><td><strong>Import / Export JSON / Save to story / Save as pack</strong></td><td>Share packs as portable <code>.worldpack.json</code> files. Inside a Try, <strong>Save to story</strong> updates only the RAM Try while disk-writing buttons (<strong>Save as pack</strong>, <strong>Export JSON</strong>, and pack <strong>Delete</strong>) are hidden.</td></tr>
               </tbody>
@@ -949,6 +962,7 @@
                 <tr><td><strong>Fork story here</strong></td><td>Creates a permanent saved Fork from the latest passage (hidden while inside a Try — use <strong>Save as fork</strong> on the Try bar instead).</td></tr>
                 <tr><td><strong>Back to original</strong> / <strong>Delete this fork</strong></td><td>Shown only while viewing a saved Fork: returns to the parent story or deletes the fork permanently.</td></tr>
                 <tr><td><strong>Scene &amp; Chapters</strong></td><td>Opens the Scene &amp; Chapters drawer (same as the compass header button; also the main entry point on narrow phones <code>&lt;480px</code>).</td></tr>
+                <tr><td><strong>Text &amp; theme</strong></td><td>Jumps straight to <strong>Story Tools -&gt; AI -&gt; Reading &amp; Appearance</strong> to change theme, font, text size, or reveal pacing.</td></tr>
                 <tr><td><strong>Read last passage</strong></td><td>Starts Read Aloud on the newest passage (same as the speaker header button).</td></tr>
                 <tr><td><strong>Find in story…</strong></td><td>Opens the full-story search &amp; catch-up overlay (<kbd>Cmd/Ctrl+K</kbd>).</td></tr>
                 <tr><td><strong>Share / Export .txt</strong></td><td>Opens a clean plain-text transcript modal with <strong>Copy text</strong>, <strong>Download .txt</strong>, and a native <strong>Share…</strong> button on browsers supporting Web Share. Inside a Try, displays an explicit privacy reminder before you intentionally export or copy anything off the device.</td></tr>
@@ -999,7 +1013,7 @@
               <thead><tr><th>Shortcut / Gesture</th><th>Context</th><th>Action</th></tr></thead>
               <tbody>
                 <tr><td><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd></td><td>Open Composer (desktop)</td><td><kbd>Enter</kbd> submits <strong>Go</strong> / <strong>Paint</strong>; <kbd>Shift+Enter</kbd> inserts a line break. On touch devices, Enter inserts a newline and the button submits.</td></tr>
-                <tr><td><kbd>Cmd/Ctrl+Enter</kbd></td><td>Composer or Passage Editor</td><td>Submits <strong>Go</strong> / <strong>Paint</strong> in the Composer, or clicks <strong>Save</strong> in the Focused Passage Editor.</td></tr>
+                <tr><td><kbd>Cmd/Ctrl+Enter</kbd></td><td>Composer, Passage Editor, or Tweak Picture modal</td><td>Submits <strong>Go</strong> / <strong>Paint</strong> in the Composer, clicks <strong>Save</strong> in the Focused Passage Editor, or runs <strong>Paint another (+)</strong> in the <strong>Tweak picture</strong> modal.</td></tr>
                 <tr><td><kbd>Alt+1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd></td><td>Open Composer</td><td>Switches mode directly to <strong>Do</strong> (<code>1</code>), <strong>Say</strong> (<code>2</code>), <strong>Cue</strong> (<code>3</code>), or <strong>See</strong> (<code>4</code>).</td></tr>
                 <tr><td><kbd>Enter</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Find in story</td><td><kbd>Enter</kbd> focuses the first result card; inside the passage detail view, <kbd>←</kbd> and <kbd>→</kbd> step to the Earlier or Later passage.</td></tr>
                 <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>5× Zoom Lightbox</td><td>Steps to the previous or next image in the story or passage gallery.</td></tr>
@@ -1109,7 +1123,7 @@ node bin/depart.mjs restore &lt;archive&gt; --dest DIR [--force] [--passphrase-f
       <button id="guideLbClose" class="dep-btn dep-btn-sm" type="button">Close</button>
     </div>
     <div id="guideLbStage" class="dep-guide-lb-stage">
-      <img id="guideLbImg" alt="">
+      <img id="guideLbImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="">
     </div>
   </div>
 

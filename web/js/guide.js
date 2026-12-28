@@ -159,7 +159,7 @@ function initLightbox() {
     function close() {
         if (lb.hidden) return;
         lb.hidden = true;
-        lbImg.removeAttribute('src');
+        lbImg.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
         if (shell) shell.inert = false;
         document.body.style.overflow = '';
         lastTrigger?.focus?.();

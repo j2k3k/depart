@@ -8,6 +8,94 @@ export function stripRefTags(prompt) {
     return String(prompt ?? '').replace(/\s*\[ref:[^\]]{0,300}\]/gi, '').trim();
 }
 
+/** Extracts unique `[ref: Name = url]` tags from a prompt in original order. */
+export function extractRefTags(prompt) {
+    const out = [];
+    const seen = new Set();
+    const raw = String(prompt ?? '');
+    REF_TAG_RE.lastIndex = 0;
+    for (const m of raw.matchAll(REF_TAG_RE)) {
+        const tag = String(m[0] || '').trim();
+        if (tag && !seen.has(tag)) {
+            seen.add(tag);
+            out.push(tag);
+        }
+    }
+    return out;
+}
+
+function mergeRefTagList(baseTags, extraTags) {
+    const byName = new Map();
+    const order = [];
+    const upsert = (tag) => {
+        const cleanTag = String(tag || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!cleanTag) return;
+        const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(cleanTag);
+        const key = m ? m[1].trim().toLowerCase() : cleanTag.toLowerCase();
+        if (!byName.has(key)) order.push(key);
+        byName.set(key, cleanTag);
+    };
+    for (const t of baseTags || []) upsert(t);
+    for (const t of extraTags || []) upsert(t);
+    return order.map(k => byName.get(k));
+}
+
+/**
+ * Applies a guided user adjustment note onto an existing scene prompt while preserving
+ * style prefix prominence and trailing `[ref: ...]` tags (or stripping refs when requested).
+ */
+export function applyGuidedNoteToPrompt(
+    basePrompt,
+    note = '',
+    { stylePrefix = '', extraRefs = [], stripRefs = false, maxLen = 2950 } = {},
+) {
+    const clean = (t) => String(t ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const endSent = (t) => (t ? (/[.!?]$/.test(t) ? t : `${t}.`) : '');
+    const cleanNote = clean(stripRefTags(note)).replace(/[.,;:\s]+$/, '').slice(0, 400).trim();
+    const keptRefs = stripRefs
+        ? []
+        : mergeRefTagList(extractRefTags(basePrompt), Array.isArray(extraRefs) ? extraRefs : []);
+    const refText = keptRefs.join(' ');
+
+    const bodyRaw = cleanPromptText(stripRefTags(basePrompt), { stripRefs: true });
+    const pref = clean(stylePrefix);
+    let leadPrefix = '';
+    let restBody = bodyRaw;
+    if (pref && bodyRaw) {
+        const lowerBody = bodyRaw.toLowerCase();
+        const lowerPref = pref.toLowerCase();
+        if (lowerBody.startsWith(lowerPref)) {
+            const after = bodyRaw.slice(pref.length);
+            if (!after || /^[\s,.;:]/.test(after)) {
+                leadPrefix = bodyRaw.slice(0, pref.length).trim();
+                restBody = after.replace(/^[\s,.;:]+/, '').trim();
+            }
+        }
+    } else if (pref && !bodyRaw && cleanNote) {
+        leadPrefix = pref;
+    }
+
+    const head = leadPrefix
+        ? (cleanNote ? `${leadPrefix}, ${endSent(cleanNote)}` : `${leadPrefix}${restBody ? ',' : ''}`)
+        : (cleanNote ? endSent(cleanNote) : '');
+
+    if (!restBody) {
+        const solo = head ? (leadPrefix && !cleanNote ? leadPrefix : head) : '';
+        return [solo, refText].filter(Boolean).join(' ').slice(0, maxLen).trim();
+    }
+
+    const overhead = (head ? 1 : 0) + (refText ? 1 : 0);
+    const budget = Math.max(80, maxLen - head.length - refText.length - overhead);
+    let scene = restBody;
+    if (scene.length > budget) {
+        const cut = scene.slice(0, budget);
+        const sentEnd = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+        scene = (sentEnd >= Math.floor(budget * 0.5) ? cut.slice(0, sentEnd + 1) : cut.replace(/[,;]?\s+\S*$/, '')).trim();
+    }
+    const mergedText = [head, scene].filter(Boolean).join(' ');
+    return [mergedText, refText].filter(Boolean).join(' ').slice(0, maxLen).trim();
+}
+
 /** Normalizes commas and whitespace in painter prompts, optionally stripping `[ref: ...]` tags. */
 export function cleanPromptText(prompt, { stripRefs = false } = {}) {
     let text = String(prompt ?? '');

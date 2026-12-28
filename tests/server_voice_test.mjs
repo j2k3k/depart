@@ -2650,7 +2650,7 @@ test('voice worker ICL boundary continuity & speaker-identity drift guard (non-s
     const workerPyPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'relay', 'voice', 'worker.py');
     const py = process.platform === 'win32' ? 'python' : 'python3';
     const pyCheck = JSON.parse(execFileSync(py, ['-B', '-c', `
-import base64, importlib.util, io, json, math, sys, types
+import array, base64, importlib.util, io, json, math, struct, sys, types
 
 # Minimal stdlib-only numpy/soundfile/mlx stubs so the test runs everywhere without a venv
 class Arr(list):
@@ -2659,6 +2659,7 @@ class Arr(list):
     def reshape(self, *s): return Arr(self)
     def flatten(self): return Arr(self)
     def copy(self): return Arr(self)
+    def astype(self, dt): return Arr(float(v) for v in self)
     def all(self): return all(self)
     def __getitem__(self, k):
         res = super().__getitem__(k)
@@ -2668,12 +2669,21 @@ class Arr(list):
             return Arr(a * b for a, b in zip(self, other))
         return Arr(a * other for a in self)
     __rmul__ = __mul__
+    def __truediv__(self, other):
+        return Arr(a / other for a in self)
 
 def _arr(x, dtype=None):
     return Arr(x) if isinstance(x, (list, tuple, Arr)) else Arr([x])
 
+def _frombuffer(buf, dtype=None, offset=0):
+    a = array.array("h")
+    a.frombytes(bytes(buf[offset:]))
+    return Arr(a)
+
 fake_np = types.SimpleNamespace(
     float32=float,
+    int16=int,
+    frombuffer=_frombuffer,
     array=_arr,
     asarray=_arr,
     empty=lambda n, dtype=None: Arr([0.0] * n),
@@ -2764,7 +2774,8 @@ class FakeModel(FakeModule):
     def _generate_icl(self, **kw): pass
     def extract_speaker_embedding(self, audio):
         # First sample encodes the target cosine against ref [1.0, 0.0]
-        return vec_for_cos(float(audio[0]))
+        v = float(audio[0])
+        return vec_for_cos(1.0 if v >= 0.999 else v)
     def generate(self, **kw):
         idx = len(calls)
         calls.append({
@@ -2785,7 +2796,9 @@ mod.silent_codes = types.SimpleNamespace(shape=(1, 3, 1))
 mod.model = FakeModel()
 mod.model.speech_tokenizer = FakeTok()
 mod.model.speech_tokenizer.decoder = FakeDecoder()
-ref_b64 = base64.b64encode(b"1.0").decode("ascii")
+_pcm = struct.pack("<h", 32767) * 6000
+_wav = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(_pcm), b"WAVE", b"fmt ", 16, 1, 1, 24000, 48000, 2, 16, b"data", len(_pcm)) + _pcm
+ref_b64 = base64.b64encode(_wav).decode("ascii")
 
 def run_case(frames_plan, **extra):
     calls.clear(); seeds_seen.clear(); plan.clear(); plan.extend(frames_plan)

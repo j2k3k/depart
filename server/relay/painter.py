@@ -33,7 +33,7 @@ DEFAULT_HUMAN_PAT = r"\b(?:m[ae]n|wom[ae]n|boys?|girls?|child|kid|teen(?:ager)?|
 DEFAULT_SAME_FEATURES = "the same face, colouring and build"
 SCENE_SCALE = 0.7
 QWEN_GROUP = ("qwen-image-2.1-turbo",)
-VALID_EDIT_MODES = ("tweak", "derive", "pose")
+VALID_EDIT_MODES = ("tweak", "derive", "pose", "scene_tweak")
 _SAFE_ALT_REF_KEY_RE = re.compile(r"^ref_[a-z0-9][a-z0-9_-]{0,59}$", re.I)
 _RESERVED_REF_KEYS = frozenset({"ref_only", "ref_always"})
 
@@ -732,6 +732,24 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
     if mode and refs:
         text = re.sub(r"\s{2,}", " ", without_tags(prompt)).replace(" ,", ",").replace(" .", ".").strip(" ,.")
         tag = _img_tag(1)
+        if mode == "scene_tweak":
+            extra_refs = [
+                f"{_img_tag(idx)} shows {str(r.get('name') or 'the reference character').strip()}"
+                for idx, r in enumerate(refs[1:], 2)
+            ]
+            if extra_refs:
+                ref_note = "; ".join(extra_refs)
+                return (
+                    f"Edit the scene in {tag}: {text}. "
+                    f"For character likeness reference, {ref_note}. "
+                    f"Apply every requested change clearly and visibly while keeping the rest of the composition, "
+                    f"characters, setting, lighting, and rendering style consistent with {tag}."
+                )
+            return (
+                f"Edit the scene in {tag}: {text}. "
+                f"Apply every requested change clearly and visibly while keeping the rest of the composition, "
+                f"characters, setting, lighting, and rendering style consistent with {tag}."
+            )
         if mode == "derive":
             m_target = re.search(r"\bportrait\s+of\s+([^,.;()\[\]]{1,60})", text, re.I)
             target_name = m_target.group(1).strip() if m_target else f"the {prof['subject_noun']}"
@@ -945,7 +963,7 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
     if edit_mode and raw.get("refs") is not False:
         raw_people = tagged_people(raw)
         item = dict(raw, prompt=prompt, refs=True, _people=raw_people, _other_people=False)
-        ref_cap = min(max(1, int(max_refs or 4)), 3) if edit_mode == "tweak" else 1
+        ref_cap = min(max(1, int(max_refs or 4)), 3) if edit_mode in ("tweak", "scene_tweak") else 1
         refs = [p for p in raw_people if p.get("ref") is not None][:ref_cap] if can_edit else []
         return dict(
             item,
@@ -1093,6 +1111,60 @@ def load_custom_model(spec, loras=()):
         kwargs["lora_paths"] = [p for p, _ in loras] or None
         kwargs["lora_scales"] = [s for _, s in loras] or None
     return cls(**kwargs)
+
+
+class _WarmModelCache:
+    """Persistent single-slot model cache for `--daemon` mode: reuses loaded weights across jobs."""
+
+    def __init__(self):
+        self._key = None
+        self._handle = None
+
+    @staticmethod
+    def _make_key(spec, loras=()):
+        kind = str(spec.get("kind") or "z-image-turbo")
+        loader = _MODEL_LOADERS.get(kind)
+        fallback_q = loader[3] if loader else None
+        supports_loras = bool(loader[4]) if loader else False
+        kind_def = IMAGE_MODEL_SPECS.get(kind) or {}
+        q = spec.get("quantize")
+        if q is None and "quantize" in kind_def:
+            q = kind_def["quantize"]
+        if q is None and fallback_q is not None:
+            q = fallback_q
+        norm_loras = tuple((str(p), float(s)) for p, s in (loras or ())) if supports_loras else ()
+        return (kind, str(spec.get("path") or ""), q, norm_loras)
+
+    def release(self):
+        if self._handle is not None:
+            self._handle._release()
+            self._handle = None
+        self._key = None
+        release_metal_cache()
+
+    def acquire(self, spec, loras=(), fallback_spec=None):
+        key = self._make_key(spec, loras)
+        if self._handle is not None and self._key == key:
+            self._handle.spec = spec
+            return self._handle, True
+        if self._handle is not None:
+            self.release()
+        active_spec = spec
+        active_loras = loras
+        try:
+            model = load_custom_model(spec, loras)
+        except Exception:
+            if fallback_spec is None:
+                raise
+            gc.collect()
+            active_spec = fallback_spec
+            active_loras = ()
+            model = load_custom_model(fallback_spec, ())
+        handle = _ModelHandle(model, active_spec)
+        model = None
+        self._handle = handle
+        self._key = self._make_key(active_spec, active_loras)
+        return handle, False
 
 
 @contextmanager
@@ -1254,7 +1326,7 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
         picture = None
         try:
             edit_mode = _edit_mode_of(item)
-            ref_cap = min(max_refs, 3) if edit_mode == "tweak" else (1 if edit_mode else max_refs)
+            ref_cap = min(max_refs, 3) if edit_mode in ("tweak", "scene_tweak") else (1 if edit_mode else max_refs)
             active_refs = (item.get("_refs") or [])[:ref_cap] if supports_refs else []
             prompt = (
                 klein_prompt(item["prompt"], active_refs, rules, profile, ref_tag_style=ref_tag_style, edit_mode=edit_mode or None)
@@ -1297,15 +1369,24 @@ def _run_model_batch(
     loras=(), fallback_spec=None, to_edit=None,
     started=0.0, told_loaded=False, has_more=False,
     deliver_on_load_fail=False, emit_errors_before_fatal=False,
+    model_cache=None,
 ):
     entered = False
     try:
-        with loaded_model(spec, loras, fallback_spec) as handle:
+        if model_cache is not None:
+            handle, reused = model_cache.acquire(spec, loras, fallback_spec)
             entered = True
             if items and not told_loaded:
-                emit(event="loaded", seconds=round(time.time() - started, 2))
+                emit(event="loaded", seconds=round(time.time() - started, 2), reused=bool(reused))
                 told_loaded = True
             work_fn(handle)
+        else:
+            with loaded_model(spec, loras, fallback_spec) as handle:
+                entered = True
+                if items and not told_loaded:
+                    emit(event="loaded", seconds=round(time.time() - started, 2))
+                    told_loaded = True
+                work_fn(handle)
     except Exception as error:
         if to_edit is not None and (entered or deliver_on_load_fail):
             _deliver_undelivered(to_edit, error)
@@ -1319,12 +1400,12 @@ def _run_model_batch(
                     emit(event="error", id=item.get("id"), message=msg)
         if is_fatal:
             emit(event="fatal", message=msg)
-            sys.exit(2)
+            if model_cache is None:
+                sys.exit(2)
     return told_loaded
 
 
-def main():
-    job = json.load(sys.stdin)
+def run_job(job, model_cache=None):
     started = time.time()
     quality = _safe_int(job.get("quality"), 90, 1, 100)
     profile = compile_painter_profile(job.get("painterRules") or {})
@@ -1347,6 +1428,7 @@ def main():
             started=started,
             told_loaded=told_loaded,
             has_more=has_more,
+            model_cache=model_cache,
         )
 
     if klein_items or to_edit:
@@ -1370,9 +1452,52 @@ def main():
             has_more=False,
             deliver_on_load_fail=True,
             emit_errors_before_fatal=True,
+            model_cache=model_cache,
         )
 
     emit(event="finished", seconds=round(time.time() - started, 2))
+
+
+def run_daemon():
+    cache = _WarmModelCache()
+    emit(event="ready")
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception as error:
+                emit(event="fatal", message=_fmt_err(error))
+                emit(event="finished", seconds=0)
+                continue
+            cmd = msg.get("cmd") if isinstance(msg, dict) else None
+            if cmd == "unload":
+                cache.release()
+                emit(event="unloaded")
+                continue
+            if cmd == "shutdown":
+                cache.release()
+                emit(event="bye")
+                break
+            try:
+                run_job(msg, model_cache=cache)
+            except Exception as error:
+                emit(event="fatal", message=_fmt_err(error))
+                emit(event="finished", seconds=0)
+            finally:
+                msg = None
+                gc.collect()
+    finally:
+        cache.release()
+
+
+def main():
+    if "--daemon" in sys.argv[1:]:
+        run_daemon()
+    else:
+        run_job(json.load(sys.stdin), model_cache=None)
 
 
 if __name__ == "__main__":

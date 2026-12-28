@@ -23,7 +23,7 @@ export function renderDisplaySection({ slotEl, store, onSaveSettings, bindContro
     const fontScale = Number.isFinite(rawScale) ? Math.min(1.5, Math.max(0.85, rawScale)) : 1;
 
     slotEl.innerHTML = `
-        <div class="dep-card">
+        <div id="displayAppearanceCard" class="dep-card">
             <strong>Reading &amp; Appearance</strong>
             <div class="dep-field">
                 <label>Theme</label>

@@ -133,7 +133,7 @@ export function createPictureCardsController({ store, toast, persistStory = null
                         <strong>${escapeHtml(c.name || 'Untitled')}</strong>
                         <div class="dep-row">
                             <button type="button" class="dep-chip" data-pc-edit="${i}">Edit</button>
-                            <button type="button" class="dep-chip dep-chip-danger" data-pc-del="${i}">&times;</button>
+                            <button type="button" class="dep-chip dep-chip-danger" data-pc-del="${i}" aria-label="Delete picture card" title="Delete picture card">&times;</button>
                         </div>
                     </div>
                     <div class="dep-muted">${escapeHtml(c.looks || '')}</div>

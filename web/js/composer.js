@@ -281,7 +281,7 @@ export function createComposer({
                 const w = measureLeadWidth(leadEl, lead);
                 const nextIndent = w > 0 ? `${w.toFixed(1)}px` : '';
                 if (ta.style.textIndent !== nextIndent) ta.style.textIndent = nextIndent;
-                const nextPlaceholder = w > 0 ? emptyHint : `${lead}${emptyHint}${trail}`;
+                const nextPlaceholder = rawVal ? 'Write your story turn' : (w > 0 ? emptyHint : `${lead}${emptyHint}${trail}`);
                 if (ta.placeholder !== nextPlaceholder) ta.placeholder = nextPlaceholder;
             } else {
                 ta.style.textIndent = '';
@@ -584,6 +584,9 @@ export function createComposer({
             els.btnCueExact.classList.toggle('is-on', exact);
             els.btnCueExact.classList.toggle('is-dim', !exact);
             els.btnCueExact.setAttribute('aria-pressed', String(exact));
+            els.btnCueExact.title = exact
+                ? 'Exact ON - inserts verbatim story text without narrator rewrite'
+                : 'Exact OFF - click to switch to Story (insert verbatim prose)';
         }
         if (els.btnSeeNsfw) {
             els.btnSeeNsfw.hidden = mode !== 'see';

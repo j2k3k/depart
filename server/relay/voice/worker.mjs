@@ -4,9 +4,11 @@
  * - Fair round-robin across 3+ concurrent users via per-user `lastServedAt` map
  * - Cooperative cancellation + immediate Try unload including `draining` jobs
  * - Event-driven `onIdle` subscription replacing 150ms polling loops
- * - WAV codecs, dramatic cues, and preset catalogs live in `voice/presets.mjs`
+ * - OpenAI-TTS / Kokoro live voice catalog probe, blend validation + 1-shot retry, speed,
+ *   deterministic cast pool differentiation, and bounded streaming audio response reads
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +16,7 @@ import { buildPythonSubprocessEnv, parseLoopbackUrl, safeKill, venvPythonPath } 
 import { anySignal } from '../llm-backend.mjs';
 import { TENANT_LIMITS } from '../tenant.mjs';
 import {
+    MAX_UPLOAD_WAV_BYTES,
     SpeechError,
     ttsRoot,
     validateWav,
@@ -22,6 +25,11 @@ import {
 } from './presets.mjs';
 
 const DEFAULT_SCRIPT = fileURLToPath(new URL('./worker.py', import.meta.url));
+const SAFE_VOICE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const KOKORO_VOICE_RE = /^[abefhijpz][fm]_[a-z0-9-]+$/i;
+const KOKORO_TERM_RE = /^([a-zA-Z0-9._-]{1,64})(?:\((\d+(?:\.\d{1,2})?)\))?$/;
+const MAX_TTS_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_VOICE_LIST_BYTES = 256 * 1024;
 
 const installedAt = (workerRoot, workerPython) => [workerPython, 'model/model.safetensors', 'base/model.safetensors']
     .every(file => fs.existsSync(path.resolve(workerRoot, file)));
@@ -59,29 +67,184 @@ function matchesVoiceScope(item, { user = '', tryId = '', ctxKey = '' } = {}) {
         && (!ctxKey || item.ctxKey === ctxKey);
 }
 
-function chooseOpenAiVoice(request, defaultVoice, map = {}) {
-    const entries = Object.entries(map || {}).filter(([, v]) => Boolean(v));
+export function validateOpenAiVoiceExpr(raw, { catalog = null, supportsBlend = false } = {}) {
+    const clean = String(raw || '').trim();
+    if (!clean || clean.length > 128 || clean.includes('..') || clean.includes('/')) return '';
+    const catalogSet = Array.isArray(catalog) && catalog.length ? new Set(catalog) : null;
+    if (!clean.includes('+')) {
+        if (!SAFE_VOICE_ID_RE.test(clean)) return '';
+        if (catalogSet && !catalogSet.has(clean)) return '';
+        return clean;
+    }
+    const rawParts = clean.split('+').map(p => p.trim());
+    if (rawParts.some(p => !p) || rawParts.length < 2 || rawParts.length > 3) return '';
+    const validated = [];
+    for (const part of rawParts) {
+        const m = KOKORO_TERM_RE.exec(part);
+        if (!m) return '';
+        const id = m[1];
+        if (!SAFE_VOICE_ID_RE.test(id)) return '';
+        if (catalogSet && !catalogSet.has(id)) return '';
+        if (m[2] !== undefined) {
+            const w = Number(m[2]);
+            if (!Number.isFinite(w) || w < 0.1 || w > 10) return '';
+            validated.push(`${id}(${w})`);
+        } else {
+            validated.push(id);
+        }
+    }
+    if (!supportsBlend) return validated[0].replace(/\(.*\)$/, '');
+    return validated.join('+');
+}
+
+function stripVoiceBlend(voice) {
+    const first = String(voice || '').split('+')[0]?.trim() || '';
+    return first.replace(/\(.*\)$/, '');
+}
+
+function hashPick(pool, key) {
+    if (!pool.length) return '';
+    const h = createHash('sha256').update(String(key || '')).digest().readUInt32BE(0);
+    return pool[h % pool.length];
+}
+
+function pickFromCatalogPool(catalog, { feminine, masculine, british, deep, seedKey }) {
+    if (!Array.isArray(catalog) || catalog.length < 2) return '';
+    const kokoro = catalog.filter(v => KOKORO_VOICE_RE.test(v));
+    if (kokoro.length < 2) return '';
+    const filterBy = (prefixes) => kokoro.filter(v => prefixes.some(p => v.toLowerCase().startsWith(p)));
+    let pool = [];
+    if (feminine) {
+        pool = british ? filterBy(['bf_']) : filterBy(['af_']);
+        if (!pool.length) pool = filterBy(['af_', 'bf_', 'ef_', 'ff_', 'if_', 'jf_', 'pf_', 'zf_']);
+    } else if (masculine) {
+        if (deep && kokoro.includes('am_onyx') && !british) pool = ['am_onyx', 'am_adam', 'bm_lewis'].filter(v => kokoro.includes(v));
+        if (!pool.length) pool = british ? filterBy(['bm_']) : filterBy(['am_']);
+        if (!pool.length) pool = filterBy(['am_', 'bm_', 'em_', 'im_', 'jm_', 'pm_', 'zm_']);
+    } else {
+        pool = kokoro;
+    }
+    return hashPick(pool, seedKey);
+}
+
+export function chooseOpenAiVoice(request, defaultVoice, map = {}, { catalog = null, supportsBlend = false } = {}) {
+    const safeMapped = v => validateOpenAiVoiceExpr(v, { catalog: null, supportsBlend }) || '';
     const hint = request?.voiceHint || null;
+    if (hint?.ttsVoice) {
+        const explicit = validateOpenAiVoiceExpr(hint.ttsVoice, { catalog, supportsBlend });
+        if (explicit) return explicit;
+    }
+    const entries = Object.entries(map || {}).filter(([, v]) => Boolean(v));
     for (const directKey of [hint?.speaker, hint?.preset, hint?.subtype, hint?.archetype]) {
         const needle = String(directKey || '').trim().toLowerCase();
         if (!needle) continue;
         const exact = entries.find(([k]) => k.trim().toLowerCase() === needle);
-        if (exact) return String(exact[1]);
+        const picked = exact ? safeMapped(exact[1]) : '';
+        if (picked) return picked;
     }
     const inst = String(hint?.instruct || request?.instruct || '').toLowerCase();
-    for (const [k, v] of entries) if (inst.includes(k.toLowerCase())) return String(v);
-    const brit = /\b(?:british|english|scottish|irish|welsh)\b/.test(inst);
-    if (/\bfeminine\b/.test(inst)) return brit ? (map.britishFemale || 'shimmer') : (map.female || 'nova');
-    if (/\bmasculine\b/.test(inst)) {
-        if (/\b(?:low|baritone|elderly|middle-aged)\b/.test(inst)) return map.deepMale || 'onyx';
-        return brit ? (map.britishMale || 'fable') : (map.male || 'echo');
+    for (const [k, v] of entries) {
+        if (inst.includes(k.toLowerCase())) {
+            const picked = safeMapped(v);
+            if (picked) return picked;
+        }
     }
-    return defaultVoice || 'alloy';
+    const brit = /\b(?:british|scottish|irish|welsh|cockney|london|(?:northern|southern|posh|oxford|cambridge)\s+english)\b/.test(inst)
+        || /(?<!\b(?:american|australian|canadian|indian|zealand)\s)\benglish\s+(?:accent|reader|voice|gentleman|lady)\b/.test(inst);
+    const feminine = /\bfeminine\b/.test(inst);
+    const masculine = /\bmasculine\b/.test(inst);
+    const deep = /\b(?:low|baritone|elderly|middle-aged)\b/.test(inst);
+
+    if (hint?.autoVariety !== false && (hint?.speaker || hint?.seed !== undefined)) {
+        const pooled = pickFromCatalogPool(catalog, {
+            feminine,
+            masculine,
+            british: brit,
+            deep,
+            seedKey: `${hint.speaker || ''}:${hint.seed ?? ''}`,
+        });
+        if (pooled) return pooled;
+    }
+    const fromCatalog = (openAiId, preferred = [], prefixes = []) => {
+        if (!Array.isArray(catalog) || !catalog.length || catalog.includes(openAiId)) return openAiId;
+        for (const id of preferred) if (catalog.includes(id)) return id;
+        for (const pfx of prefixes) {
+            const hit = catalog.find(v => v.toLowerCase().startsWith(pfx));
+            if (hit) return hit;
+        }
+        return validateOpenAiVoiceExpr(defaultVoice, { catalog, supportsBlend }) || catalog[0] || openAiId;
+    };
+    if (feminine) {
+        const mapped = safeMapped(brit ? map.britishFemale : map.female);
+        return mapped || (brit
+            ? fromCatalog('shimmer', ['bf_emma'], ['bf_', 'af_'])
+            : fromCatalog('nova', ['af_heart'], ['af_', 'bf_']));
+    }
+    if (masculine) {
+        if (deep) {
+            const mapped = safeMapped(map.deepMale);
+            return mapped || fromCatalog(
+                'onyx',
+                brit ? ['bm_lewis', 'bm_george', 'am_onyx'] : ['am_onyx', 'bm_lewis', 'am_adam'],
+                brit ? ['bm_', 'am_'] : ['am_', 'bm_'],
+            );
+        }
+        const mapped = safeMapped(brit ? map.britishMale : map.male);
+        return mapped || (brit
+            ? fromCatalog('fable', ['bm_george', 'bm_lewis'], ['bm_', 'am_'])
+            : fromCatalog('echo', ['am_adam', 'am_onyx'], ['am_', 'bm_']));
+    }
+    return validateOpenAiVoiceExpr(defaultVoice, { catalog, supportsBlend })
+        || (Array.isArray(catalog) && catalog[0])
+        || safeMapped(defaultVoice)
+        || 'alloy';
+}
+
+async function readBoundedBuffer(res, maxBytes) {
+    const cl = Number(res.headers?.get?.('content-length') || 0);
+    if (cl > maxBytes) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new SpeechError('worker_audio');
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+                total += buf.length;
+                if (total > maxBytes) {
+                    await reader.cancel().catch(() => {});
+                    throw new SpeechError('worker_audio');
+                }
+                chunks.push(buf);
+            }
+            return Buffer.concat(chunks, total);
+        } catch (err) {
+            await reader.cancel().catch(() => {});
+            throw err;
+        } finally {
+            for (const c of chunks) c.fill(0);
+            try { reader.releaseLock(); } catch { /* already released */ }
+        }
+    }
+    const raw = Buffer.from(await res.arrayBuffer());
+    if (raw.length > maxBytes) {
+        raw.fill(0);
+        throw new SpeechError('worker_audio');
+    }
+    return raw;
 }
 
 function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voiceMap, fetchImpl = globalThis.fetch }) {
     let closed = false;
     let inFlight = 0;
+    let blendSupported = null; // null = infer from catalog/model; false = server rejected '+'
+    let voiceCache = { at: 0, voices: [] };
+    let voiceProbed = false;
     const active = new Set(); // { ctl, user, tryId, ctxKey }
     const idleNotifier = createIdleNotifier(() => !closed && inFlight === 0);
     const resolvedEndpoint = endpoint ?? (process.env.DEPART_TTS_ENDPOINT || '');
@@ -91,15 +254,76 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
     const resolvedVoiceMap = (voiceMap && typeof voiceMap === 'object' && !Array.isArray(voiceMap)) ? { ...voiceMap } : {};
     const resolveBase = () => parseLoopbackUrl(resolvedEndpoint);
     const isAvailable = () => !closed && Boolean(resolveBase());
-    const pause = () => { for (const entry of active) entry.ctl.abort(); active.clear(); };
+    const pause = () => { for (const entry of active) entry.ctl.abort(new SpeechError('voice_stopped')); };
     const cancelMatching = (filter = {}) => {
         for (const entry of [...active]) {
             if (matchesVoiceScope(entry, filter)) {
-                entry.ctl.abort();
-                active.delete(entry);
+                entry.ctl.abort(new SpeechError('voice_stopped'));
             }
         }
     };
+
+    function supportsBlendNow(voices = voiceCache.voices) {
+        if (blendSupported === false) return false;
+        if (Array.isArray(voices) && voices.filter(v => KOKORO_VOICE_RE.test(v)).length >= 2) return true;
+        return /kokoro/i.test(resolvedModel);
+    }
+
+    async function listVoices({ refresh = false, signal } = {}) {
+        const base = resolveBase();
+        if (!base || closed) return [];
+        if (!refresh && voiceCache.at && (Date.now() - voiceCache.at) < 60000) {
+            return voiceCache.voices;
+        }
+        try {
+            const sig = signal ? anySignal([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000);
+            const res = await fetchImpl(`${base}/v1/audio/voices`, {
+                method: 'GET',
+                headers: resolvedApiKey ? { Authorization: `Bearer ${resolvedApiKey}` } : {},
+                signal: sig,
+                redirect: 'error',
+            });
+            if (!res.ok) {
+                await res.body?.cancel?.().catch(() => {});
+                return voiceCache.voices;
+            }
+            const raw = await readBoundedBuffer(res, MAX_VOICE_LIST_BYTES);
+            const data = JSON.parse(raw.toString('utf8'));
+            raw.fill(0);
+            const rawList = Array.isArray(data?.voices) ? data.voices : (Array.isArray(data) ? data : []);
+            const clean = [...new Set(
+                rawList
+                    .map(v => (typeof v === 'string' ? v.trim() : String(v?.id || v?.name || '').trim()))
+                    .filter(v => SAFE_VOICE_ID_RE.test(v)),
+            )].slice(0, 256);
+            const changed = clean.length !== voiceCache.voices.length || clean.some((v, i) => v !== voiceCache.voices[i]);
+            voiceCache = { at: Date.now(), voices: clean };
+            if (refresh || changed) blendSupported = null;
+            return clean;
+        } catch {
+            return voiceCache.voices;
+        } finally {
+            voiceProbed = true;
+        }
+    }
+
+    async function callSpeechApi(base, { voice, text, instructions, speed }, signal) {
+        const payload = {
+            model: resolvedModel,
+            input: text,
+            voice,
+            response_format: 'wav',
+            ...(instructions ? { instructions } : {}),
+            ...(Number.isFinite(speed) && Math.abs(speed - 1.0) >= 0.01 ? { speed: Math.round(Math.min(1.35, Math.max(0.75, speed)) * 100) / 100 } : {}),
+        };
+        return fetchImpl(`${base}/v1/audio/speech`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(resolvedApiKey ? { Authorization: `Bearer ${resolvedApiKey}` } : {}) },
+            body: JSON.stringify(payload),
+            signal: anySignal([signal, AbortSignal.timeout(120000)]),
+            redirect: 'error',
+        });
+    }
 
     async function render(request, signal, piece) {
         signal?.throwIfAborted();
@@ -127,37 +351,55 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
         const onAbort = () => ctl.abort();
         signal?.addEventListener('abort', onAbort, { once: true });
         inFlight++;
+        let rawBuf = null;
         try {
-            const voice = chooseOpenAiVoice(request, resolvedDefaultVoice, resolvedVoiceMap);
-            const instructions = String(request?.voiceHint?.instruct || request?.instruct || '').trim().slice(0, 800);
-            const res = await fetchImpl(`${base}/v1/audio/speech`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...(resolvedApiKey ? { Authorization: `Bearer ${resolvedApiKey}` } : {}) },
-                body: JSON.stringify({
-                    model: resolvedModel,
-                    input: text,
-                    voice,
-                    response_format: 'wav',
-                    ...(instructions ? { instructions } : {}),
-                }),
-                signal: anySignal([ctl.signal, AbortSignal.timeout(120000)]),
-                redirect: 'error',
+            if (!voiceCache.at && !voiceProbed) await listVoices({ signal: ctl.signal });
+            const voice = chooseOpenAiVoice(request, resolvedDefaultVoice, resolvedVoiceMap, {
+                catalog: voiceCache.voices,
+                supportsBlend: supportsBlendNow(),
             });
+            const instructions = String(request?.voiceHint?.instruct || request?.instruct || '').trim().slice(0, 800);
+            const speed = Number(request?.voiceHint?.speed ?? request?.speed);
+            let res = await callSpeechApi(base, { voice, text, instructions, speed }, ctl.signal);
+            if (!res.ok && voice.includes('+') && (res.status === 400 || res.status === 422)) {
+                await res.body?.cancel?.().catch(() => {});
+                const ids = voice.split('+').map(p => p.trim().replace(/\(.*\)$/, ''));
+                if (!voiceCache.voices.length || ids.every(id => voiceCache.voices.includes(id))) {
+                    blendSupported = false;
+                }
+                const fallbackVoice = stripVoiceBlend(voice) || resolvedDefaultVoice;
+                res = await callSpeechApi(base, { voice: fallbackVoice, text, instructions, speed }, ctl.signal);
+            }
             if (!res.ok) {
-                await res.text?.().catch(() => '');
+                await res.body?.cancel?.().catch(() => {});
                 throw new SpeechError('worker_audio');
             }
-            const wav = normalizeAudioTo24kWav(Buffer.from(await res.arrayBuffer()));
-            if (piece && wav.length > 44 + 4800) {
-                const head = wav.subarray(44, wav.length - 2400);
-                const even = head.subarray(0, head.length - (head.length % 2));
-                if (even.length) piece(Buffer.from(even));
+            rawBuf = await readBoundedBuffer(res, MAX_TTS_RESPONSE_BYTES);
+            const wav = normalizeAudioTo24kWav(rawBuf);
+            try {
+                if (piece && wav.length > 44 + 4800) {
+                    const head = wav.subarray(44, wav.length - 2400);
+                    const even = head.subarray(0, head.length - (head.length % 2));
+                    if (even.length) {
+                        const copy = Buffer.from(even);
+                        try { piece(copy); } finally { copy.fill(0); }
+                    }
+                }
+                return wav;
+            } catch (err) {
+                wav.fill(0);
+                throw err;
             }
-            return wav;
         } catch (err) {
             if (signal?.aborted) throw signal.reason;
+            if (ctl.signal.aborted) {
+                const reason = ctl.signal.reason;
+                throw reason instanceof SpeechError ? reason : new SpeechError('voice_stopped');
+            }
+            if (err?.name === 'TimeoutError') throw new SpeechError('voice_timeout');
             throw err instanceof SpeechError ? err : new SpeechError('worker_audio');
         } finally {
+            rawBuf?.fill(0);
             inFlight = Math.max(0, inFlight - 1);
             active.delete(entry);
             signal?.removeEventListener('abort', onAbort);
@@ -167,7 +409,19 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
 
     return {
         directTts: true,
+        kind: 'openai-tts',
         render,
+        listVoices,
+        engineInfo: async ({ refresh = false, signal } = {}) => {
+            const voices = await listVoices({ refresh, signal });
+            return {
+                kind: 'openai-tts',
+                model: resolvedModel,
+                defaultVoice: resolvedDefaultVoice,
+                supportsBlend: supportsBlendNow(voices),
+                voices,
+            };
+        },
         prepareBase: () => undefined,
         warmRuntime: () => {},
         interruptWarmup: () => {},
@@ -183,6 +437,7 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
 export function createSpeechWorker(busy = () => false, {
     canPrime = () => false,
     onIdle: subscribeEngineIdle = null,
+    onNeedGpu = null,
     launch = spawn,
     available,
     root,
@@ -200,7 +455,10 @@ export function createSpeechWorker(busy = () => false, {
     const resolvedBackend = backend || process.env.DEPART_TTS_BACKEND || (endpoint || process.env.DEPART_TTS_ENDPOINT ? 'openai-tts' : 'mlx');
     if (resolvedBackend === 'none') {
         return {
+            kind: 'none',
             render: async () => { throw new SpeechError('voice_missing'); },
+            listVoices: async () => [],
+            engineInfo: async () => ({ kind: 'none', model: '', defaultVoice: '', supportsBlend: false, voices: [] }),
             prepareBase: () => undefined,
             warmRuntime: () => {},
             interruptWarmup: () => {},
@@ -229,7 +487,7 @@ export function createSpeechWorker(busy = () => false, {
     let nextJobId = 1;
     let closed = false;
     let serveSeq = 0;
-    const lastServedAt = new Map(); // user -> monotonic serveSeq (fair RR across 3+ users)
+    const lastServedAt = new Map();
     const queue = [];
     const idleNotifier = createIdleNotifier(() => !closed && !active && !draining && !queue.length && !busy());
 
@@ -314,7 +572,11 @@ export function createSpeechWorker(busy = () => false, {
                 }
                 let audio;
                 if (active.prepare && packet === 'ready') audio = true;
-                else try { audio = validateWav(Buffer.from(packet, 'base64'), active.limit); } catch { /* invalid */ }
+                else {
+                    const raw = Buffer.from(packet, 'base64');
+                    try { audio = validateWav(raw, active.limit); }
+                    catch { raw.fill(0); }
+                }
                 active.finish(audio, 'worker_audio');
             }
         });
@@ -346,7 +608,12 @@ export function createSpeechWorker(busy = () => false, {
         }
         if (busy()) {
             const now = Date.now();
-            const expired = queue.filter(item => item.prepare || (now - item.waitSince) >= 25000);
+            if (queue.some(item => !item.prepare) && onNeedGpu?.()) {
+                for (const item of queue) {
+                    if (!item.prepare) item.waitCapMs = Math.max(item.waitCapMs || 25000, 90000);
+                }
+            }
+            const expired = queue.filter(item => item.prepare || (now - item.waitSince) >= (item.waitCapMs || 25000));
             if (expired.length) {
                 for (const item of expired) item.finish(null, 'voice_busy', true);
                 if (!queue.length) {
@@ -356,14 +623,14 @@ export function createSpeechWorker(busy = () => false, {
                     return;
                 }
             }
-            let remaining = 25000;
+            let remaining = Infinity;
             for (const item of queue) {
-                const left = 25000 - (now - item.waitSince);
+                const cap = item.waitCapMs || 25000;
+                const left = cap - (now - item.waitSince);
                 if (left < remaining) remaining = left;
             }
-            remaining = Math.max(1, remaining);
+            remaining = Math.max(1, Number.isFinite(remaining) ? remaining : 25000);
             if (typeof subscribeEngineIdle === 'function') {
-                // Event-driven wake from engine.onIdle + single deadline timeout (zero 150ms polling).
                 unsubWait = subscribeEngineIdle(() => { if (!busy()) pump(); });
                 wait = setTimeout(pump, remaining);
                 wait.unref?.();
@@ -372,7 +639,6 @@ export function createSpeechWorker(busy = () => false, {
             }
             return;
         }
-        // Fair round-robin selection across 3+ concurrent users via per-user lastServedAt map.
         const pickIdx = pickNextIndex();
         active = queue.splice(pickIdx, 1)[0];
         if (active.user) lastServedAt.set(active.user, ++serveSeq);
@@ -380,6 +646,7 @@ export function createSpeechWorker(busy = () => false, {
         if (!child) start();
         child.standby = null;
         child.importOnly = false;
+        active.startTimer?.();
         child.stdin.write(active.body + '\n');
         active.body = '';
     }
@@ -418,10 +685,16 @@ export function createSpeechWorker(busy = () => false, {
                     audio: request.audio?.toString('base64'),
                     identity: request.identity?.toString('base64'),
                     design_anchor: request.design_anchor?.toString('base64'),
+                    design_audio: request.design_audio?.toString('base64'),
                 }),
-                limit: request.audio ? 4 * 1024 * 1024 : undefined,
+                limit: request.audio ? 4 * 1024 * 1024 : MAX_UPLOAD_WAV_BYTES,
+                startTimer() {
+                    if (timer) return;
+                    timer = setTimeout(() => abort('voice_timeout'), 120000);
+                },
                 finish(buffer, code = 'voice_stopped', skipPump = false) {
                     clearTimeout(timer);
+                    timer = null;
                     signal?.removeEventListener('abort', onSignalAbort);
                     if (active === item) active = null;
                     else if (queue.includes(item)) queue.splice(queue.indexOf(item), 1);
@@ -432,6 +705,7 @@ export function createSpeechWorker(busy = () => false, {
                     if (!skipPump) pump();
                 },
             };
+            let timer = null;
             function abort(reasonCode = 'voice_timeout') {
                 const isIntentionalStop = signal?.aborted || reasonCode === 'voice_stopped';
                 if (active === item) {
@@ -463,12 +737,10 @@ export function createSpeechWorker(busy = () => false, {
                         unload();
                     }
                 }
-                // Intentional cancel without signal abort uses 'voice_stopped', never 'voice_timeout'.
                 item.finish(null, isIntentionalStop ? 'voice_stopped' : reasonCode);
             }
             const onSignalAbort = () => abort('voice_stopped');
             item.cancel = (code = 'voice_stopped') => abort(code);
-            const timer = setTimeout(() => abort('voice_timeout'), 120000);
             signal?.addEventListener('abort', onSignalAbort, { once: true });
             queue.push(item);
             pump();
@@ -489,9 +761,6 @@ export function createSpeechWorker(busy = () => false, {
                 changed = true;
             }
         }
-        // Immediately unload worker for Try privacy (tryId / draining.tryId), explicit forceUnload,
-        // or full-user eviction ({ user } without ctxKey). Normal per-story context releases
-        // ({ user, ctxKey } without tryId) let cooperative draining finish without cold-killing MLX.
         if (draining && matches(draining)) {
             if (immediate || draining.tryId) {
                 unload();
@@ -514,8 +783,9 @@ export function createSpeechWorker(busy = () => false, {
     function pause() {
         clearBusyWait();
         unload();
-        for (const item of queue.splice(0)) item.finish(null, 'voice_stopped');
-        active?.finish(null, 'voice_stopped');
+        for (const item of queue.splice(0)) item.finish(null, 'voice_stopped', true);
+        active?.finish(null, 'voice_stopped', true);
+        idleNotifier.notify();
     }
 
     let priming;
@@ -557,7 +827,16 @@ export function createSpeechWorker(busy = () => false, {
         : undefined;
 
     return {
+        kind: 'mlx',
         render,
+        listVoices: async () => [],
+        engineInfo: async () => ({
+            kind: 'mlx',
+            model: 'Qwen3-TTS-1.7B',
+            defaultVoice: '',
+            supportsBlend: false,
+            voices: [],
+        }),
         prepareBase,
         warmRuntime,
         interruptWarmup,

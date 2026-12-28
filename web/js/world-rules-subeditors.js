@@ -6,6 +6,7 @@
  */
 import { html, raw, setHtml } from './html.js';
 import { STANDARD_EXPRESSION_PRESETS, orderExpressionSlots, parseMoodWords, compileMoodWordsPattern } from '../../shared/lib/pictures.js';
+import { STANDARD_DELIVERY_SLOTS, STANDARD_DELIVERY_SLOTS_BY_KEY, isSafeDeliverySlotKey } from '../../shared/lib/voice-traits.js';
 import {
     PERF_CUES, PERF_ROUTES, PAINTER_REGEX_LIMITS, slugify, clamp, isValidRegex, parseKnownMap,
     defaultSubtype, formatKnownMap, selectOptions, renderTraitGrid, readTraitGrid,
@@ -129,7 +130,7 @@ function syncFields(bodyRef, blocks, target, ctx, { lenient = false } = {}) {
 function renderList(spec, rows, ctx) {
     const del = (i, r) => (spec.canDelete && !spec.canDelete(r, i)
         ? ''
-        : html`<button type="button" class="dep-chip dep-chip-danger" ${raw(spec.delAttr)}="${i}"${spec.delTitle ? html` title="${spec.delTitle(r, i)}" aria-label="${spec.delTitle(r, i)}"` : ''}>&times;</button>`);
+        : html`<button type="button" class="dep-chip dep-chip-danger" ${raw(spec.delAttr)}="${i}" title="${spec.delTitle ? spec.delTitle(r, i) : 'Remove item'}" aria-label="${spec.delTitle ? spec.delTitle(r, i) : 'Remove item'}">&times;</button>`);
     const renderRow = (r, i) => {
         const extra = spec.rowExtraAttrs ? spec.rowExtraAttrs(r, i) : '';
         return spec.inline
@@ -328,6 +329,105 @@ function arrayList({ key, title, badge, help, addId, addLabel, rowAttr, delAttr,
     };
 }
 
+function moodWordList({
+    key, title, help, addId, addLabel, rowAttr, delAttr, attrPrefix,
+    presets, presetsByKey, itemNoun, maxWords, maxPatternLen,
+    makeCustomKey, isValidCustomKey = () => true, deleteWhenEmpty = true,
+    hasHint = false, layout,
+}) {
+    const formatWords = (w) => (Array.isArray(w) ? w.join(', ') : String(w || ''));
+    const getList = (target) => (Array.isArray(target[key]) ? target[key] : []);
+    const lookupPreset = (k) => (presetsByKey instanceof Map ? presetsByKey.get(k) : (Object.hasOwn(presetsByKey, k) ? presetsByKey[k] : null));
+    const hasPreset = (k) => Boolean(lookupPreset(k));
+
+    return {
+        key, title, hideCount: true, help, addId, addLabel, rowAttr, delAttr,
+        rowExtraAttrs: r => html` data-${raw(attrPrefix)}-key="${r.key || ''}" data-${raw(attrPrefix)}-preset="${r.isPreset ? '1' : '0'}"`,
+        readExtra: el => ({
+            key: el.getAttribute?.(`data-${attrPrefix}-key`) || '',
+            isPreset: el.getAttribute?.(`data-${attrPrefix}-preset`) === '1',
+        }),
+        canDelete: r => !r.isPreset || Boolean(String(r.words || '').trim() || (hasHint && String(r.instructHint || '').trim())),
+        delTitle: r => (r.isPreset ? `Clear extra words for ${r.label}` : `Remove ${r.label || `custom ${itemNoun}`}`),
+        layout,
+        rows: (_ctx, target) => {
+            const saved = getList(target);
+            const savedByKey = new Map(saved.filter(x => x && typeof x.key === 'string').map(x => [x.key, x]));
+            const presetRows = presets.map(pr => ({
+                key: pr.key, label: pr.label, words: formatWords(savedByKey.get(pr.key)?.words),
+                ...(hasHint ? { instructHint: savedByKey.get(pr.key)?.instructHint || '' } : {}),
+                isPreset: true,
+            }));
+            const customRows = saved.filter(item => item && !hasPreset(item.key)).map(item => ({
+                key: item.key || '', label: item.label || '', words: formatWords(item.words),
+                ...(hasHint ? { instructHint: item.instructHint || '' } : {}),
+                isPreset: false,
+            }));
+            return [...presetRows, ...customRows];
+        },
+        add: (ctx, target) => {
+            const list = (target[key] ||= []);
+            if (list.length >= 16) { ctx.toast(`You can add up to 16 ${itemNoun} entries.`, 'info'); return; }
+            list.push({ key: '', label: '', words: [], ...(hasHint ? { instructHint: '' } : {}) });
+        },
+        onDeleteRow: (rows, idx) => (rows[idx]?.isPreset
+            ? rows.map((r, i) => (i === idx ? { ...r, words: '', ...(hasHint ? { instructHint: '' } : {}) } : r))
+            : rows.filter((_, i) => i !== idx)),
+        del: (_ctx, i, rows, target) => {
+            const row = rows?.[i];
+            if (!row || !Array.isArray(target[key])) return;
+            target[key] = target[key].filter(item => item?.key !== row.key);
+            if (deleteWhenEmpty && !target[key].length) delete target[key];
+        },
+        sync: (ctx, rows, target, { reason = 'submit', lenient = false } = {}) => {
+            const out = [];
+            const seen = new Set();
+            for (const r of rows) {
+                const preset = r.isPreset ? lookupPreset(r.key) : null;
+                const rawWords = String(r.words || '').trim();
+                const hintObj = hasHint && String(r.instructHint || '').trim() ? { instructHint: String(r.instructHint).trim().slice(0, 300) } : {};
+                if (preset) {
+                    if (!rawWords && !hintObj.instructHint) continue;
+                    const words = rawWords ? parseMoodWords(rawWords, { maxWords, maxWordLen: 40 }) : [];
+                    if (lenient) { out.push({ key: preset.key, label: preset.label, words: words.length ? words : (rawWords ? [rawWords] : []), ...hintObj }); continue; }
+                    if (rawWords && !words.length) { ctx.toast(`Enter valid words (2+ letters or digits) for "${preset.label}".`, 'info'); return false; }
+                    let matchPattern = '';
+                    if (words.length) {
+                        matchPattern = compileMoodWordsPattern(words, { maxLen: maxPatternLen });
+                        if (!matchPattern || !isValidRegex(matchPattern, { maxLen: maxPatternLen, flags: 'i' })) { ctx.toast(`Could not compile ${itemNoun} words for "${preset.label}".`, 'error'); return false; }
+                    }
+                    seen.add(preset.key);
+                    out.push({ key: preset.key, label: preset.label, words, ...(matchPattern ? { matchPattern } : {}), ...hintObj });
+                    continue;
+                }
+                const label = String(r.label || '').trim().slice(0, 48);
+                const words = parseMoodWords(rawWords, { maxWords, maxWordLen: 40 });
+                if (lenient) {
+                    out.push({ key: r.key || (label ? makeCustomKey(label) : ''), label, words: words.length ? words : (rawWords ? [rawWords] : []), ...hintObj });
+                    continue;
+                }
+                if (!label && !rawWords && !hintObj.instructHint) {
+                    if (reason === 'add') { ctx.toast(`Fill in or remove the blank ${itemNoun} before adding another.`, 'info'); return false; }
+                    continue;
+                }
+                if (!label) { ctx.toast(`Enter a name for each custom ${itemNoun}.`, 'info'); return false; }
+                if (!words.length) { ctx.toast(`Enter at least one trigger word (2+ letters or digits) for "${label}".`, 'info'); return false; }
+                const customKey = makeCustomKey(label);
+                if (!isValidCustomKey(customKey) || hasPreset(customKey) || seen.has(customKey)) {
+                    ctx.toast(`"${label}" already exists or uses a reserved key.`, 'error');
+                    return false;
+                }
+                const matchPattern = compileMoodWordsPattern(words, { maxLen: maxPatternLen });
+                if (!matchPattern || !isValidRegex(matchPattern, { maxLen: maxPatternLen, flags: 'i' })) { ctx.toast(`Could not compile ${itemNoun} words for "${label}".`, 'error'); return false; }
+                seen.add(customKey);
+                out.push({ key: customKey, label, words, matchPattern, ...hintObj });
+            }
+            if (out.length > 16) out.length = 16;
+            if (out.length || !deleteWhenEmpty) target[key] = out; else delete target[key];
+        },
+    };
+}
+
 const SCHEMAS = {
     archetype: {
         target: ctx => ctx.draft.voiceArchetypes?.archetypes?.[ctx.getView().archIdx],
@@ -350,12 +450,12 @@ const SCHEMAS = {
                 ${subs.map((s, j) => {
                     const key = `${v.archIdx}:${j}`, vtl = Array.isArray(s.vtlShift) ? `${s.vtlShift[0]}–${s.vtlShift[1]}` : '1.0';
                     const filters = [s.match?.age?.join('/'), s.match?.gender?.join('/'), s.match?.cuePattern ? 'cue' : ''].filter(Boolean).join(' · ') || 'fallback';
-                    return html`<div class="dep-card dep-card-compact dep-mt-sm"><div class="dep-card-row">
-                        <div class="dep-minw-0"><strong>${s.id}</strong><div class="dep-muted">${filters} · ${s.accent} · VTL ${vtl}</div></div>
+                    return html`<div class="dep-card dep-card-compact dep-mt-sm"><div class="dep-card-row dep-nowrap">
+                        <div class="dep-minw-0"><strong class="dep-truncate" style="display:block;">${s.id}</strong><div class="dep-muted dep-truncate">${filters} · ${s.accent} · VTL ${vtl}</div></div>
                         <div class="dep-row dep-no-shrink">
                             <button type="button" class="dep-chip" data-wr-aud-sub="${j}">${aud === key ? 'Stop' : 'Audition'}</button>
                             <button type="button" class="dep-chip dep-chip-accent" data-wr-edit-sub="${j}">Edit</button>
-                            ${subs.length > 1 && html`<button type="button" class="dep-chip dep-chip-danger" data-wr-del-sub="${j}">&times;</button>`}
+                            ${subs.length > 1 && html`<button type="button" class="dep-chip dep-chip-danger" data-wr-del-sub="${j}" aria-label="Remove subtype" title="Remove subtype">&times;</button>`}
                         </div>
                     </div></div>`;
                 })}
@@ -447,11 +547,25 @@ const SCHEMAS = {
         backId: 'btnWrBackTone',
         fields: [{
             id: 'wrToneRoles', kind: 'textarea', mono: 1, rows: 3, trim: false,
-            labelHtml: 'Preset-to-character roles (one per line: <code>PresetID = Name</code>)', ph: 'Hero = Aragorn\nGuide = Gandalf',
+            labelHtml: 'Preset-to-character roles (one per line: <code>PresetID = Name</code>)', ph: 'Hero = Captain Elena\nGuide = Archivist Sol',
             get: d => Object.entries(d.voiceTone?.presetRoles || {}).map(([k, v]) => `${k} = ${v}`).join('\n'),
             set: (d, v) => { d.voiceTone = { ...(d.voiceTone || {}), presetRoles: parseKvLines(v) }; },
         }],
         lists: [
+            moodWordList({
+                key: 'voiceDeliveries', title: 'Delivery Mood Words',
+                help: 'World-wide trigger words next to dialogue that switch expressive delivery (whisper, tender, playful, angry, shy, excited) without needing extra AI calls.',
+                addId: 'btnWrAddVoiceDeliv', addLabel: '+ Add delivery mood', rowAttr: 'data-wr-vdeliv-row', delAttr: 'data-wr-del-vdeliv',
+                attrPrefix: 'vdeliv', presets: STANDARD_DELIVERY_SLOTS, presetsByKey: STANDARD_DELIVERY_SLOTS_BY_KEY,
+                itemNoun: 'delivery mood', maxWords: 16, maxPatternLen: 800, deleteWhenEmpty: false, hasHint: true,
+                makeCustomKey: label => slugify(label, 'mood').slice(0, 28),
+                isValidCustomKey: isSafeDeliverySlotKey,
+                layout: [
+                    { grid: '1-auto', row: [{ f: 'label', label: 'Delivery mood', readonly: r => !!r?.isPreset, ph: 'e.g. Sarcastic' }] },
+                    { f: 'words', label: 'Trigger words (comma-separated)', ph: r => (r?.isPreset ? `built-in: ${(STANDARD_DELIVERY_SLOTS_BY_KEY[r.key]?.defaultMoodWords || []).slice(0, 5).join(', ')}…` : 'e.g. deadpan, dryly, sarcastic') },
+                    { f: 'instructHint', label: 'Optional style direction', ph: r => (r?.isPreset ? (STANDARD_DELIVERY_SLOTS_BY_KEY[r.key]?.instructHint || '') : 'e.g. dry deadpan sarcasm, flat cadence') },
+                ],
+            }),
             {
                 key: 'dirs', title: 'Custom Mood Directors', help: 'Custom prompt and extra moods for specific speakers.',
                 addId: 'btnWrAddDir', addLabel: '+ Add director', rowAttr: 'data-wr-dir-row', delAttr: 'data-wr-del-dir',
@@ -562,132 +676,18 @@ const SCHEMAS = {
             ] },
         ],
         lists: [
-            {
-                key: 'moodWords',
-                title: 'Mood words',
-                hideCount: true,
+            moodWordList({
+                key: 'moodWords', title: 'Mood words',
                 help: 'Words in the scene that switch a character’s expression portrait. Built-in words always work. <a class="dep-inline-link" href="/guide#mood-words" target="_blank" rel="noopener">Learn more</a>',
-                addId: 'btnWrAddMood',
-                addLabel: '+ Add mood',
-                rowAttr: 'data-wr-mood-row',
-                delAttr: 'data-wr-del-mood',
-                rowExtraAttrs: r => html` data-mood-key="${r.key || ''}" data-mood-preset="${r.isPreset ? '1' : '0'}"`,
-                readExtra: el => ({
-                    key: el.getAttribute?.('data-mood-key') || '',
-                    isPreset: el.getAttribute?.('data-mood-preset') === '1',
-                }),
-                canDelete: r => !r.isPreset || Boolean(String(r.words || '').trim()),
-                delTitle: r => (r.isPreset ? `Clear extra words for ${r.label}` : `Remove ${r.label || 'custom mood'}`),
+                addId: 'btnWrAddMood', addLabel: '+ Add mood', rowAttr: 'data-wr-mood-row', delAttr: 'data-wr-del-mood',
+                attrPrefix: 'mood', presets: ORDERED_MOOD_PRESETS, presetsByKey: MOOD_PRESET_BY_KEY,
+                itemNoun: 'mood', maxWords: 24, maxPatternLen: PAINTER_REGEX_LIMITS.poseMatchPattern,
+                makeCustomKey: label => `ref_${slugify(label, 'mood').slice(0, 40)}`,
                 layout: [
                     { grid: '1-auto', row: [{ f: 'label', label: 'Mood', readonly: r => !!r?.isPreset, ph: 'e.g. Sulky' }] },
                     { f: 'words', label: 'Words that trigger it', ph: r => (r?.isPreset ? (MOOD_PRESET_HINTS[r.key] || 'extra words, comma-separated') : 'e.g. pout, sulk, huff') },
                 ],
-                rows: (_ctx, p) => {
-                    const saved = Array.isArray(p.moodWords) ? p.moodWords : [];
-                    const formatWords = (w) => (Array.isArray(w) ? w.join(', ') : String(w || ''));
-                    const savedByKey = new Map(saved.filter(x => x && typeof x.key === 'string').map(x => [x.key, x]));
-                    const presetRows = ORDERED_MOOD_PRESETS.map(pr => ({
-                        key: pr.key,
-                        label: pr.label,
-                        words: formatWords(savedByKey.get(pr.key)?.words),
-                        isPreset: true,
-                    }));
-                    const customRows = saved
-                        .filter(item => item && !MOOD_PRESET_BY_KEY.has(item.key))
-                        .map(item => ({
-                            key: item.key || '',
-                            label: item.label || '',
-                            words: formatWords(item.words),
-                            isPreset: false,
-                        }));
-                    return [...presetRows, ...customRows];
-                },
-                add: (ctx, p) => {
-                    const list = (p.moodWords ||= []);
-                    if (list.length >= 16) {
-                        ctx.toast('You can add up to 16 mood word entries.', 'info');
-                        return;
-                    }
-                    list.push({ key: '', label: '', words: [] });
-                },
-                onDeleteRow: (rows, idx) => (rows[idx]?.isPreset
-                    ? rows.map((r, i) => (i === idx ? { ...r, words: '' } : r))
-                    : rows.filter((_, i) => i !== idx)),
-                del: (_ctx, i, rows, p) => {
-                    const row = rows?.[i];
-                    if (!row || !Array.isArray(p.moodWords)) return;
-                    p.moodWords = p.moodWords.filter(item => item?.key !== row.key);
-                    if (!p.moodWords.length) delete p.moodWords;
-                },
-                sync: (ctx, rows, p, { reason = 'submit', lenient = false } = {}) => {
-                    const out = [];
-                    const seen = new Set();
-                    for (const r of rows) {
-                        const preset = r.isPreset ? MOOD_PRESET_BY_KEY.get(r.key) : null;
-                        const rawWords = String(r.words || '').trim();
-                        if (preset) {
-                            if (!rawWords) continue;
-                            const words = parseMoodWords(rawWords, { maxWords: 24, maxWordLen: 40 });
-                            if (lenient) {
-                                out.push({ key: preset.key, label: preset.label, words: words.length ? words : [rawWords] });
-                                continue;
-                            }
-                            if (!words.length) {
-                                ctx.toast(`Enter valid words (2+ letters or digits) for "${preset.label}".`, 'info');
-                                return false;
-                            }
-                            const matchPattern = compileMoodWordsPattern(words, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern });
-                            if (!matchPattern || !isValidRegex(matchPattern, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern, flags: 'i' })) {
-                                ctx.toast(`Could not compile mood words for "${preset.label}".`, 'error');
-                                return false;
-                            }
-                            seen.add(preset.key);
-                            out.push({ key: preset.key, label: preset.label, words, matchPattern });
-                            continue;
-                        }
-                        const label = String(r.label || '').trim().slice(0, 48);
-                        const words = parseMoodWords(rawWords, { maxWords: 24, maxWordLen: 40 });
-                        if (lenient) {
-                            out.push({
-                                key: r.key || (label ? `ref_${slugify(label, 'mood').slice(0, 40)}` : ''),
-                                label,
-                                words: words.length ? words : (rawWords ? [rawWords] : []),
-                            });
-                            continue;
-                        }
-                        if (!label && !rawWords) {
-                            if (reason === 'add') {
-                                ctx.toast('Fill in or remove the blank mood before adding another.', 'info');
-                                return false;
-                            }
-                            continue;
-                        }
-                        if (!label) {
-                            ctx.toast('Enter a mood name for each custom mood.', 'info');
-                            return false;
-                        }
-                        if (!words.length) {
-                            ctx.toast(`Enter at least one trigger word (2+ letters or digits) for "${label}".`, 'info');
-                            return false;
-                        }
-                        const slug = slugify(label, 'mood').slice(0, 40);
-                        const key = `ref_${slug}`;
-                        if (MOOD_PRESET_BY_KEY.has(key) || seen.has(key)) {
-                            ctx.toast(`Mood "${label}" already exists — add words to that row instead.`, 'error');
-                            return false;
-                        }
-                        const matchPattern = compileMoodWordsPattern(words, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern });
-                        if (!matchPattern || !isValidRegex(matchPattern, { maxLen: PAINTER_REGEX_LIMITS.poseMatchPattern, flags: 'i' })) {
-                            ctx.toast(`Could not compile mood words for "${label}".`, 'error');
-                            return false;
-                        }
-                        seen.add(key);
-                        out.push({ key, label, words, matchPattern });
-                    }
-                    if (out.length > 16) out.length = 16;
-                    if (out.length) p.moodWords = out; else delete p.moodWords;
-                },
-            },
+            }),
             arrayList({
                 key: 'detailTriggers', title: 'Visual Detail Triggers', help: 'When scene text matches a regex, inject a visual detail hint into the image prompt.',
                 addId: 'btnWrAddTrig', addLabel: '+ Add trigger', rowAttr: 'data-wr-trig-row', delAttr: 'data-wr-del-trig',

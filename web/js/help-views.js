@@ -5,47 +5,12 @@
 import { LOCAL_LLM_PRESETS, recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
 import { REMOTE_PROVIDER_LIST, getRemoteProvider } from '../../shared/lib/remote-providers.js';
 import { parseLoopbackUrl } from '../../shared/lib/loopback.js';
+import { describeVoiceOption } from '../../shared/lib/voice-traits.js';
 import { html } from './html.js';
 
+export { describeVoiceOption };
+
 const VOICE_PREVIEW_QUOTE = 'The brass lantern swings gently in the evening mist as a new story begins.';
-
-const VOICE_CATALOG = Object.freeze({
-    af_heart: { label: 'Heart — Warm, expressive American female (Recommended)', tone: 'Warm, natural storytelling voice with gentle emotional range.' },
-    af_bella: { label: 'Bella — Soft, gentle American female', tone: 'Calm, intimate voice suited for atmospheric or quiet scenes.' },
-    af_sky: { label: 'Sky — Bright, lively American female', tone: 'Crisp, upbeat pacing that keeps dialogue feeling energetic.' },
-    af_nova: { label: 'Nova — Clear, balanced American female', tone: 'Clean, neutral delivery with steady clarity.' },
-    am_adam: { label: 'Adam — Deep, grounded American male', tone: 'Rich, steady narrator voice great for fantasy, noir, and drama.' },
-    am_michael: { label: 'Michael — Calm, steady American male', tone: 'Relaxed, conversational narrator tone.' },
-    am_onyx: { label: 'Onyx — Rich, resonant bass male', tone: 'Low, dramatic voice suited for darker or epic stories.' },
-    bf_emma: { label: 'Emma — Crisp, storybook British female', tone: 'Classic British narration with clear articulation.' },
-    bm_george: { label: 'George — Classic, warm British male', tone: 'Fireside British storyteller tone.' },
-    alloy: { label: 'Alloy — Neutral, balanced narrator', tone: 'Even, versatile narrator voice.' },
-    nova: { label: 'Nova — Warm, lively female', tone: 'Friendly, expressive female narrator.' },
-    shimmer: { label: 'Shimmer — Soft, gentle female', tone: 'Light, calm narrator delivery.' },
-    echo: { label: 'Echo — Smooth, calm male', tone: 'Measured, easygoing male narrator.' },
-    fable: { label: 'Fable — Expressive British storyteller', tone: 'Theatrical British voice well suited for interactive fiction.' },
-    onyx: { label: 'Onyx — Deep, authoritative male', tone: 'Low, cinematic male narrator.' },
-});
-
-const KOKORO_PREFIX_DESC = Object.freeze({
-    af: 'American female', am: 'American male', bf: 'British female', bm: 'British male',
-    ef: 'Spanish female', em: 'Spanish male', ff: 'French female', hf: 'Hindi female',
-    hm: 'Hindi male', if: 'Italian female', im: 'Italian male', jf: 'Japanese female',
-    jm: 'Japanese male', pf: 'Portuguese female', pm: 'Portuguese male', zf: 'Mandarin female', zm: 'Mandarin male',
-});
-
-export function describeVoiceOption(id) {
-    const clean = String(id || '').trim();
-    if (!clean) return { label: 'Default voice', tone: '' };
-    if (VOICE_CATALOG[clean]) return VOICE_CATALOG[clean];
-    const m = /^([a-z]{2})_([a-z0-9-]+)$/i.exec(clean);
-    if (m) {
-        const group = KOKORO_PREFIX_DESC[m[1].toLowerCase()];
-        const name = m[2].charAt(0).toUpperCase() + m[2].slice(1);
-        if (group) return { label: `${name} — ${group} (${clean})`, tone: `${group} narrator voice.` };
-    }
-    return { label: clean, tone: 'Custom server voice.' };
-}
 
 export function isAppleSilicon(hw) {
     return hw?.platform === 'darwin' && hw?.arch !== 'x64';
@@ -297,7 +262,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
                     <select id="hsApiRemoteTries" class="dep-select">
                         <option value="auto" ${apiDraft.remoteTries === 'auto' ? 'selected' : ''}>${storyMode === 'hybrid' ? 'Keep Tries local only (Recommended)' : 'Allow Tries with external API warning'}</option>
                         <option value="allow" ${apiDraft.remoteTries === 'allow' ? 'selected' : ''}>Allow Tries on remote API (with warning)</option>
-                        <option value="block" ${apiDraft.remoteTries === 'block' ? 'selected' : ''}>${storyMode === 'hybrid' ? 'Keep Tries local only' : 'Block Tries while using remote API'}</option>
+                        <option value="block" ${apiDraft.remoteTries === 'block' ? 'selected' : ''}>${storyMode === 'hybrid' ? 'Never allow remote Tries (strict block)' : 'Block Tries while using remote API'}</option>
                     </select>
                 </div>
             </div>
@@ -539,7 +504,7 @@ export function renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg, 
                     <select id="hsTtsVoicePick" class="dep-select" aria-label="Choose a default narrator voice">
                         ${voiceOptions.map(v => html`<option value="${v}" ${v === voiceDraft.defaultVoice ? 'selected' : ''}>${describeVoiceOption(v).label}</option>`)}
                     </select>
-                    <button type="button" class="dep-btn dep-btn-sm" data-act="preview-voice" ${navBusy || previewLoading ? 'disabled' : ''}>${previewingVoice ? '■ Stop sample' : (previewLoading ? 'Loading…' : '▶ Hear sample')}</button>
+                    <button type="button" class="dep-btn dep-btn-sm" data-act="preview-voice" ${navBusy || previewLoading ? 'disabled' : ''}>${previewingVoice ? 'Stop sample' : (previewLoading ? 'Loading...' : 'Hear sample')}</button>
                 </div>
                 <div class="dep-muted dep-text-xs">${selectedVoiceInfo.tone} <em>Sample: “${VOICE_PREVIEW_QUOTE}”</em></div>
             </div>

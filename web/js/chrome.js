@@ -21,7 +21,7 @@ export function collectShellElements() {
         moreMenu: $('moreMenu'), menuParentBtn: $('menuParentBtn'), menuDeleteForkBtn: $('menuDeleteForkBtn'),
         menuAccountBadge: $('menuAccountBadge'), menuGateBtn: $('menuGateBtn'), menuSignOutBtn: $('menuSignOutBtn'),
         toolsSheet: $('toolsSheet'), sceneSheet: $('sceneSheet'), librarySheet: $('librarySheet'),
-        modalBackdrop: $('modalBackdrop'), gateCover: $('gateCover'),
+        libraryBackdrop: $('libraryBackdrop'), modalBackdrop: $('modalBackdrop'), gateCover: $('gateCover'),
         composerEls: {
             restingBar: $('restingBar'), composer: $('composer'), btnTakeTurn: $('btnTakeTurn'),
             btnContinue: $('btnContinue'), retryGroup: $('retryGroup'), btnRetry: $('btnRetry'),
@@ -88,6 +88,7 @@ export function createChromeController({
         els.toolsSheet.hidden = !ui.toolsOpen;
         els.sceneSheet.hidden = !ui.sceneOpen;
         els.librarySheet.hidden = !ui.libraryOpen;
+        if (els.libraryBackdrop) els.libraryBackdrop.hidden = !ui.libraryOpen;
         els.btnScene?.classList.toggle('is-active', !!ui.sceneOpen);
         els.btnTools?.classList.toggle('is-active', !!ui.toolsOpen);
     }
@@ -270,16 +271,20 @@ export function createChromeController({
         const apiReady = Boolean(routing?.apiEnabled && routing.model);
         const noModel = !!(st.models.checked && !apiReady && !st.models.list?.length && !st.models.current && !st.models.loadedName);
         if (el) {
-            el.hidden = isMember || !noModel;
+            el.hidden = !noModel;
+            el.closest?.('#emptyState')?.classList?.toggle?.('is-unconfigured', Boolean(noModel));
             if (!el.hidden) {
                 const msgSpan = el.querySelector('span');
                 const setupBtn = $('btnEmptySetup');
-                if (routing?.apiEnabled && !routing.model) {
-                    if (msgSpan) msgSpan.textContent = 'Remote API enabled — select a model to start playing.';
-                    if (setupBtn) setupBtn.textContent = 'Configure Remote API';
+                if (isMember) {
+                    if (msgSpan) msgSpan.textContent = 'No AI connected yet. Ask the host to finish setup.';
+                    if (setupBtn) setupBtn.hidden = true;
+                } else if (routing?.apiEnabled && !routing.model) {
+                    if (msgSpan) msgSpan.textContent = 'Remote API enabled - select a model to start playing.';
+                    if (setupBtn) { setupBtn.hidden = false; setupBtn.textContent = 'Configure Remote API'; }
                 } else {
-                    if (msgSpan) msgSpan.textContent = 'No local AI backend connected yet.';
-                    if (setupBtn) setupBtn.textContent = 'Setup Local AI';
+                    if (msgSpan) msgSpan.textContent = 'No AI connected yet - connect a local model or external API to play.';
+                    if (setupBtn) { setupBtn.hidden = false; setupBtn.textContent = 'Connect an AI'; }
                 }
             }
         }
@@ -395,6 +400,7 @@ export function createChromeController({
         $('btnLibPacks')?.addEventListener('click', openWorldPacks);
         $('btnLibImport').addEventListener('click', () => { store.state.ui.libraryView = 'import'; library.render(); });
         $('btnCloseLibrary').addEventListener('click', () => library.close());
+        els.libraryBackdrop?.addEventListener('click', () => library.close());
         $('btnReadAloud').addEventListener('click', () => voices.readLast());
         els.btnScene?.addEventListener('click', toggleScenePanel);
         $('btnCloseScene')?.addEventListener('click', () => { sceneDrawer.close(); renderHeader(); });
@@ -470,6 +476,11 @@ export function createChromeController({
                     });
                 }
             } else if (action === 'scene') { sceneDrawer.open(); renderHeader(); }
+            else if (action === 'appearance') {
+                tools.open('ai');
+                renderHeader();
+                document.getElementById('displayAppearanceCard')?.scrollIntoView?.({ block: 'start' });
+            }
             else if (action === 'listen') voices.readLast();
             else if (action === 'find') { composer.closePopover?.(); extras.openStoryFinder($('btnMore')); }
             else if (action === 'share') extras.openShareModal();

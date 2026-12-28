@@ -53,6 +53,7 @@ if (!e2eOnly) {
         'multi_account_auth_test.mjs',
         'server_world_rules_test.mjs',
         'server_voice_test.mjs',
+        'audio_tuning_test.mjs',
         'web_core_test.mjs',
         'web_studios_test.mjs',
     ].map(f => path.join(TESTS, f));

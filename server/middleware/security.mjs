@@ -53,6 +53,8 @@ export function installSecurityMiddleware(app, {
     relayPrefix = '/api/relay',
 }) {
     const jsonTight = express.json({ limit: '64kb', inflate: false });
+    const jsonVoice = express.json({ limit: '256kb', inflate: false });
+    const jsonVoiceUpload = express.json({ limit: '1600kb', inflate: false });
     const jsonMedium = express.json({ limit: '1mb', inflate: true });
     const jsonMemory = express.json({ limit: '16mb', inflate: true });
     const jsonDefault = express.json({ limit: '50mb', inflate: true });
@@ -121,7 +123,7 @@ export function installSecurityMiddleware(app, {
         }
         // Block browser cross-site GET/HEAD subresource probing against all /api/* endpoints.
         const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-        if (secFetchSite === 'cross-site' && (req.path || '').startsWith('/api/')) {
+        if (secFetchSite === 'cross-site' && String(req.path || '').toLowerCase().startsWith('/api/')) {
             return res.status(403).json({ error: 'Cross-site API request blocked' });
         }
 
@@ -249,6 +251,8 @@ export function installSecurityMiddleware(app, {
         { match: (p) => p === '/api/setup' || p.startsWith('/api/setup/'), guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === '/api/update' || p.startsWith('/api/update/'), guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === `${lowerRelayPrefix}/routing` || p === `${lowerRelayPrefix}/remote-models`, guard: requireAdmin, parser: jsonTight },
+        { match: (p) => p === `${lowerRelayPrefix}/voices/upload`, guard: null, parser: jsonVoiceUpload },
+        { match: (p) => p === `${lowerRelayPrefix}/voices`, guard: null, parser: jsonVoice },
         { match: (p) => p === '/api/settings/save' || p === '/api/depart/world-rules/packs', guard: null, parser: jsonMedium },
         { match: (p) => p === '/api/images/upload', guard: null, parser: jsonMemory },
         { match: (p) => p === `${lowerRelayPrefix}/memory` || p.startsWith(`${lowerRelayPrefix}/memory/`), guard: null, parser: jsonMemory },

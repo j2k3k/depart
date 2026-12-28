@@ -21,7 +21,7 @@ const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'upgrade', '
 const PROXY_BODY_IDLE_MS = 30_000;
 
 export function createGateProxy({ upstreamPort, getProxySecret, streams }) {
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 96 });
 
     function proxy(req, res, { session = null, account = null, fresh = false, forwardPath = '', decodedPath = '' } = {}) {
         const targetPath = forwardPath || String(req.url || '/');

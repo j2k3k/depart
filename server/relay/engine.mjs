@@ -34,8 +34,8 @@ function isForegroundTier(tier) {
 /**
  * Creates the single unified GPU scheduler shared by `front-door.mjs` and `engine.mjs`.
  */
-function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isExclusiveBusy = () => false }) {
-    const door = { holding: false, active: 0, cache: new Map(), listening: false };
+function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isExclusiveBusy = () => false, onWaiterQueued = null }) {
+    const door = { holding: false, warmStandby: false, active: 0, cache: new Map(), listening: false };
     const llmWaiters = [];          // { user, tier, rank, enqueuedSeq, settled, admit, cancel }
     const lastServedAt = new Map(); // user -> monotonic serveSeq (fair RR for N>=3 users)
     const holdReleaseWaiters = new Set(); // abortable lightweight waiters for kcppPost / discard scrub
@@ -60,6 +60,13 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
             if (!w.settled && isForegroundTier(w.tier)) return true;
         }
         return false;
+    }
+
+    function hasAnyWaiters() {
+        for (const w of llmWaiters) {
+            if (!w.settled) return true;
+        }
+        return holdReleaseWaiters.size > 0;
     }
 
     function notifyActiveIdle() {
@@ -247,6 +254,7 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
             }
             signal?.addEventListener('abort', onAbort, { once: true });
             llmWaiters.push(entry);
+            try { onWaiterQueued?.({ kind: 'llm', tier: normTier }); } catch { /* ignore */ }
         });
     }
 
@@ -269,6 +277,7 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
             timer.unref?.();
             signal?.addEventListener('abort', onAbort, { once: true });
             holdReleaseWaiters.add(waiter);
+            try { onWaiterQueued?.({ kind: 'hold' }); } catch { /* ignore */ }
             if (!door.holding) finish(true);
         });
     }
@@ -392,6 +401,7 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
         hasPendingYieldTurn: () => mustServeFgBeforeExclusive,
         hasSlotHolder: () => !!llmSlotHolder,
         hasForegroundWaiters,
+        hasAnyWaiters,
         waitingCount: () => {
             pruneSettled();
             return llmWaiters.length;
@@ -443,12 +453,22 @@ export function createEngine(o) {
     let running = false;
     let pumpPromise = null;
     let front = null;
+    let warmStandby = null;
+    let warmReleaseRequested = false;
+
+    function wakeWarmStandby({ release = false } = {}) {
+        if (!warmStandby) return false;
+        if (release) warmReleaseRequested = true;
+        warmStandby.wake?.();
+        return true;
+    }
 
     const scheduler = createGpuScheduler({
         timing: T,
         isClosing,
         isBlocked: () => !!(front?.isBlocked?.()),
         isExclusiveBusy: () => !!current || queue.length > 0,
+        onWaiterQueued: () => { wakeWarmStandby({ release: true }); },
     });
 
     const telemetry = createKvTelemetry({
@@ -487,6 +507,8 @@ export function createEngine(o) {
         let lastTaskUser = firstTask?.user || '';
         let handoffUnloadedToSwap = false;
         let yieldedToForeground = false;
+        let warmReleaser = typeof firstTask?.onReleaseWarm === 'function' ? firstTask.onReleaseWarm : null;
+        let shouldHoldWarm = Boolean(firstTask?.keepWarm);
 
         try {
             await prepareExclusiveRun(activeTask, { isCancelled: activeTask.isCancelled });
@@ -526,28 +548,87 @@ export function createEngine(o) {
                     activeTask.onFinished?.();
                     activeTask = nextTask;
                     current = activeTask;
+                    shouldHoldWarm = Boolean(activeTask.keepWarm);
+                    if (typeof activeTask.onReleaseWarm === 'function') warmReleaser = activeTask.onReleaseWarm;
                     continue;
                 }
                 if (!yieldedToForeground && !isClosing() && queue.length && queue[0]._swap) {
                     handoffUnloadedToSwap = true;
+                    break;
+                }
+                // Warm standby: finish this paint job immediately and keep the LLM unloaded until
+                // another paint arrives or any non-paint work (LLM turn, voice, model swap, close) needs the GPU.
+                if (shouldHoldWarm && unloaded && !yieldedToForeground && !isClosing() && !queue.length && !scheduler.hasAnyWaiters()) {
+                    const finishedTask = activeTask;
+                    activeTask = null;
+                    current = null;
+                    finishedTask.onFinished?.();
+                    door.warmStandby = true;
+                    warmReleaseRequested = false;
+                    await new Promise((resolve) => {
+                        warmStandby = { wake: resolve };
+                        if (isClosing() || warmReleaseRequested || queue.length || scheduler.hasAnyWaiters()) {
+                            resolve();
+                        }
+                    });
+                    warmStandby = null;
+                    door.warmStandby = false;
+
+                    if (!isClosing() && !warmReleaseRequested && !scheduler.hasAnyWaiters()) {
+                        let resumedTask = null;
+                        while (!isClosing() && queue.length && !queue[0]._swap) {
+                            const candidate = queue.shift();
+                            if (candidate.isCancelled?.()) {
+                                candidate.onError?.(new Error('Cancelled'));
+                                candidate.onFinished?.();
+                                continue;
+                            }
+                            resumedTask = candidate;
+                            break;
+                        }
+                        if (resumedTask) {
+                            activeTask = resumedTask;
+                            current = activeTask;
+                            shouldHoldWarm = Boolean(activeTask.keepWarm);
+                            if (typeof activeTask.onReleaseWarm === 'function') warmReleaser = activeTask.onReleaseWarm;
+                            continue;
+                        }
+                    }
+                    if (!isClosing() && queue.length && queue[0]._swap && !scheduler.hasAnyWaiters()) {
+                        handoffUnloadedToSwap = true;
+                    } else if (scheduler.hasForegroundWaiters()) {
+                        yieldedToForeground = true;
+                    }
+                    break;
                 }
                 break;
             }
         } catch (error) {
-            activeTask.onError?.(error);
+            activeTask?.onError?.(error);
         } finally {
+            door.warmStandby = false;
+            warmStandby = null;
+            warmReleaseRequested = false;
+            if (warmReleaser) {
+                const releaseFn = warmReleaser;
+                warmReleaser = null;
+                try { await releaseFn(); } catch { /* non-fatal */ }
+            }
             if (handoffUnloadedToSwap && queue[0]?._swap) {
                 queue[0]._alreadyUnloaded = true;
-                activeTask.onFinished?.();
+                activeTask?.onFinished?.();
             } else {
                 const currentModel = unloaded ? null : await llm.modelName();
                 if (unloaded || (currentModel !== null && !llm.isLoaded(currentModel))) {
-                    activeTask.onPhase?.('loading-narrator');
+                    activeTask?.onPhase?.('loading-narrator');
                     const back = await llm.restoreModel();
-                    if (!back) activeTask.onRestoreFailed?.();
+                    if (!back) {
+                        if (activeTask?.onRestoreFailed) activeTask.onRestoreFailed();
+                        else log("The story model didn't come back after painting: restart KoboldCpp");
+                    }
                 }
                 const anyWaiting = scheduler.releaseExclusive({ yielded: yieldedToForeground });
-                activeTask.onFinished?.();
+                activeTask?.onFinished?.();
                 if (!anyWaiting && unloaded && front.canRereadStory(lastTaskUser)) {
                     front.reread().catch(() => {});
                 }
@@ -636,6 +717,8 @@ export function createEngine(o) {
         get door() { return front.getStatus(); },
         get lane() { return front.getLane(); },
         get busy() { return !!current || queue.length > 0; },
+        get isWarmExclusive() { return Boolean(warmStandby); },
+        releaseWarmExclusive() { return wakeWarmStandby({ release: true }); },
         hasForegroundWaiters: scheduler.hasForegroundWaiters,
         get supportsGrammar() { return front.getSupportsGrammar(); },
         setSupportsGrammar: front.setSupportsGrammar,
@@ -648,7 +731,7 @@ export function createEngine(o) {
         setRestoreTarget: llm.setRestoreTarget,
         enqueueExclusive(task) {
             queue.push(task);
-            pump();
+            if (!wakeWarmStandby({ release: false })) pump();
             return task;
         },
         cancelQueued(task) {
@@ -661,7 +744,7 @@ export function createEngine(o) {
             if (!door.listening || front.hasRecovery()) return Promise.reject(new Error("The front door isn't open"));
             return new Promise((resolve, reject) => {
                 queue.push({ _swap: true, configName, onPhase, minFreeGB: needGB, loadTimeoutMs, memWaitMs, resolve, reject });
-                pump();
+                if (!wakeWarmStandby({ release: true })) pump();
             });
         },
         forget: front.forget,
@@ -673,6 +756,7 @@ export function createEngine(o) {
         async close({ beforeRelease } = {}) {
             if (closing) return;
             closing = true;
+            wakeWarmStandby({ release: true });
             await front.close({ beforeRelease });
             if (pumpPromise) {
                 let closeTimer = null;

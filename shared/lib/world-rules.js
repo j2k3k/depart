@@ -9,7 +9,12 @@
  * Reusable packs live in `<userRoot>/depart-world-rules/<id>.json`.
  */
 import { SAY_TONES } from '../prompt-presets.mjs';
-import { VOICE_TRAITS } from './voice-traits.js';
+import {
+    VOICE_TRAITS,
+    NARRATOR_PRESETS_BY_ID,
+    STANDARD_DELIVERY_SLOTS_BY_KEY,
+    isSafeDeliverySlotKey,
+} from './voice-traits.js';
 import { CARD_TYPES, sanitizeCardCastFields } from './cards.js';
 import { STANDARD_EXPRESSION_PRESETS, isSafeAltRefKey, parseMoodWords, compileMoodWordsPattern } from './pictures.js';
 import { compileSafeUserRegex, slugifyId } from './text.js';
@@ -30,7 +35,7 @@ export const ACCENT_ANCHOR_BASES = Object.freeze({
 export const DEFAULT_REGIONAL_ANCHORS = Object.freeze(
     [...new Set(Object.values(ACCENT_ANCHOR_BASES))].flatMap(base => [`${base}-f`, `${base}-m`]),
 );
-export const DEFAULT_AUDITION_TEXT = 'I thought you might come back. Listen, can you hear that? There it is again.';
+export const DEFAULT_AUDITION_TEXT = "Good to see you - come on in, the kettle's just boiled. Tell me everything.";
 
 export const ID_RE = /^[a-z0-9-]{1,48}$/;
 export const SUBTYPE_ID_RE = /^[a-z0-9-]{1,64}$/;
@@ -46,6 +51,7 @@ export function createEmptyWorldRules(overrides = {}) {
         voicePerformance: {},
         voiceArchetypes: { enabled: false, archetypes: [] },
         voiceTone: { presetRoles: {}, directors: {} },
+        voiceDeliveries: [],
         painter: {},
         scenarios: [],
         starterCards: [],
@@ -157,9 +163,10 @@ function normalizeArchetype(raw) {
     const rawExclude = typeof raw.excludePattern === 'string' ? raw.excludePattern.trim() : '';
     const excludePattern = rawExclude ? (isValidRegex(rawExclude, 'iu', MAX_PATTERN) ? rawExclude.slice(0, MAX_PATTERN) : '') : '';
     if (rawExclude && !excludePattern) return null;
+    const isSafeMapKey = (k) => Boolean(k && k !== '__proto__' && k !== 'prototype' && !Object.hasOwn(Object.prototype, k));
     const known = Object.fromEntries(
         Object.entries(raw.known || {})
-            .filter(([k, v]) => typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim())
+            .filter(([k, v]) => typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim() && isSafeMapKey(k.trim().toLowerCase()))
             .slice(0, MAX_KNOWN)
             .map(([k, v]) => [k.trim().toLowerCase().slice(0, 64), v.trim().slice(0, 96)]),
     );
@@ -203,11 +210,21 @@ export function normalizeVoiceArchetypes(raw) {
 function normalizeNarratorConfig(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.enabled === false) return null;
     const preset = typeof raw.preset === 'string' && PRESET_ID_RE.test(raw.preset.trim()) ? raw.preset.trim() : '';
+    const presetKey = typeof raw.presetKey === 'string' && Object.hasOwn(NARRATOR_PRESETS_BY_ID, raw.presetKey.trim())
+        ? raw.presetKey.trim()
+        : '';
     const anchor = typeof raw.anchor === 'string' && ANCHOR_ID_RE.test(raw.anchor.trim()) ? raw.anchor.trim() : '';
     const instruct = typeof raw.instruct === 'string' ? raw.instruct.trim().slice(0, 1200) : '';
-    const seedNum = Number(raw.seed);
+    const hasSeed = raw.seed !== undefined && raw.seed !== null && raw.seed !== '' && typeof raw.seed !== 'boolean';
+    const seedNum = hasSeed ? Number(raw.seed) : Number.NaN;
     const seed = Number.isInteger(seedNum) && seedNum >= 0 && seedNum <= 0xffffffff ? seedNum : undefined;
-    const out = { enabled: true, ...(preset ? { preset } : {}), ...(instruct ? { instruct } : {}), ...(seed !== undefined ? { seed } : {}) };
+    const out = {
+        enabled: true,
+        ...(preset ? { preset } : {}),
+        ...(presetKey ? { presetKey } : {}),
+        ...(instruct ? { instruct } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+    };
     if (anchor) {
         const b = Number(raw.anchorBlend);
         Object.assign(out, { anchor, anchorBlend: Number.isFinite(b) ? Math.round(Math.min(1, Math.max(0, b)) * 100) / 100 : 0.45 });
@@ -216,7 +233,40 @@ function normalizeNarratorConfig(raw) {
     for (const [k, choices] of Object.entries(VOICE_TRAITS)) {
         if (typeof raw[k] === 'string' && choices.includes(raw[k])) { out[k] = raw[k]; hasTrait = true; }
     }
-    return (preset || anchor || instruct || hasTrait || seed !== undefined) ? out : null;
+    return (preset || presetKey || anchor || instruct || hasTrait || seed !== undefined) ? out : null;
+}
+
+function normalizeVoiceDeliveries(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seenKeys = new Set();
+    const list = [];
+    for (const item of rawList) {
+        if (list.length >= 16) break;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rawLabel = typeof item.label === 'string'
+            ? item.label.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48)
+            : '';
+        const rawKey = typeof item.key === 'string' ? item.key.trim().toLowerCase() : '';
+        if (rawKey && !isSafeDeliverySlotKey(rawKey)) continue;
+        const derivedSlug = rawLabel ? slugifyId(rawLabel, { maxLen: 28 }) : '';
+        const key = rawKey || (isSafeDeliverySlotKey(derivedSlug) ? derivedSlug : '');
+        if (!isSafeDeliverySlotKey(key) || seenKeys.has(key)) continue;
+        const preset = Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, key) ? STANDARD_DELIVERY_SLOTS_BY_KEY[key] : null;
+        const label = preset ? preset.label : rawLabel;
+        const words = parseMoodWords(item.words, { maxWords: 16, maxWordLen: 40 });
+        const instructHint = typeof item.instructHint === 'string'
+            ? item.instructHint.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+            : '';
+        if (!label || (!words.length && !(preset && instructHint))) continue;
+        let matchPattern = '';
+        if (words.length) {
+            matchPattern = compileMoodWordsPattern(words, { maxLen: 800 });
+            if (!matchPattern || !compileSafeUserRegex(matchPattern, 'i', 800)) continue;
+        }
+        seenKeys.add(key);
+        list.push({ key, label, words, ...(matchPattern ? { matchPattern } : {}), ...(instructHint ? { instructHint } : {}) });
+    }
+    return list;
 }
 
 function normalizePainterRules(raw) {
@@ -390,12 +440,12 @@ export function normalizeWorldRules(raw) {
             ? {
                 presetRoles: Object.fromEntries(
                     Object.entries(raw.voiceTone.presetRoles || {})
-                        .filter(([k, v]) => typeof k === 'string' && typeof v === 'string')
+                        .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k !== '__proto__' && k !== 'prototype' && !Object.hasOwn(Object.prototype, k))
                         .slice(0, 64),
                 ),
                 directors: Object.fromEntries(
                     Object.entries(raw.voiceTone.directors || {})
-                        .filter(([k, v]) => typeof k === 'string' && v && typeof v === 'object')
+                        .filter(([k, v]) => typeof k === 'string' && k !== '__proto__' && k !== 'prototype' && !Object.hasOwn(Object.prototype, k) && v && typeof v === 'object')
                         .slice(0, 32)
                         .map(([k, v]) => [k, {
                             ...(typeof v.instructions === 'string' ? { instructions: v.instructions.slice(0, 4000) } : {}),
@@ -404,6 +454,7 @@ export function normalizeWorldRules(raw) {
                 ),
             }
             : { presetRoles: {}, directors: {} },
+        voiceDeliveries: normalizeVoiceDeliveries(raw.voiceDeliveries),
         painter: normalizePainterRules(raw.painter),
         scenarios: normalizePackScenarios(raw.scenarios),
         starterCards: normalizeStarterCards(raw.starterCards),
@@ -420,7 +471,7 @@ export function summarizeWorldRules(raw) {
         tags.push('Voices');
     }
     if (rules.voiceArchetypes?.enabled) tags.push('Archetypes');
-    if (Object.keys(rules.voiceTone?.directors || {}).length || Object.keys(rules.voiceTone?.presetRoles || {}).length) tags.push('Tone');
+    if (Object.keys(rules.voiceTone?.directors || {}).length || Object.keys(rules.voiceTone?.presetRoles || {}).length || rules.voiceDeliveries?.length) tags.push('Tone');
     if (Object.keys(rules.painter || {}).length) tags.push('Painter');
     if (rules.scenarios?.length) tags.push('Scenarios');
     if (rules.starterCards?.length) tags.push('Cards');

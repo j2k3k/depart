@@ -16,6 +16,7 @@ export function createVoicesController({
     api,
     toast,
     openModal = null,
+    confirmDialog = null,
     flush,
     persistBook,
     playerEl = null,
@@ -91,11 +92,43 @@ export function createVoicesController({
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
             throw Object.assign(
-                voiceFailure(body?.error || (res.status === 429 ? 'voice_busy' : 'voice_speak')),
+                voiceFailure(body?.error || (res.status === 429 ? 'voice_busy' : 'voice_speak'), 'voice_speak', body?.detail || ''),
                 { status: res.status, serverCode: String(body?.error || '') },
             );
         }
         return readVoiceResponse(res, push);
+    }
+
+    async function voiceUploadRequest(owner, fields, signal) {
+        const payload = {
+            ...(owner ? {
+                avatar: owner.avatar,
+                file: owner.file,
+                tryId: owner.tryId || '',
+                integrity: owner.integrity,
+                books: owner.books || [],
+            } : {}),
+            ...fields,
+        };
+        let res;
+        try {
+            res = await api.uploadVoiceRaw(payload, signal);
+        } catch (err) {
+            if (signal?.aborted) throw err;
+            throw voiceFailure('voice_network');
+        }
+        if (res.status === 401 || res.status === 403) {
+            const body = await res.json().catch(() => ({}));
+            throw Object.assign(voiceFailure(body?.error || 'voice_session', 'voice_session', body?.detail || ''), { status: res.status, serverCode: String(body?.error || 'voice_session') });
+        }
+        if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw Object.assign(
+                voiceFailure(body?.error || 'voice_upload_invalid', 'voice_upload_invalid', body?.detail || ''),
+                { status: res.status, serverCode: String(body?.error || '') },
+            );
+        }
+        return res.json();
     }
 
     async function createCharacterCard(name, owner) {
@@ -160,7 +193,7 @@ export function createVoicesController({
             btnVpSkipEl.hidden = !(info.totalParts > 1 && (info.partIndex || 0) < info.totalParts - 1);
         }
         if (btnVpFixEl) {
-            btnVpFixEl.hidden = !(info.kind === 'character' || info.kind === 'player');
+            btnVpFixEl.hidden = !(info.kind === 'narrator' || info.kind === 'character' || info.kind === 'player');
         }
     }
 
@@ -231,6 +264,7 @@ export function createVoicesController({
         onReadingChange: (reading) => {
             if (reading && store.activeSettings().keepAwake !== false) api.acquireWakeLock();
             else if (!reading && !store.state.generating.active) api.releaseWakeLock();
+            if (!reading) studio?.refreshRecent?.();
             onStateUi?.({ text: stateText, reading, autoMode: audio.autoMode() });
         },
         onStateChange: (text) => {
@@ -248,15 +282,26 @@ export function createVoicesController({
         report: (code) => reportEvent('voice', code),
     });
 
+    const safeConfirm = async (opts) => {
+        if (typeof confirmDialog === 'function') {
+            return confirmDialog(typeof opts === 'string' ? { message: opts } : opts);
+        }
+        const msg = typeof opts === 'string' ? opts : (opts?.message || 'Are you sure?');
+        return !!globalThis.confirm?.(msg);
+    };
+
     studio = createVoiceStudioUi({
         audio,
         current: currentOwner,
         same: sameOwner,
         request: voiceRequest,
+        uploadRequest: voiceUploadRequest,
         flush: async () => { await flush?.(); },
         createCard: createCharacterCard,
+        openModal,
+        confirm: safeConfirm,
         notify: notifyVoice,
-        confirm: async (msg) => !!globalThis.confirm?.(msg),
+        toast,
         isLocked,
         isAdmin,
     });
@@ -278,8 +323,8 @@ export function createVoicesController({
     });
 
     function clear() {
-        audio.clear();
         studio.clear();
+        audio.clear();
     }
 
     document.addEventListener('visibilitychange', () => {
@@ -340,7 +385,7 @@ export function createVoicesController({
             archetypeId,
             subtype,
         }, { standalone: true }),
-        stop: () => audio.stop(),
+        stop: () => { studio.cancelBatches(); audio.stop(); },
         primeGesture: () => audio.primeGesture(),
         togglePause: () => audio.togglePause(),
         skipNext: () => audio.skipNext(),
@@ -360,12 +405,18 @@ export function createVoicesController({
             if (owner && cardId) audio.prune(owner, cardId, book);
         },
         mountSettings: (host) => studio.mountSettings(host),
+        refreshSettings: () => studio.refreshSettings?.(),
         openSettingsDetails: () => studio.openSettingsDetails(),
         mountCardEditor: (host, book, entry) => {
             if (!host || !entry || entry.depart_type !== 'character' || !entry.comment?.trim()) return;
             studio.mountCardEditor(host, book, entry, ensureSpeakerKey(entry, book));
         },
         mountRecent: (host) => studio.mountRecent(host),
+        openFixVoiceModal: (info, opts = {}) => studio.openFixVoiceModal(info, {
+            ...opts,
+            ...(opts?.cardEntry ? { ensureCardKey: ensureSpeakerKey(opts.cardEntry, opts.cardRef?.book || '') } : {}),
+        }),
+        discardStagedForCard: () => studio.discardStagedForCard(),
         getStateText: () => stateText,
     };
 }

@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import {
+    compileSafeUserRegex,
     escapeRegex,
     HONORIFIC_TITLES_SRC,
     isUnsafeRegexPattern,
@@ -13,8 +14,10 @@ import {
     stripThinkingTags,
     SENTENCE_ABBREV_RE,
 } from '../../../shared/lib/text.js';
+import { compileMoodWordsPattern, parseMoodWords } from '../../../shared/lib/pictures.js';
+import { isSafeDeliverySlotKey, STANDARD_DELIVERY_SLOTS } from '../../../shared/lib/voice-traits.js';
 import { SAY_TONES } from '../../../shared/prompt-presets.mjs';
-import { designRequest } from './design.mjs';
+import { designRequest, isArchetypeRecipe } from './design.mjs';
 import { archetypeIntroductions, matchArchetypeVoice } from './archetypes.mjs';
 
 /* ================================================================== */
@@ -22,7 +25,7 @@ import { archetypeIntroductions, matchArchetypeVoice } from './archetypes.mjs';
 /* ================================================================== */
 const ROLE_MODIFIER_RE = '(?:very|tiny|small|little|young|younger|child|baby|teenage|adult|middle-aged|old|older|elderly|ancient|aged|wizened|frail|tall|short|stout|scarred|cloaked|hooded|armored|armoured|wounded|weary|masked|robed|bearded|grey|gray|dark|pale|male|female|boy|girl)';
 const ROLE_COMPOUND_SUFFIX_OPT = '(?:-(?:king|queen|lord|lady|prince|princess|elder|captain|chief|master|guard|knight|ranger|warrior|boy|girl|child|man|woman|maid|servant))?';
-const ROLE_BASE_NOUN_RE = '(?:knight|ranger|guard|watchman|soldier|captain|sergeant|officer|detective|inspector|constable|merchant|shopkeeper|innkeeper|barkeep|bartender|barmaid|servant|butler|maid|steward|healer|doctor|nurse|professor|teacher|scholar|elder|king|queen|prince|princess|lord|lady|stranger|traveler|traveller|courier|pilot|sailor|boatman|keeper|boy|girl|man|woman|child|figure|creature)';
+const ROLE_BASE_NOUN_RE = '(?:knight|ranger|guard|watchman|soldier|captain|sergeant|officer|detective|inspector|constable|merchant|shopkeeper|innkeeper|barkeep|bartender|barmaid|barista|chef|servant|butler|maid|steward|healer|doctor|nurse|professor|teacher|scholar|mentor|coach|classmate|roommate|senpai|partner|rival|agent|hacker|android|receptionist|mechanic|elder|king|queen|prince|princess|lord|lady|stranger|traveler|traveller|courier|pilot|sailor|boatman|keeper|boy|girl|man|woman|child|figure|creature)';
 
 function buildRolePhrase(extraNouns = []) {
     const nounRe = extraNouns.length
@@ -150,7 +153,12 @@ function deliveryFor(words, cue) {
     if (/\b(?:breathless(?:ly)?|gasping|out of breath|between (?:gasps|breaths))\b/i.test(cue)) return 'gasp';
     if (/\bat the top of\b/i.test(cue)) return 'yell';
     if (explicit) return explicit;
-    if (/\b(?:whispers?|whispered|quietly|calmly|evenly|flatly|deadpan)\b/i.test(cue)) return 'normal';
+    if (/\b(?:whispers?|whispered|murmurs?|murmured)\b/i.test(cue)) return 'whisper';
+    if (/\b(?:quietly|calmly|evenly|flatly|deadpan)\b/i.test(cue)) return 'normal';
+    if (/\b(?:snaps?|snapped|snarls?|snarled|growls?|growled|barks?|barked|scowls?|scowled|angrily|furiously|sharply|hissed)\b/i.test(cue)) return 'angry';
+    if (/\b(?:laughs?|laughed|chuckl(?:es|ed)|excitedly|eagerly|delightedly)\b/i.test(cue)) return 'excited';
+    if (/\b(?:softly|tenderly|fondly|warmly|gently)\b/i.test(cue)) return 'tender';
+    if (/\b(?:shyly|hesitantly|timidly)\b/i.test(cue)) return 'shy';
     if (/^(?:ow+|ouch|ar+gh+)\b(?:[!,.…— -]|$)/i.test(words)) return 'pain';
     if (/\b(?:I(?:['’]m| am) begging you|I beg you|please[,.…! —-]+please)\b/i.test(words)) return 'beg';
     if (/^(?:a{2,}h+|a+h{3,}|e{3,}k+)\b[!…]/i.test(words)) return 'scream';
@@ -161,7 +169,7 @@ function deliveryFor(words, cue) {
     if (/\b(?:are you (?:all right|okay|hurt)|can you move (?:it|your)|where does it hurt|let me (?:see|help))\b/i.test(words)) return 'normal';
     if (/\b(?:get away|look out|watch out|get back|run|help|let me go|hurry|no)\b[^.!?]{0,32}!/i.test(words)
         || /\b(?:I miss|lost (?:him|her|you|them)|come back|wake up|gone|goodbye|dying|dead|death)\b/i.test(words)) return 'urgent';
-    if (/\b(?:warns?|warned|cried|snaps?|snapped|sternly|coldly|bitterly|angrily|sadly|nervously|grimly|shouts?|shouted|seriously|urgently|frantically)\b/i.test(cue)
+    if (/\b(?:warns?|warned|cried|sternly|coldly|bitterly|sadly|nervously|grimly|shouts?|shouted|seriously|urgently|frantically)\b/i.test(cue)
         || /\b(?:serious(?:ly)?|stop|no|never|don['’]t|not|afraid|scared|danger|hurry|help|hurt|dying|dead|death|leave me alone|let me go|get away)\b/i.test(words)) return 'normal';
     if (/\b(?:flirts?|flirted|flirtatious(?:ly)?|purrs?|purred|coy(?:ly)?|seductively)\b/i.test(cue)
         || /\b(?:come (?:a little )?closer\b.{0,32}\bfind out|if you wanted (?:a kiss|to kiss me)\b.{0,48}\bask)\b/i.test(words)) return 'flirty';
@@ -370,7 +378,8 @@ function speakerRoster(rows, names) {
 /** Only these selected fields reach the local voice designer, never the whole book. */
 export function cardDesignRequest(entry, { directions, context, defaultAccent = '' } = {}) {
     if (entry && (entry.disable || entry.depart_type !== 'character')) throw new Error('Choose an active character');
-    return designRequest({ directions, context, defaultAccent, character: entry?.content, speechStyle: entry?.depart_voice });
+    const character = [entry?.content, entry?.depart_fixed, entry?.depart_looks].filter(Boolean).join(' ');
+    return designRequest({ directions, context, defaultAccent, character, speechStyle: entry?.depart_voice });
 }
 
 /* ================================================================== */
@@ -1209,7 +1218,7 @@ export function speechJoins(chunks) {
         if (['sob', 'cry', 'beg', 'pain'].includes(left.style) && right.style === 'gasp') return 'linger';
         if (urgent(right.style) || urgent(left.style)) return 'rush';
         if (right.style === 'gasp') return 'reply';
-        if (/(?:…|\.{3})$/u.test(left.text) || ['sob', 'cry', 'beg', 'pain'].includes(left.style)) return 'linger';
+        if (/(?:…|\.{3})$/u.test(left.text) || ['sob', 'cry', 'beg', 'pain', 'whisper', 'tearful', 'tender', 'shy'].includes(left.style)) return 'linger';
         if (left.speaker && right.speaker && left.speaker !== right.speaker) return 'reply';
         if (left.speaker !== right.speaker && /[,;:]$/u.test(left.text)) return 'tag';
         return '';
@@ -1242,7 +1251,8 @@ export function speechChunks(spans, mode, expressive, sources) {
             const text = line.slice(0, end).trim();
             line = line.slice(end).trim();
             const last = result.at(-1);
-            const separate = !style && !!expressive?.get?.(speaker) && !/[,—]$/u.test(last?.text);
+            const exprVal = expressive?.get?.(speaker);
+            const separate = !style && Boolean(exprVal && exprVal !== '@auto') && !/[,—]$/u.test(last?.text);
             if (last && !last.reaction && !separate && last.speaker === speaker && last.style === style && last.text.length + text.length < limit) last.text += ' ' + text;
             else if (text) {
                 result.push({ text, speaker, ...(style && { style }) });
@@ -1295,7 +1305,7 @@ export function automaticArchetype(nameStr, entry, chat, index, prevRecipe, worl
     const archRules = worldRules?.voiceArchetypes;
     if (!archRules?.enabled) return null;
     const card = matchArchetypeVoice(nameStr, entry, [], prevRecipe, archRules);
-    if (card || prevRecipe?.version === 3) return card;
+    if (card || isArchetypeRecipe(prevRecipe)) return card;
     const parts = [];
     for (let i = index + 1; i > 0 && i > index - 5; i--) {
         const m = chat[i];
@@ -1305,4 +1315,78 @@ export function automaticArchetype(nameStr, entry, chat, index, prevRecipe, worl
     const role = scanRecentArchetypes(chat, index, worldRules, false).get(nameStr);
     if (role) parts.unshift(role + ' named ' + nameStr);
     return matchArchetypeVoice(nameStr, entry, parts, prevRecipe, archRules);
+}
+
+const moodRegexCache = new Map();
+function compileCachedMoodRegex(wordsOrPattern, isPattern = false) {
+    const key = (isPattern ? 'p:' : 'w:') + (Array.isArray(wordsOrPattern) ? wordsOrPattern.join('|') : String(wordsOrPattern || ''));
+    if (!key || key.length <= 2) return null;
+    if (moodRegexCache.has(key)) return moodRegexCache.get(key);
+    const pattern = isPattern
+        ? String(wordsOrPattern || '')
+        : compileMoodWordsPattern(Array.isArray(wordsOrPattern) ? wordsOrPattern : parseMoodWords(wordsOrPattern), { maxLen: 800 });
+    const re = pattern ? compileSafeUserRegex(pattern, 'i', 800) : null;
+    if (moodRegexCache.size >= 128) moodRegexCache.clear();
+    moodRegexCache.set(key, re);
+    return re;
+}
+
+const STANDARD_DELIVERY_MATCHERS = STANDARD_DELIVERY_SLOTS.map(slot => ({
+    key: slot.key,
+    re: compileCachedMoodRegex(slot.defaultMoodWords, false),
+})).filter(m => m.re);
+
+/**
+ * Zero-Apple deterministic mood matcher for NPC dialogue spans without an explicit style tag.
+ * Inspects immediately adjacent same-paragraph narration (<= 220 chars) against per-card
+ * `depart_delivery_mood_words`, World Rules `voiceDeliveries`, and `STANDARD_DELIVERY_SLOTS`.
+ */
+export function applyMoodDeliveries(spans, { worldRules = null, findRow = null } = {}) {
+    if (!Array.isArray(spans) || !spans.length) return;
+    const worldMatchers = Array.isArray(worldRules?.voiceDeliveries)
+        ? worldRules.voiceDeliveries.map(d => {
+            const key = String(d?.key || '').trim().toLowerCase();
+            return {
+                key,
+                re: isSafeDeliverySlotKey(key) ? compileCachedMoodRegex(d.matchPattern || d.words, Boolean(d.matchPattern)) : null,
+            };
+        }).filter(m => m.key && m.re)
+        : [];
+    for (let i = 0; i < spans.length; i++) {
+        const span = spans[i];
+        if (!span?.dialogue || !span.speaker || span.style || span.reaction) continue;
+        const prev = i > 0 ? spans[i - 1] : null;
+        const next = i + 1 < spans.length ? spans[i + 1] : null;
+        const parts = [];
+        if (prev && !prev.dialogue && prev.paragraph === span.paragraph && prev.text) parts.push(prev.text.slice(-220));
+        if (next && !next.dialogue && next.paragraph === span.paragraph && next.text) parts.push(next.text.slice(0, 220));
+        if (!parts.length) continue;
+        const clause = parts.join(' ');
+        const row = typeof findRow === 'function' ? findRow(span.speaker) : null;
+        const cardWords = row?.entry?.depart_delivery_mood_words;
+        let matched = '';
+        if (cardWords && typeof cardWords === 'object' && !Array.isArray(cardWords)) {
+            let checked = 0;
+            for (const [rawSlotKey, rawWords] of Object.entries(cardWords)) {
+                if (++checked > 16) break;
+                const slotKey = String(rawSlotKey || '').trim().toLowerCase();
+                if (!isSafeDeliverySlotKey(slotKey)) continue;
+                const re = compileCachedMoodRegex(rawWords, false);
+                if (re?.test(clause)) { matched = slotKey; break; }
+            }
+        }
+        if (!matched) {
+            for (const m of worldMatchers) {
+                if (m.re.test(clause)) { matched = m.key; break; }
+            }
+        }
+        if (!matched) {
+            for (const m of STANDARD_DELIVERY_MATCHERS) {
+                if (m.re.test(clause)) { matched = m.key; break; }
+            }
+        }
+        if (matched && !(span.neutral && (matched === 'playful' || matched === 'flirty'))) {
+            span.style = matched;
+        }
+    }
 }

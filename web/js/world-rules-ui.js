@@ -9,7 +9,7 @@
  *    is disabled so nothing from a Try can ever touch disk.
  */
 import { CARD_EXTRA_FIELDS, sanitizeCardCastFields } from '../../shared/lib/cards.js';
-import { VOICE_TRAITS as TRAITS } from '../../shared/lib/voice-traits.js';
+import { VOICE_TRAITS as TRAITS, NARRATOR_PRESETS, NARRATOR_PRESETS_BY_ID } from '../../shared/lib/voice-traits.js';
 import { html, raw, setHtml } from './html.js';
 import { transactMeta } from './persistence.js';
 import {
@@ -61,7 +61,10 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
             else delete draft.voiceArchetypes.defaultAccent;
         }
         const narrMode = q('#wrNarrMode')?.value;
-        if (narrMode === 'preset') {
+        if (narrMode === 'genre') {
+            const presetKey = q('#wrNarrGenre')?.value || '';
+            draft.narrator = presetKey && Object.hasOwn(NARRATOR_PRESETS_BY_ID, presetKey) ? { enabled: true, presetKey } : null;
+        } else if (narrMode === 'preset') {
             const preset = q('#wrNarrPreset')?.value || '';
             draft.narrator = preset ? { enabled: true, preset } : null;
         } else if (narrMode === 'custom') {
@@ -110,11 +113,22 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         return clean;
     }
 
+    function syncAuditionButtons() {
+        if (closed || !bodyRef) return;
+        const narrBtn = bodyRef.querySelector('#btnWrAudNarr');
+        if (narrBtn) narrBtn.textContent = auditioningKey === 'narrator' ? 'Stop' : 'Audition';
+        bodyRef.querySelectorAll('[data-wr-aud-sub]').forEach(el => {
+            el.textContent = auditioningKey === `${view.archIdx}:${el.dataset.wrAudSub}` ? 'Stop' : 'Audition';
+        });
+        const thisSubBtn = bodyRef.querySelector('#btnWrAudThisSub');
+        if (thisSubBtn) thisSubBtn.textContent = auditioningKey === `${view.archIdx}:${view.subIdx}` ? 'Stop audition' : 'Audition';
+    }
+
     async function runAudition(arch, sub, key) {
         if (!voices?.auditionArchetype) return toast('Read Aloud is not available', 'error');
-        if (auditioningKey) { voices.stop?.(); auditioningKey = ''; render(); return; }
+        if (auditioningKey) { voices.stop?.(); auditioningKey = ''; syncAuditionButtons(); return; }
         auditioningKey = key;
-        render();
+        syncAuditionButtons();
         try {
             await voices.auditionArchetype(arch.id || 'preview', sub);
         } catch (err) {
@@ -122,7 +136,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         } finally {
             if (auditioningKey === key) {
                 auditioningKey = '';
-                if (!closed && bodyRef) { syncActiveForm(); render(); }
+                syncAuditionButtons();
             }
         }
     }
@@ -163,7 +177,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         const starterCards = (draft.starterCards ||= []);
         const packs = savedSources.packs || [];
         const narr = draft.narrator?.enabled ? draft.narrator : null;
-        const narrMode = narr ? (narr.preset ? 'preset' : 'custom') : 'default';
+        const narrMode = narr ? (narr.presetKey ? 'genre' : (narr.preset ? 'preset' : 'custom')) : 'default';
         const presetOpts = ['', ...new Set([...(savedSources.dramaticPresets || []), ...(narr?.preset ? [narr.preset] : [])])];
         const anchorOpts = ['', ...new Set([...(savedSources.anchors || []), ...(narr?.anchor ? [narr.anchor] : [])])];
         const paint = draft.painter || {};
@@ -172,7 +186,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
 
         setHtml(bodyRef, html`
             ${!hasStory && html`<div class="dep-card dep-card-compact"><div class="dep-muted">Pack Manager mode — edit or import reusable World Packs for New Story.</div></div>`}
-            ${renderField({ id: 'wrPackName', label: 'World Pack Name', ph: 'e.g. Middle-earth, Clockwork Guild, Sci-Fi Noir' }, draft.name || '', subCtx)}
+            ${renderField({ id: 'wrPackName', label: 'World Pack Name', ph: 'e.g. Sunlit Harbor, Clockwork Guild, Orbital Station 9' }, draft.name || '', subCtx)}
             ${renderField({ id: 'wrAllowPresets', kind: 'checkbox', label: 'Allow locally installed named voice presets' }, !!draft.voicePresets?.allowDefaultPresets, subCtx)}
             ${renderField({ id: 'wrArchetypesEnabled', kind: 'checkbox', label: 'Enable procedural Voice Archetypes' }, draft.voiceArchetypes?.enabled !== false, subCtx)}
             ${renderField({ id: 'wrDefaultAccent', kind: 'select', label: 'Default world accent (other characters)', options: ['', ...TRAITS.accent.filter(a => a !== 'neutral')], empty: 'Neutral (story-agnostic)' }, draft.voiceArchetypes?.defaultAccent || '', subCtx)}
@@ -180,12 +194,23 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
             <div class="dep-card dep-card-compact">
                 <div class="dep-card-row">
                     <strong>Narrator Voice</strong>
-                    <select id="wrNarrMode" class="dep-select" style="width:auto; max-width:210px;">
-                        <option value="default"${narrMode === 'default' ? raw(' selected') : ''}>Default narrator</option>
-                        <option value="preset"${narrMode === 'preset' ? raw(' selected') : ''}${hasLocalPresets ? '' : raw(' disabled')}>${hasLocalPresets ? 'Local voice preset' : 'Local voice preset (none installed)'}</option>
-                        <option value="custom"${narrMode === 'custom' ? raw(' selected') : ''}>Custom world narrator</option>
-                    </select>
+                    <div class="dep-row dep-no-shrink">
+                        ${(narrMode === 'genre' || narrMode === 'custom') && html`<button id="btnWrAudNarr" type="button" class="dep-chip">${auditioningKey === 'narrator' ? 'Stop' : 'Audition'}</button>`}
+                        <select id="wrNarrMode" class="dep-select" style="width:auto; max-width:210px;">
+                            <option value="default"${narrMode === 'default' ? raw(' selected') : ''}>Default narrator</option>
+                            <option value="genre"${narrMode === 'genre' ? raw(' selected') : ''}>Genre preset</option>
+                            <option value="preset"${narrMode === 'preset' ? raw(' selected') : ''}${hasLocalPresets ? '' : raw(' disabled')}>${hasLocalPresets ? 'Local voice preset' : 'Local voice preset (none installed)'}</option>
+                            <option value="custom"${narrMode === 'custom' ? raw(' selected') : ''}>Custom world narrator</option>
+                        </select>
+                    </div>
                 </div>
+                ${narrMode === 'genre' && html`
+                    <div class="dep-field dep-mt-sm">
+                        <label for="wrNarrGenre">Genre narrator preset</label>
+                        <select id="wrNarrGenre" class="dep-select">
+                            ${NARRATOR_PRESETS.map(p => html`<option value="${p.id}"${(narr?.presetKey || 'classic-literary') === p.id ? raw(' selected') : ''}>${p.label} — ${p.summary}</option>`)}
+                        </select>
+                    </div>`}
                 ${narrMode === 'preset' && (hasLocalPresets
                     ? html`<div class="dep-field dep-mt-sm"><label for="wrNarrPreset">Voice preset</label><select id="wrNarrPreset" class="dep-select">${raw(selectOptions(presetOpts, narr?.preset || '', 'Choose preset…'))}</select></div>`
                     : html`<div class="dep-muted dep-mt-sm">No local voice presets installed. Add a preset folder or switch to Custom world narrator.</div>`)}
@@ -217,7 +242,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
             </div>
 
             <div class="dep-card dep-card-compact"><div class="dep-card-row">
-                <div><strong>Tone Directors &amp; Dramatic Cues</strong><div class="dep-muted">${plural(Object.keys(draft.voiceTone?.presetRoles || {}).length, 'role map')} · ${plural(Object.keys(draft.voiceTone?.directors || {}).length, 'mood director')} · ${plural(Object.keys(draft.voicePerformance?.cues || {}).length, 'cue profile')}</div></div>
+                <div><strong>Tone Directors &amp; Dramatic Cues</strong><div class="dep-muted">${(draft.voiceDeliveries || []).length ? `${plural(draft.voiceDeliveries.length, 'delivery mood')} · ` : ''}${plural(Object.keys(draft.voiceTone?.presetRoles || {}).length, 'role map')} · ${plural(Object.keys(draft.voiceTone?.directors || {}).length, 'mood director')} · ${plural(Object.keys(draft.voicePerformance?.cues || {}).length, 'cue profile')}</div></div>
                 <button id="btnWrEditTone" type="button" class="dep-chip dep-chip-accent">Edit</button>
             </div></div>
 
@@ -271,9 +296,18 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         bodyRef.querySelector('#wrNarrMode')?.addEventListener('change', (e) => {
             syncActiveForm();
             const m = e.target.value;
-            draft.narrator = m === 'preset' ? { enabled: true, preset: savedSources.dramaticPresets?.[0] || '' }
-                : (m === 'custom' ? { enabled: true, ...NARR_DEFAULTS, instruct: '' } : null);
+            draft.narrator = m === 'genre' ? { enabled: true, presetKey: NARRATOR_PRESETS[0]?.id || 'classic-literary' }
+                : (m === 'preset' ? { enabled: true, preset: savedSources.dramaticPresets?.[0] || '' }
+                    : (m === 'custom' ? { enabled: true, ...NARR_DEFAULTS, instruct: '' } : null));
             render();
+        });
+        onAll('#btnWrAudNarr', () => {
+            if (!syncActiveForm()) return;
+            const n = draft.narrator;
+            if (!n?.enabled) return;
+            const preset = n.presetKey ? NARRATOR_PRESETS_BY_ID[n.presetKey] : null;
+            const sub = preset ? { ...preset.traits, instruct: preset.instruct, seed: preset.seed } : n;
+            void runAudition({ id: 'narrator' }, sub, 'narrator');
         });
         bodyRef.querySelector('#wrImportFile')?.addEventListener('change', async (e) => {
             const file = e.target.files?.[0];
@@ -419,6 +453,7 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         title: 'World Rules & Voice Archetypes',
         bodyHtml: '<div class="dep-muted">Loading…</div>',
         buttons,
+        wide: true,
         onMount: (body) => {
             closed = composing = false;
             bodyRef = body;

@@ -432,7 +432,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
         } catch (err) {
             const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
             const code = typeof err?.code === 'string' && err.code ? err.code : '';
-            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable')
+            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable' || code === 'no_engine')
                 ? err.message
                 : (isTry ? 'Prompt build failed' : safeErrMsg(err, 'Prompt build failed'));
             return res.status(err.status || 500).json({ error: safeMsg, ...(code ? { code } : {}) });
@@ -680,7 +680,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             if (err?.name === 'AbortError' || res.writableEnded) return;
             const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
             const code = typeof err?.code === 'string' && err.code ? err.code : '';
-            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable')
+            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable' || code === 'no_engine')
                 ? err.message
                 : (isTry ? 'Helper unavailable' : safeErrMsg(err, 'Helper failed'));
             return res.status(err.status || 502).json({ error: safeMsg, ...(code ? { code } : {}) });
@@ -711,7 +711,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 return res.sendStatus(503);
             }
             const props = await engine.modelProps();
-            if (!props) return res.sendStatus(502);
+            if (!props) return engine.backend === 'openai-compat' ? res.json({}) : res.sendStatus(502);
             const safeProps = {
                 ...(props.n_ctx !== undefined ? { n_ctx: props.n_ctx } : {}),
                 ...(props.total_slots !== undefined ? { total_slots: props.total_slots } : {}),

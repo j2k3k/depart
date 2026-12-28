@@ -10,6 +10,10 @@ export function renderMemoryTab(ctx) {
     const s = store.activeSettings();
     const meta = store.getMeta();
     const memories = Array.isArray(meta.memories) ? meta.memories : [];
+    const canUpdateSummary = continuity?.canUpdateSummary
+        ? continuity.canUpdateSummary()
+        : memories.some(m => !m.manual && !m.dirty && m.text);
+    const storySummary = String(meta.storySummary || '').trim();
     const total = store.getMessages().length;
     const pending = continuity ? continuity.pendingMemoryCount() : 0;
     const busy = !!continuity?.memoryBusy;
@@ -43,10 +47,12 @@ export function renderMemoryTab(ctx) {
             </div>
             ${busy ? `<div id="memProgressLine" class="dep-muted" style="color:var(--dep-accent);">${escapeHtml(continuity.memoryProgress || 'Working…')}</div>` : ''}
             <div class="dep-row-wrap">
-                <button id="btnCatchUpMem" type="button" class="dep-chip dep-chip-accent" ${busy || store.state.generating.active ? 'disabled' : ''}>Catch up memories${pending ? ` (${pending})` : ''}</button>
-                <button id="btnUpdateSum" type="button" class="dep-chip" ${busy || store.state.generating.active ? 'disabled' : ''}>Update summary</button>
+                <button id="btnCatchUpMem" type="button" class="dep-chip dep-chip-accent" ${busy || store.state.generating.active || pending === 0 ? 'disabled' : ''}>Catch up memories${pending ? ` (${pending})` : ''}</button>
+                <button id="btnUpdateSum" type="button" class="dep-chip" ${busy || store.state.generating.active || !canUpdateSummary ? 'disabled' : ''}>Update summary</button>
                 <button id="btnRebuildMem" type="button" class="dep-chip dep-chip-danger" ${busy || store.state.generating.active ? 'disabled' : ''}>Rebuild</button>
             </div>
+            ${memories.length === 0 && pending === 0 ? '<div class="dep-muted dep-text-2xs">Memories start once earlier passages move out of the AI\'s active window.</div>' : ''}
+            ${storySummary ? `<div id="memSummaryPreview" class="dep-muted dep-text-xs" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;"><strong style="color:var(--dep-text);">Summary:</strong> ${escapeHtml(storySummary)}</div>` : ''}
         </div>
 
         <div id="factsEditorSlot"></div>

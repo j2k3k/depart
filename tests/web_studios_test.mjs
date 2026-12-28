@@ -14,6 +14,7 @@ import { venvPythonPath } from '../server/platform.mjs';
 import { createStore } from '../web/js/store.js';
 import { streamRelayTurn } from '../web/js/stream.js';
 import { createPainterController, getPassageMedia, normalizeImageUrl } from '../web/js/painter.js';
+import { applyGuidedNoteToPrompt, extractRefTags } from '../shared/lib/pictures.js';
 import { createContinuityController } from '../web/js/continuity-ui.js';
 import { createExtrasController } from '../web/js/extras.js';
 import { parseSseEventBlock } from '../web/js/sync.js';
@@ -1829,6 +1830,7 @@ test('Round 2 Track B: World Pack delete reconciliation, Save-as-pack asset pres
     await new Promise(r => setTimeout(r, 15));
     assert.match(plotPicker.innerHTML, /pack::guild/);
     editWrClick();
+    await new Promise(r => setTimeout(r, 15));
     const plotDel = new Map();
     plotWrModal.onMount({
         innerHTML: '', contains: () => false, querySelector: () => null,
@@ -3257,4 +3259,361 @@ test('Cast & Portrait Studio (Phase 3A): tools-cards Size chips, 5-tile contact 
     assert.equal(persistCalls, 0, 'debounce must not save synchronously during rapid flips');
     await new Promise(r => setTimeout(r, 70));
     assert.equal(persistCalls, 1, 'rapid flips must coalesce into exactly 1 story save');
+});
+
+test('paintPassage + (sourceIndex) and Repaint preserve prompt, See title, slot, and refs without LLM roundtrip (Try & normal)', async () => {
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'TryStory',
+        tryId: 'try-paint-reuse-1',
+        character: { name: 'Narrator' },
+        book: 'Chat Book',
+        bookData: { entries: {} },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Clara' } } },
+            { is_user: false, mes: 'Rain taps against the glass while a candle flickers.' },
+        ],
+    });
+    let helperCalls = 0;
+    const dispatched = [];
+    let picSeq = 0;
+    const painter = createPainterController({
+        store,
+        api: {
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: [] }),
+            paintStart: async (payload) => {
+                dispatched.push(payload);
+                return { job: `j-${++picSeq}` };
+            },
+            paintStatus: async ({ job }) => ({
+                phase: 'done',
+                endedAt: Date.now(),
+                results: [{ id: dispatched[dispatched.length - 1].items[0].id, url: `/api/relay/memory/try-paint-reuse-1/${job}.jpg`, seed: 100 + picSeq }],
+            }),
+            deleteImage: async () => ({ ok: true }),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true }, bannerTextEl: { textContent: '' }, bannerCancelBtn: null, lightboxEl: null,
+        runFaithfulHelper: async () => {
+            helperCalls++;
+            return 'Over-the-shoulder view of a lantern glowing beside a rain-streaked window.';
+        },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+
+    // 1. Inside a Try: See paints Picture 1 (1 helper call) -> hitting + (sourceIndex: 0) reuses exact prompt with 0 helper calls!
+    await painter.paintPassage(0, { seeText: 'Lantern beside rain-streaked window', mature: false });
+    assert.equal(helperCalls, 1);
+    const firstMedia = store.state.session.lines[1].extra.media;
+    assert.equal(firstMedia.length, 1);
+    assert.equal(firstMedia[0].title, 'Lantern beside rain-streaked window');
+    assert.match(firstMedia[0].prompt, /rain-streaked window/);
+
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0 });
+    assert.equal(helperCalls, 1, 'hitting + on an existing picture must reuse saved prompt without calling LLM');
+    const afterAdd = store.state.session.lines[1].extra.media;
+    assert.equal(afterAdd.length, 2);
+    assert.equal(afterAdd[1].title, 'Lantern beside rain-streaked window');
+    assert.equal(afterAdd[1].prompt, firstMedia[0].prompt, '+ must preserve the exact visual prompt in a Try');
+    assert.equal(dispatched[1].items[0].prompt, dispatched[0].items[0].prompt);
+    assert.equal(dispatched[1].items[0].refs, false);
+
+    // 2. Outside a Try with refs, excludeNames, poseOverrides: + preserves all, and entering a Try strips [ref:...] cleanly
+    store.state.session.tryId = '';
+    store.state.session.lines[1].extra.media = [{
+        url: 'user/images/Narrator/p1.jpg',
+        type: 'image',
+        title: 'Mira smiling by the hearth',
+        depart: true,
+        prompt: 'Cinematic still of Mira smiling [ref:Mira=user/images/Narrator/mira.jpg]',
+        slot: 'standard',
+        refs: true,
+        excludeNames: ['Rook'],
+        poseOverrides: { mira: 'ref_smiling' },
+    }];
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0 });
+    assert.equal(helperCalls, 1, '+ outside Try must also reuse prompt with 0 LLM calls');
+    assert.equal(dispatched[2].items[0].refs, true);
+    assert.deepEqual(dispatched[2].items[0].exclude_names, ['Rook']);
+    assert.deepEqual(dispatched[2].items[0].pose_overrides, { mira: 'ref_smiling' });
+    assert.match(dispatched[2].items[0].prompt, /\[ref:Mira=/);
+
+    // Repaint in place also reuses prompt with 0 LLM calls
+    await painter.paintPassage(0, { replaceIndex: 0 });
+    assert.equal(helperCalls, 1, 'Repaint must reuse saved prompt with 0 LLM calls');
+    assert.equal(store.state.session.lines[1].extra.media.length, 2);
+
+    // Entering a Try and hitting + on a ref-tagged picture strips [ref:...] and forces refs=false
+    store.state.session.tryId = 'try-strip-2';
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0 });
+    assert.equal(helperCalls, 1);
+    assert.equal(dispatched[4].items[0].refs, false);
+    assert.equal(dispatched[4].items[0].prompt.includes('[ref:'), false, 'Try + reuse must strip portrait [ref:...] tags');
+    assert.equal(dispatched[4].items[0].exclude_names, undefined);
+    assert.equal(dispatched[4].items[0].pose_overrides, undefined);
+
+    // 3. Legacy picture without saved prompt still preserves title & mature slot on + via fallback composeVisualPrompt
+    store.state.session.lines[1].extra.media = [{
+        url: 'user/images/Narrator/legacy.jpg',
+        type: 'image',
+        title: 'Moonlit courtyard',
+        slot: 'mature',
+    }];
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0 });
+    assert.equal(dispatched[5].items[0].slot, 'mature');
+    assert.match(dispatched[5].items[0].prompt, /Moonlit courtyard/);
+});
+
+test('Guided + (Tweak) passage pictures: scene_tweak, prompt steering, Try/mature fallback, Advanced prompt edit & AI rewrite', async () => {
+    // 1. Pure helper checks: applyGuidedNoteToPrompt & extractRefTags
+    const stylePrefix = 'Candid 35mm motion-picture film still, subtle natural film grain';
+    const basePrompt = `${stylePrefix}, Medium shot inside a cottage. Mira frowns beside the hearth. [ref: Mira = user/images/Narrator/mira.jpg]`;
+    assert.deepEqual(extractRefTags(basePrompt), ['[ref: Mira = user/images/Narrator/mira.jpg]']);
+
+    const upgraded = applyGuidedNoteToPrompt(basePrompt, 'warmer firelight, Mira smiling softly', {
+        stylePrefix,
+        extraRefs: ['[ref: Mira = user/images/Narrator/mira_smile.jpg]', '[ref: Bram = user/images/Narrator/bram.jpg]'],
+    });
+    assert.ok(upgraded.startsWith(`${stylePrefix}, warmer firelight, Mira smiling softly. Medium shot inside a cottage.`));
+    assert.ok(upgraded.includes('[ref: Mira = user/images/Narrator/mira_smile.jpg]'));
+    assert.ok(!upgraded.includes('mira.jpg]'), 'upgraded expression portrait must replace duplicate base ref for same character');
+    assert.ok(upgraded.includes('[ref: Bram = user/images/Narrator/bram.jpg]'));
+
+    const stripped = applyGuidedNoteToPrompt(basePrompt, 'cooler moonlight', { stylePrefix, stripRefs: true });
+    assert.equal(stripped.includes('[ref:'), false);
+    assert.ok(stripped.startsWith(`${stylePrefix}, cooler moonlight.`));
+
+    const longBody = `${stylePrefix}, ${'A long descriptive sentence about oak shelves and lanterns. '.repeat(40)} [ref: Mira = user/images/Narrator/mira.jpg]`;
+    const bounded = applyGuidedNoteToPrompt(longBody, 'brighter gold glow', { stylePrefix, maxLen: 260 });
+    assert.ok(bounded.length <= 260);
+    assert.ok(bounded.includes('brighter gold glow'));
+    assert.ok(bounded.endsWith('[ref: Mira = user/images/Narrator/mira.jpg]'), 'budget trimming must never cut trailing ref tags');
+
+    // 2. Full controller workflow: scene_tweak, Try new-shot, Advanced prompt edit, AI rewrite, Replace vs Add, empty validation
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'MainStory',
+        character: { name: 'Narrator' },
+        book: 'Chat Book',
+        bookData: {
+            entries: {
+                1: {
+                    uid: 1,
+                    comment: 'Mira',
+                    depart_type: 'character',
+                    key: ['Mira'],
+                    content: 'Young lantern maker.',
+                    depart_looks: 'Dark braid, wool cloak.',
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                    depart_pose_portraits: { ref_smiling: { url: 'user/images/Narrator/mira_smile.jpg' } },
+                },
+                2: {
+                    uid: 2,
+                    comment: 'Bram',
+                    depart_type: 'character',
+                    key: ['Bram'],
+                    content: 'Harbour watchman.',
+                    depart_looks: 'Grey beard, brass coat.',
+                    depart_portrait: { url: 'user/images/Narrator/bram.jpg' },
+                },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Clara' } } },
+            {
+                is_user: false,
+                mes: 'Mira watches the hearth embers beside a quiet table.',
+                extra: {
+                    media: [{
+                        url: 'user/images/Narrator/p1.jpg',
+                        type: 'image',
+                        title: 'Mira by the hearth',
+                        depart: true,
+                        prompt: basePrompt,
+                        slot: 'standard',
+                        refs: true,
+                    }],
+                    media_index: 0,
+                },
+            },
+        ],
+    });
+
+    let helperCalls = 0;
+    let lastHelperPrompt = '';
+    const dispatched = [];
+    const toasts = [];
+    const openedModals = [];
+    let picSeq = 0;
+
+    const makeMockModalBody = (html) => {
+        const noteEl = { value: '', placeholder: '', addEventListener: () => {} };
+        const promptEl = { value: '', placeholder: '', addEventListener: () => {} };
+        const rewriteEl = html.includes('guidedPaintRewriteAi') ? { checked: false, addEventListener: () => {} } : null;
+        const modeBtns = html.includes('data-guide-mode')
+            ? [
+                { dataset: { guideMode: 'edit' }, classList: { toggle: () => {} }, setAttribute: () => {}, addEventListener: () => {} },
+                { dataset: { guideMode: 'new' }, classList: { toggle: () => {} }, setAttribute: () => {}, addEventListener: () => {} },
+            ]
+            : [];
+        const modeHint = html.includes('guidedPaintModeHint') ? { textContent: '' } : null;
+        return {
+            noteEl,
+            promptEl,
+            rewriteEl,
+            modeBtns,
+            body: {
+                querySelector: (sel) => {
+                    if (sel === '#guidedPaintNote') return noteEl;
+                    if (sel === '#guidedPaintPrompt') return promptEl;
+                    if (sel === '#guidedPaintRewriteAi') return rewriteEl;
+                    if (sel === '#guidedPaintModeHint') return modeHint;
+                    return null;
+                },
+                querySelectorAll: (sel) => (sel === '[data-guide-mode]' ? modeBtns : []),
+            },
+        };
+    };
+
+    const painter = createPainterController({
+        store,
+        api: {
+            listImageModels: async () => ({ standard: [], nsfw: [] }),
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6, loraChars: [] }),
+            paintStart: async (payload) => {
+                dispatched.push(payload);
+                return { job: `g-${++picSeq}` };
+            },
+            paintStatus: async ({ job }) => ({
+                phase: 'done',
+                endedAt: Date.now(),
+                results: [{ id: dispatched[dispatched.length - 1].items[0].id, url: `user/images/Narrator/${job}.jpg`, seed: 200 + picSeq }],
+            }),
+            deleteImage: async () => ({ ok: true }),
+        },
+        toast: (msg, kind) => toasts.push({ msg, kind }),
+        openModal: (cfg) => {
+            const mock = makeMockModalBody(cfg.bodyHtml);
+            let closed = false;
+            const close = () => { closed = true; };
+            cfg.onMount?.(mock.body, { close });
+            const rec = { cfg, mock, isClosed: () => closed, close };
+            openedModals.push(rec);
+            return true;
+        },
+        bannerEl: { hidden: true }, bannerTextEl: { textContent: '' }, bannerCancelBtn: null, lightboxEl: null,
+        runFaithfulHelper: async ({ prompt }) => {
+            helperCalls++;
+            lastHelperPrompt = prompt;
+            return 'Warm candlelit medium shot of Mira smiling softly beside the glowing hearth.';
+        },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+    await painter.refreshImageModels();
+
+    // 2a. Open Guided modal -> empty submit blocked with toast, then submit Edit this picture (+)
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    assert.equal(openedModals.length, 1);
+    assert.equal(openedModals[0].mock.modeBtns.length, 2, 'standard ref-capable picture offers Edit this picture & New shot');
+    assert.equal(openedModals[0].mock.promptEl.value, `${stylePrefix}, Medium shot inside a cottage. Mira frowns beside the hearth.`);
+
+    const addBtn = openedModals[0].cfg.buttons.find(b => b.label === 'Paint another (+)');
+    addBtn.onClick(openedModals[0].close);
+    assert.equal(openedModals[0].isClosed(), false, 'empty note with unchanged prompt must keep modal open');
+    assert.match(toasts.at(-1).msg, /Describe what should change/);
+    assert.equal(dispatched.length, 0);
+
+    openedModals[0].mock.noteEl.value = 'warmer firelight, make Mira smile softly';
+    addBtn.onClick(openedModals[0].close);
+    assert.equal(openedModals[0].isClosed(), true);
+    await new Promise(r => setTimeout(r, 25));
+
+    assert.equal(helperCalls, 0, 'scene_tweak must run directly on warm painter with 0 LLM calls');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].items[0].edit_mode, 'scene_tweak');
+    assert.equal(dispatched[0].items[0].refs, true);
+    assert.ok(dispatched[0].items[0].prompt.includes('[ref: Scene = user/images/Narrator/p1.jpg]'));
+    assert.ok(dispatched[0].items[0].prompt.includes('[ref: Mira = user/images/Narrator/mira_smile.jpg]'), 'named character mood resolves smiling portrait as secondary ref');
+
+    const mediaAfterEdit = store.state.session.lines[1].extra.media;
+    assert.equal(mediaAfterEdit.length, 2);
+    assert.equal(mediaAfterEdit[1].prompt.includes('[ref: Scene ='), false, 'saved item.prompt must NEVER store transient [ref: Scene = ...]');
+    assert.ok(mediaAfterEdit[1].prompt.includes('warmer firelight, make Mira smile softly'));
+    assert.ok(mediaAfterEdit[1].prompt.includes('[ref: Mira = user/images/Narrator/mira_smile.jpg]'));
+
+    // Subsequent plain + on tweaked picture #2 reuses clean savedPrompt with 0 LLM calls & no edit_mode
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 1 });
+    assert.equal(helperCalls, 0);
+    assert.equal(dispatched.length, 2);
+    assert.equal(dispatched[1].items[0].edit_mode, undefined);
+    assert.equal(dispatched[1].items[0].prompt, mediaAfterEdit[1].prompt);
+
+    // 2b. Replace current in scene_tweak replaces in place without growing media array
+    const lenBeforeReplace = store.state.session.lines[1].extra.media.length;
+    await painter.paintPassage(0, {
+        replaceIndex: 1,
+        sourceIndex: 1,
+        guideNote: 'add a brass lantern on the table',
+        guideMode: 'edit',
+    });
+    assert.equal(store.state.session.lines[1].extra.media.length, lenBeforeReplace);
+    assert.equal(dispatched[2].items[0].edit_mode, 'scene_tweak');
+    assert.ok(dispatched[2].items[0].prompt.includes('[ref: Scene = user/images/Narrator/g-1.jpg]'));
+
+    // 2c. Advanced direct prompt edit drops removed character ref (Mira) and attaches newly named character ref (Bram) with 0 LLM calls
+    await painter.paintPassage(0, {
+        replaceIndex: null,
+        sourceIndex: 0,
+        customPrompt: 'Wide shot of Bram checking a brass lantern by the stone quay.',
+        guideMode: 'new',
+    });
+    assert.equal(helperCalls, 0);
+    assert.equal(dispatched[3].items[0].edit_mode, undefined);
+    assert.equal(dispatched[3].items[0].prompt.includes('[ref: Mira ='), false);
+    assert.ok(dispatched[3].items[0].prompt.includes('[ref: Bram = user/images/Narrator/bram.jpg]'));
+
+    // 2d. Advanced Rewrite with story AI calls runFaithfulHelper once with previous prompt + note
+    await painter.paintPassage(0, {
+        replaceIndex: null,
+        sourceIndex: 0,
+        guideNote: 'make it candlelit and gentler',
+        guideMode: 'new',
+        rewriteWithAi: true,
+    });
+    assert.equal(helperCalls, 1);
+    assert.match(lastHelperPrompt, /Previous visual description/);
+    assert.match(lastHelperPrompt, /make it candlelit and gentler/);
+
+    // 2e. Inside a Try: modal hides Edit-this-picture toggle and dispatches New shot with refs=false, 0 LLM calls
+    store.state.session.tryId = 'try-guided-1';
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    assert.equal(openedModals.length, 2);
+    assert.equal(openedModals[1].mock.modeBtns.length, 0, 'Try mode must not offer Edit this picture ref mode');
+    openedModals[1].mock.noteEl.value = 'more mist outside the window';
+    openedModals[1].cfg.buttons.find(b => b.label === 'Paint another (+)').onClick(openedModals[1].close);
+    await new Promise(r => setTimeout(r, 25));
+
+    assert.equal(helperCalls, 1, 'Try guided + must still avoid LLM roundtrip');
+    assert.equal(dispatched[5].items[0].refs, false);
+    assert.equal(dispatched[5].items[0].edit_mode, undefined);
+    assert.equal(dispatched[5].items[0].prompt.includes('[ref:'), false);
+    assert.match(dispatched[5].items[0].prompt, /more mist outside the window/);
+
+    // 2f. Mature slot hides AI rewrite toggle in modal
+    store.state.session.tryId = '';
+    store.state.session.lines[1].extra.media[0].slot = 'mature';
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    assert.equal(openedModals.length, 3);
+    assert.equal(openedModals[2].mock.modeBtns.length, 0);
+    assert.equal(openedModals[2].mock.rewriteEl, null, 'Mature slot must hide story AI rewrite toggle');
 });

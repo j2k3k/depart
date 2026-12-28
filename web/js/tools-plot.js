@@ -5,7 +5,6 @@ import { escapeHtml } from '../../shared/lib/text.js';
 import { writeManualSummary } from '../../shared/lib/continuity.js';
 import { normalizeImageUrl } from './painter.js';
 import { transactMeta } from './persistence.js';
-import { openWorldRulesManager } from './world-rules-ui.js';
 import { renderWorldRuleSourceOptions, importWorldRuleChoice } from './world-rules-model.js';
 
 export function renderPlotTab(ctx) {
@@ -199,20 +198,22 @@ export function renderPlotTab(ctx) {
         if (typeof openModal !== 'function') return;
         capturePlotDraft();
         state.plotSetupOpen = true;
-        openWorldRulesManager({
-            store,
-            api,
-            toast,
-            openModal,
-            voices,
-            onPackSaved: refreshWorldRulesPicker,
-            onApplied: async (rules) => {
-                const res = await onSaveMeta?.();
-                if (!res?.conflicted) toast(`Saved World Rules: ${rules.name}`, 'ok');
-                safeRerender();
-                return res;
-            },
-        });
+        void import('./world-rules-ui.js').then(({ openWorldRulesManager }) => {
+            openWorldRulesManager({
+                store,
+                api,
+                toast,
+                openModal,
+                voices,
+                onPackSaved: refreshWorldRulesPicker,
+                onApplied: async (rules) => {
+                    const res = await onSaveMeta?.();
+                    if (!res?.conflicted) toast(`Saved World Rules: ${rules.name}`, 'ok');
+                    safeRerender();
+                    return res;
+                },
+            });
+        }).catch(() => toast('Could not load World Rules editor.', 'error'));
     });
 
     bodyEl.querySelector('#btnImportWorldRules')?.addEventListener('click', async () => {

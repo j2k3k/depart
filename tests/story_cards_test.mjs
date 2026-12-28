@@ -252,7 +252,7 @@ test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale pr
     const { cardTextWithLooks } = await import('../shared/lib/pictures.js');
     const { normalizeWorldRules, summarizeWorldRules } = await import('../shared/lib/world-rules.js');
 
-    assert.deepEqual(CARD_CAST_FIELDS, ['depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words']);
+    assert.deepEqual(CARD_CAST_FIELDS, ['depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words', 'depart_delivery_mood_words']);
 
     // 1. sanitizeCardCastFields validates limits, omits empty/invalid keys, and cleans mood words
     const cleaned = sanitizeCardCastFields({
@@ -268,12 +268,18 @@ test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale pr
             ref_only: 'pollute',
             ref_empty: 'a, !, ...',
         },
+        depart_delivery_mood_words: {
+            whisper: ' hush, murmur, a, under his breath! ',
+            __proto__: 'pollute',
+            'bad slot!': 'ignored',
+        },
     });
     assert.deepEqual(cleaned, {
         depart_scale: 'tiny',
         depart_scale_note: "comes up to Mira's knee",
         depart_expression_cues: 'ears flatten when upset',
         depart_mood_words: { ref_smiling: 'chuffed, tis, tickled pink' },
+        depart_delivery_mood_words: { whisper: 'hush, murmur, under his breath' },
     });
     assert.deepEqual(sanitizeCardCastFields({ depart_scale: 'colossal', depart_scale_note: '  ', depart_mood_words: {} }), {});
 
@@ -289,6 +295,7 @@ test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale pr
         depart_scale_note: "comes up to Mira's knee",
         depart_expression_cues: 'EARS_FLATTEN_PAINTER_ONLY',
         depart_mood_words: { ref_smiling: 'chuffed' },
+        depart_delivery_mood_words: { whisper: 'murmurs softly' },
     };
     assert.equal(
         cardTextWithLooks(pipEntry),
@@ -304,6 +311,7 @@ test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale pr
     assert.match(projected.content, /How Pipkin always looks: Emerald vest, brass goggles\. \(tiny pet-sized stature; comes up to Mira's knee\)/);
     assert.equal('depart_expression_cues' in projected, false);
     assert.equal('depart_mood_words' in projected, false);
+    assert.equal('depart_delivery_mood_words' in projected, false);
 
     const scanRes = await scanStoryCards({
         chat: [{ is_user: false, mes: 'Pipkin inspects the brass gears.' }],

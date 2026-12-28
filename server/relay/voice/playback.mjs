@@ -14,13 +14,14 @@ import { storyStamp } from '../../storage-core.mjs';
 import { readHeaderSync } from '../../story-files.mjs';
 import { isSafeRegularFileUnderSync } from '../../util.mjs';
 import { matchSayLine, parseSayLine, wordBoundaryRegex } from '../../../shared/lib/text.js';
+import { DELIVERY_TO_SLOT, STANDARD_DELIVERY_SLOTS_BY_KEY } from '../../../shared/lib/voice-traits.js';
 import { anySignal, raceAbort } from '../llm-backend.mjs';
 import { defaultAnchors, storybookPerformance } from './anchors.mjs';
 import { resolveArchetypeSpec } from './archetypes.mjs';
-import { narrator, narration, resolveNarratorVoice, synthesisRequest } from './design.mjs';
+import { isArchetypeRecipe, narrator, narration, resolveNarratorVoice, synthesisRequest } from './design.mjs';
 import {
     PLAYER, deliveries, styles, parsePassage, literalSpans, splitSpeech, withReactions,
-    resolveSpeaker, startAttribution, speechChunks, speechJoins,
+    resolveSpeaker, startAttribution, speechChunks, speechJoins, applyMoodDeliveries,
     LOOKBACK, ARCHETYPE_HISTORY, sceneBreak, priorStamp,
     recentArchetypeSpeakers, automaticArchetype,
 } from './script.mjs';
@@ -108,11 +109,13 @@ export function readRows(ctx) {
 
 export function voiceStateStamp(ctx) {
     const rulesHash = hash(ctx.meta?.depart?.worldRules ?? null).slice(0, 12);
+    const snap = ctx.session?.snapshot?.();
+    const voicePrefsHash = snap ? hash([snap.narratorPreset || '', snap.playerMode || 'inherit', snap.autoVariety !== false]).slice(0, 8) : '';
     const extra = Array.isArray(ctx.meta?.depart?.extraBooks) ? ctx.meta.depart.extraBooks : [];
     if (ctx.held) {
         const revs = [...ctx.held.bookRevisions].map(([name, rev]) => `${name}:${rev}`).join(',');
         const extraStamps = extra.filter(safe).map(b => `${b}=${storyStamp(path.join(ctx.dirs.worlds, sanitize(b + '.json')))}`).join('|');
-        return `try:${ctx.held.version}:${revs}:${ctx.saveSeq || 0}:${rulesHash}:${extraStamps}`;
+        return `try:${ctx.held.version}:${revs}:${ctx.saveSeq || 0}:${rulesHash}:${voicePrefsHash}:${extraStamps}`;
     }
     const own = ctx.meta.book;
     const names = new Set([own, ...extra, ...(ctx.meta.depart?.isolate ? [] : ctx.books)]);
@@ -121,7 +124,7 @@ export function voiceStateStamp(ctx) {
         if (!safe(book)) continue;
         books.push(`${book}=${storyStamp(path.join(ctx.dirs.worlds, sanitize(book + '.json')))}`);
     }
-    return `file:${storyStamp(ctx.key)}:${ctx.saveSeq || 0}:${rulesHash}:${books.join('|')}`;
+    return `file:${storyStamp(ctx.key)}:${ctx.saveSeq || 0}:${rulesHash}:${voicePrefsHash}:${books.join('|')}`;
 }
 
 export function findCard(ctx, rows, id) {
@@ -306,11 +309,14 @@ async function readNarratorAudio(entry, signal) {
 /* ================================================================== */
 export async function planPassage({ ctx, body, signal, draft, deps }) {
     const {
-        rows, choices, player, preferred, live, busy, shareCast, castPassage, predict, worldRules = null,
+        rows, choices, player, playerDefault = null, preferred, live, busy, shareCast, castPassage, predict, worldRules = null,
     } = deps;
     const { session } = ctx;
     const { index, mode } = body;
     check(Number.isSafeInteger(index) && index >= 0 && ['full', 'dialogue', 'narrator'].includes(mode));
+    const playerMode = session.getPlayerMode?.() || 'inherit';
+    const hasStoryPlayer = playerMode !== 'off' && Boolean(session.info?.('@player')?.attached);
+    const effectiveHasPlayer = playerMode !== 'off' && Boolean(hasStoryPlayer || playerDefault || player);
     const chat = ctx.read(index);
     const message = chat[index + 1];
     if (!message || message.mes !== body.expected) throw new SpeechError('voice_passage');
@@ -320,25 +326,25 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
     const thirdPersonSpeakers = !message.is_user && mode !== 'narrator' ? recentArchetypeSpeakers(chat, index, worldRules) : new Map();
     let spans, castPrior, decisions, scene, reactionMask = null;
     if (message.is_user || mode === 'narrator') {
-        spans = passage(message, mode, player, null, worldRules);
+        spans = passage(message, mode, effectiveHasPlayer ? (player || { id: '@player' }) : null, null, worldRules);
         if (mode === 'narrator') for (const span of spans) span.speaker = '';
     } else {
         let name = ctx.meta.depart?.playerName;
-        if (!name && player) {
+        if (!name && effectiveHasPlayer) {
             name = chat.slice(Math.max(1, index - ARCHETYPE_HISTORY), index + 2).findLast(m => m?.is_user && !m.is_system)?.name;
             if (!name && index > ARCHETYPE_HISTORY) {
                 name = ctx.read().slice(1, index + 2).findLast(m => m?.is_user && !m.is_system)?.name;
             }
         }
         const defaults = choices.map(p => p.defaultFor).filter(Boolean);
-        const playerName = player && typeof name === 'string' ? name : '';
-        if (!draft) ctx.roster = { defaults, playerName, hasPlayer: !!player };
-        const task = passageCast(ctx, chat, index, rows, defaults, thirdPersonSpeakers, playerName, !!player, previousConversation, worldRules);
+        const playerName = effectiveHasPlayer && typeof name === 'string' ? name : '';
+        if (!draft) ctx.roster = { defaults, playerName, hasPlayer: effectiveHasPlayer };
+        const task = passageCast(ctx, chat, index, rows, defaults, thirdPersonSpeakers, playerName, effectiveHasPlayer, previousConversation, worldRules);
         scene = task.scene;
         if (!ctx.held && !draft && task.unresolved()) {
             const replaying = ctx.replay.contains(m => m.index === index && m.stamp === stamp && m.mode === mode);
             const warm = (mode === 'full' && !task.spans[0]?.dialogue) ||
-                (player && task.spans.some(s => s.dialogue && s.speaker === PLAYER));
+                (effectiveHasPlayer && task.spans.some(s => s.dialogue && s.speaker === PLAYER));
             const current = () => {
                 const latest = ctx.read(index);
                 const line = latest[index + 1];
@@ -359,7 +365,8 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
     live();
     const expressive = new Map();
     if (mode !== 'narrator') {
-        if (player?.styles && spans.some(s => s.speaker === PLAYER)) expressive.set(PLAYER, player.id);
+        if (effectiveHasPlayer && !hasStoryPlayer && !playerDefault && player?.styles && spans.some(s => s.speaker === PLAYER)) expressive.set(PLAYER, player.id);
+        else if (effectiveHasPlayer && spans.some(s => s.speaker === PLAYER)) expressive.set(PLAYER, '@auto');
         for (const p of choices) {
             if (!p.styles || !p.defaultFor || p.forPlayer) continue;
             const match = lookup(p.defaultFor, rows);
@@ -378,13 +385,20 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
                 if (row?.entry.disable) continue;
                 const info = session.info(id);
                 const prevRecipe = snapRecipes.find(r => r.id === id)?.recipe;
-                if (info.attached && prevRecipe?.version !== 3) continue;
+                if (info.attached && !isArchetypeRecipe(prevRecipe)) continue;
                 const auto = !info.attached ? automaticArchetype(label, row?.entry, chat, index, prevRecipe, worldRules) : null;
                 const spec = auto?.spec || resolveArchetypeSpec(prevRecipe, worldRules.voiceArchetypes);
                 const cuePreset = spec?.dramaticPreset && choices.find(p => p.id === spec.dramaticPreset && p.styles);
                 if (cuePreset) expressive.set(id, cuePreset.id);
             }
         }
+        // Enable zero-Apple deterministic delivery (Layer A + saved Layer B Delivery Takes) for all remaining speakers.
+        for (const id of new Set(spans.map(s => s.speaker).filter(s => s && !expressive.has(s)))) {
+            expressive.set(id, '@auto');
+        }
+    }
+    if (!message.is_user && mode !== 'narrator') {
+        applyMoodDeliveries(spans, { worldRules, findRow: (id) => (id !== PLAYER ? findCard(ctx, rows, id) : null) });
     }
     const carried = !message.is_user && continuingDelivery(chat, index, spans, expressive, scene?.prior, voiceTone, worldRules);
     if (carried) {
@@ -403,8 +417,9 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
         ctx.plans.delete(oldest);
     }
     ctx.plans.set(token, plan);
-    if (!ctx.held && !draft && !message.is_user && expressive.size && !busy()) {
-        const jobs = toneJobs(chat, index, spans, chunks, sources, expressive, scene?.prior, voiceTone, worldRules);
+    const appleExpressive = new Map([...expressive].filter(([, v]) => v && v !== '@auto'));
+    if (!ctx.held && !draft && !message.is_user && appleExpressive.size && !busy()) {
+        const jobs = toneJobs(chat, index, spans, chunks, sources, appleExpressive, scene?.prior, voiceTone, worldRules);
         if (jobs.length) {
             plan.prior = priorStamp(chat, index);
             predict(ctx, plan, jobs);
@@ -417,7 +432,7 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
         : decisions?.some(d => d.source !== 'explicit') ? 'context' : 'explicit';
     const playerDisplay = String(ctx.meta.depart?.playerName || '').trim() || 'You';
     const parts = chunks.map(c => {
-        if (!c.speaker) return { kind: 'narrator', label: 'Narrator' };
+        if (!c.speaker) return { kind: 'narrator', label: 'Narrator', speakerId: '@narrator' };
         if (c.speaker === PLAYER) return { kind: 'player', label: playerDisplay, speakerId: PLAYER };
         const label = ctx.labels.get(c.speaker) || 'Character';
         const row = findCard(ctx, rows, c.speaker);
@@ -425,15 +440,15 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
             kind: 'character',
             label,
             speakerId: c.speaker,
-            ...(row?.entry?.uid !== undefined ? { cardUid: Number(row.entry.uid) } : {}),
+            ...(row?.entry?.uid !== undefined ? { cardUid: Number(row.entry.uid), cardBook: row.book } : {}),
         };
     });
-    return { token, count: chunks.length, hasPlayer: !!player, joins: speechJoins(chunks), parts, casting, evidence };
+    return { token, count: chunks.length, hasPlayer: effectiveHasPlayer, joins: speechJoins(chunks), parts, casting, evidence };
 }
 
 export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
     const {
-        rows, choices, allChoices = null, player, options, preferred, live, design,
+        rows, choices, allChoices = null, player, readPlayerDefault = null, options, preferred, live, design,
         busy, worker, ahead, worldRules = null, cancelPreseed = null, anchors = defaultAnchors,
     } = deps;
     const { session, store } = ctx;
@@ -447,8 +462,12 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
     if (plan.mode !== 'narrator' && !source.is_user && hash([...recentArchetypeSpeakers(chat, plan.index, worldRules)]) !== plan.thirdPersonHash) {
         throw new SpeechError('voice_passage');
     }
-    const spans = passage(source, plan.mode, player, plan.reactionMask, worldRules);
+    const playerMode = session.getPlayerMode?.() || 'inherit';
+    const spans = passage(source, plan.mode, playerMode !== 'off' ? (player || { id: '@player' }) : null, plan.reactionMask, worldRules);
     spans.forEach((span, i) => { span.speaker = plan.speakers[i]; });
+    if (!source.is_user && plan.mode !== 'narrator') {
+        applyMoodDeliveries(spans, { worldRules, findRow: (id) => (id !== PLAYER ? findCard(ctx, rows, id) : null) });
+    }
     if (plan.carried) for (const [i, style] of plan.carried) spans[i].style = style;
     const parts = speechChunks(spans, plan.mode, plan.expressive);
     const chunk = check(parts[body.part]);
@@ -460,10 +479,18 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
         if (plan.mode !== 'narrator' && first?.dialogue && !first.speaker) return;
         return renderClip(signal);
     }
+    const narratorPreset = session.getNarratorPreset?.() || '';
+    const narrSpec = resolveNarratorVoice(worldRules, anchors, { narratorPreset });
+    const narrInfo = session.info?.('@narrator') || null;
+    const playerInfo = session.info?.('@player') || null;
+    const userPlayerMeta = (!playerInfo?.attached && playerMode !== 'off' && typeof readPlayerDefault === 'function')
+        ? readPlayerDefault({ includeAudio: false })
+        : null;
+    const hasCustomPlayer = playerMode === 'off' || Boolean(playerInfo?.attached || userPlayerMeta);
     if (chunk.reaction || (chunk.style === 'scream' && /^a+h+[!?.…—]*$/i.test(chunk.text))) {
         live();
         const id = chunk.speaker;
-        const p = id === PLAYER ? player : preferred(id);
+        const p = id === PLAYER ? (hasCustomPlayer ? null : player) : preferred(id);
         const saved = id !== PLAYER && session.info(id);
         if (p && p.id === plan.expressive.get(id) && (!saved?.attached || saved.preset === p.id)) {
             const reaction = p.styles?.[chunk.style];
@@ -475,7 +502,6 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
         }
         if (chunk.reaction && !reactionLine) return { skipped: true };
     }
-    const narrSpec = resolveNarratorVoice(worldRules, anchors);
     const meta = { index: plan.index, stamp: plan.stamp, mode: plan.mode };
     const prior = priorStamp(chat, plan.index);
     const words = chunk.text.toLowerCase();
@@ -483,9 +509,18 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
         words.includes(entry.comment.toLowerCase());
     const revisions = list => list.filter(applies).map(r => r.revision);
     const revision = hash(revisions(rows));
-    const key = narrSpec.isDefault
+    const customVoiceStamp = hash([
+        narrSpec.key,
+        narrInfo?.recipe || null,
+        narrInfo?.deliveryTakes || null,
+        playerMode,
+        playerInfo?.recipe || null,
+        playerInfo?.deliveryTakes || null,
+        userPlayerMeta?.updatedAt || 0,
+    ]).slice(0, 16);
+    const key = narrSpec.isDefault && !narrInfo?.attached && !playerInfo?.attached && !userPlayerMeta && playerMode === 'inherit'
         ? hash([meta, body.part, chunk, prior, plan.thirdPersonHash, revision, choices])
-        : hash([meta, body.part, chunk, prior, plan.thirdPersonHash, revision, choices, narrSpec.key]);
+        : hash([meta, body.part, chunk, prior, plan.thirdPersonHash, revision, choices, customVoiceStamp]);
     const result = await ctx.replay.read(key, meta, signal, renderClip);
     live();
     return result;
@@ -493,102 +528,132 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
     async function renderClip(clipSignal) {
         const clipLive = () => { clipSignal.throwIfAborted(); check(ctx.current()); };
         if (!draft) cancelPreseed?.(chunk.speaker || '');
-        let reference;
+        let reference = null;
+        let audio = null;
+        let wav = null;
+        let identity = null;
         let line = reactionLine?.text ?? chunk.text;
-        if (chunk.speaker === PLAYER) {
-            if (player) reference = { audio: player.read(), preset: player.id, recipe: { seed: player.seed } };
-        } else if (chunk.speaker) {
-            const id = chunk.speaker;
-            const row = findCard(ctx, rows, id);
-            if (!row?.entry.disable && lookup(ctx.labels.get(id), rows)) {
-                const previous = session.info(id);
-                const preset = !previous.attached && preferred(id);
-                const prevRecipe = options.recipes.find(r => r.id === id)?.recipe;
-                try {
-                    if (preset) {
-                        reference = { audio: preset.read(), preset: preset.id, recipe: { seed: preset.seed } };
-                    } else if (draft) {
-                        reference = session.listen(id);
-                    } else {
-                        ctx.hasVoices = true;
-                        const label = ctx.labels.get(id);
-                        const auto = !previous.attached && automaticArchetype(label, row?.entry, chat, plan.index, prevRecipe, worldRules);
-                        reference = await session.forPlayback(id, design(row?.entry, '', label + ' speaking. ' + source.mes.slice(0, 480)), auto);
-                    }
-                } catch { /* fall back to narration */ }
-                clipLive();
-                if (!draft && !preset && reference && !reference.attached && (!previous.remembered ||
-                    reference.recipe.archetype !== prevRecipe?.archetype ||
-                    reference.recipe.subtype !== prevRecipe?.subtype)) store?.checkpoint();
-            }
-        }
-        const combined = anySignal([ctx.lifetime.signal, clipSignal]);
-        const keep = !!reference || !chunk.speaker;
-        if (!draft && reference && !reference.attached && !reference.preset && chunk.speaker) meta.temporary = chunk.speaker;
-        if (!reference && !narrSpec.isDefault && narrSpec.preset) {
-            const np = choices.find(c => c.id === narrSpec.preset) || allChoices?.find(c => c.id === narrSpec.preset);
-            if (np) reference = { audio: np.read(), transcript: np.transcript, preset: np.id, recipe: { seed: np.seed } };
-        }
-        if (draft && !reference) {
-            if (chunk.speaker) return;
-            if (narrSpec.isDefault) {
-                const audio = anchors.readStorybook('narrator');
-                if (!audio) return;
-                reference = { audio, transcript: narrSpec.request.text, recipe: narrator };
-            } else {
-                const cachedNarr = ctx.narratorCache?.get(narrSpec.key);
-                if (!cachedNarr) return;
-                reference = { audio: await readNarratorAudio(cachedNarr, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
-            }
-        }
-        if (!reference) {
-            const cache = getNarratorCache(ctx);
-            let entry = cache.get(narrSpec.key);
-            if (!entry) {
-                if (ctx.lifetime.signal.aborted) throw ctx.lifetime.signal.reason;
-                evictOldestNarrators(cache, 3);
-                const controller = new AbortController();
-                const narrSignal = controller.signal;
-                const task = worker.directTts
-                    ? silentRefWav()
-                    : (narrSpec.isDefault
-                        ? (anchors.readStorybook('narrator') || renderTagged(worker, ctx, narrSpec.request || narration, narrSignal))
-                        : ctx.render(narrSpec.request, narrSignal));
-                entry = { controller, promise: null, audio: null, waiters: 0, disposed: false };
-                entry.promise = Promise.resolve(task).then(buf => {
-                    if (entry.disposed && entry.waiters === 0) {
-                        buf?.fill?.(0);
-                        return null;
-                    }
-                    entry.audio = buf;
-                    return buf;
-                }, error => {
-                    if (cache.get(narrSpec.key) === entry) cache.delete(narrSpec.key);
-                    throw error;
-                });
-                entry.promise.catch(() => {});
-                cache.set(narrSpec.key, entry);
-            }
-            reference = { audio: await readNarratorAudio(entry, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
-        }
-        clipLive();
-        for (const row of rows) {
-            if (row.entry.disable || !line.toLowerCase().includes(row.entry.comment.toLowerCase())) continue;
-            const pronunciation = session.info(session.speakerId(row.entry.comment)).pronunciation;
-            line = pronounce(line, row.entry.comment, pronunciation);
-        }
-        for (const p of choices) {
-            if (!p.defaultFor || !p.pronunciation) continue;
-            const match = lookup(p.defaultFor, rows);
-            if (!match) continue;
-            const id = session.speakerId(match.identity);
-            if (preferred(id) !== p || session.info(id).attached) continue;
-            line = pronounce(line, p.defaultFor, p.pronunciation);
-        }
-        let { audio } = reference;
-        let wav;
-        let identity;
         try {
+            if (chunk.speaker === PLAYER) {
+                if (playerMode !== 'off') {
+                    const storyPlayer = session.readSpecial?.('@player', { includeTakes: true });
+                    if (storyPlayer) {
+                        reference = storyPlayer;
+                    } else {
+                        const userDef = typeof readPlayerDefault === 'function' ? readPlayerDefault({ includeAudio: true }) : null;
+                        if (userDef) {
+                            reference = {
+                                audio: userDef.audio || (worker.directTts ? silentRefWav() : null),
+                                recipe: userDef.recipe,
+                                transcript: userDef.transcript || '',
+                                attached: true,
+                            };
+                        } else if (player) {
+                            reference = { audio: player.read(), preset: player.id, recipe: { seed: player.seed } };
+                        }
+                    }
+                }
+            } else if (chunk.speaker) {
+                const id = chunk.speaker;
+                const row = findCard(ctx, rows, id);
+                if (!row?.entry.disable && lookup(ctx.labels.get(id), rows)) {
+                    const previous = session.info(id);
+                    const preset = !previous.attached && preferred(id);
+                    const prevRecipe = options.recipes.find(r => r.id === id)?.recipe;
+                    try {
+                        if (preset) {
+                            reference = { audio: preset.read(), preset: preset.id, recipe: { seed: preset.seed } };
+                        } else if (draft) {
+                            reference = session.listen(id);
+                        } else {
+                            ctx.hasVoices = true;
+                            const label = ctx.labels.get(id);
+                            const auto = !previous.attached && automaticArchetype(label, row?.entry, chat, plan.index, prevRecipe, worldRules);
+                            reference = await session.forPlayback(id, design(row?.entry, '', label + ' speaking. ' + source.mes.slice(0, 480)), auto);
+                        }
+                    } catch { /* fall back to narration */ }
+                    clipLive();
+                    if (!draft && !preset && reference && !reference.attached && (!previous.remembered ||
+                        reference.recipe.archetype !== prevRecipe?.archetype ||
+                        reference.recipe.subtype !== prevRecipe?.subtype)) store?.checkpoint();
+                }
+            } else {
+                // Narrator chunk: check per-story custom `@narrator` override first.
+                const customNarr = session.readSpecial?.('@narrator', { includeTakes: true });
+                if (customNarr) reference = customNarr;
+            }
+            const combined = anySignal([ctx.lifetime.signal, clipSignal]);
+            const keep = !!reference || !chunk.speaker;
+            if (!draft && reference && !reference.attached && !reference.preset && chunk.speaker) meta.temporary = chunk.speaker;
+            if (!reference && !narrSpec.isDefault && narrSpec.preset) {
+                const np = choices.find(c => c.id === narrSpec.preset) || allChoices?.find(c => c.id === narrSpec.preset);
+                if (np) reference = { audio: np.read(), transcript: np.transcript, preset: np.id, recipe: { seed: np.seed } };
+            }
+            if (draft && !reference) {
+                if (chunk.speaker) return;
+                if (narrSpec.isDefault) {
+                    const sbAudio = anchors.readStorybook('narrator');
+                    if (!sbAudio) return;
+                    reference = { audio: sbAudio, transcript: narrSpec.request.text, recipe: narrator };
+                } else {
+                    const cachedNarr = ctx.narratorCache?.get(narrSpec.key);
+                    if (!cachedNarr) return;
+                    reference = { audio: await readNarratorAudio(cachedNarr, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
+                }
+            }
+            if (!reference) {
+                const cache = getNarratorCache(ctx);
+                let entry = cache.get(narrSpec.key);
+                if (!entry) {
+                    if (ctx.lifetime.signal.aborted) throw ctx.lifetime.signal.reason;
+                    evictOldestNarrators(cache, 3);
+                    const controller = new AbortController();
+                    const narrSignal = controller.signal;
+                    const task = worker.directTts
+                        ? silentRefWav()
+                        : (narrSpec.isDefault
+                            ? (anchors.readStorybook('narrator') || renderTagged(worker, ctx, narrSpec.request || narration, narrSignal))
+                            : ctx.render(narrSpec.request, narrSignal));
+                    entry = { controller, promise: null, audio: null, waiters: 0, disposed: false };
+                    entry.promise = Promise.resolve(task).then(buf => {
+                        if (entry.disposed && entry.waiters === 0) {
+                            buf?.fill?.(0);
+                            return null;
+                        }
+                        entry.audio = buf;
+                        return buf;
+                    }, error => {
+                        if (cache.get(narrSpec.key) === entry) cache.delete(narrSpec.key);
+                        throw error;
+                    });
+                    entry.promise.catch(() => {});
+                    cache.set(narrSpec.key, entry);
+                }
+                reference = { audio: await readNarratorAudio(entry, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
+            }
+            // Handle WAV-less OpenAI-TTS custom recipes safely on MLX/OpenAI-TTS.
+            if (!reference.audio) {
+                if (worker.directTts) {
+                    reference.audio = silentRefWav();
+                } else if (reference.recipe) {
+                    reference.audio = await ctx.render(synthesisRequest(reference.recipe, null, anchors), combined);
+                }
+            }
+            clipLive();
+            for (const row of rows) {
+                if (row.entry.disable || !line.toLowerCase().includes(row.entry.comment.toLowerCase())) continue;
+                const pronunciation = session.info(session.speakerId(row.entry.comment)).pronunciation;
+                line = pronounce(line, row.entry.comment, pronunciation);
+            }
+            for (const p of choices) {
+                if (!p.defaultFor || !p.pronunciation) continue;
+                const match = lookup(p.defaultFor, rows);
+                if (!match) continue;
+                const id = session.speakerId(match.identity);
+                if (preferred(id) !== p || session.info(id).attached) continue;
+                line = pronounce(line, p.defaultFor, p.pronunciation);
+            }
+            audio = reference.audio;
             const preset = reference.preset
                 ? check(choices.find(p => p.id === reference.preset) || allChoices?.find(p => p.id === reference.preset))
                 : null;
@@ -596,7 +661,7 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                 audio.fill(0);
                 audio = preset.read();
             }
-            const archSpec = !preset && reference.recipe?.version === 3
+            const archSpec = !preset && isArchetypeRecipe(reference.recipe)
                 ? resolveArchetypeSpec(reference.recipe, worldRules?.voiceArchetypes)
                 : null;
             const inheritedPreset = archSpec?.dramaticPreset
@@ -604,7 +669,8 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                 : null;
             const cueSource = preset || inheritedPreset;
             let take = preset;
-            const eligible = cueSource && plan.expressive.get(chunk.speaker) === cueSource.id;
+            const exprId = plan.expressive.get(chunk.speaker);
+            const eligible = cueSource && exprId === cueSource.id;
             let style = chunk.style;
             if (eligible && !style && plan.prior && !plan.tone?.signal.aborted && priorStamp(chat, plan.index) === plan.prior) {
                 if (plan.tone && !plan.styles.has(body.part)) {
@@ -613,8 +679,12 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                 }
                 if (!plan.tone?.signal.aborted) style = plan.styles.get(body.part);
             }
+            // 1) Check preset / archetype dramatic styles first.
+            let usedCustomTake = false;
             const allowedStyle = !preset ? (deliveries.includes(style) ? style : undefined) : style;
-            const alternate = eligible && allowedStyle && cueSource.styles?.[allowedStyle];
+            const alternate = eligible && allowedStyle && cueSource.styles && Object.hasOwn(cueSource.styles, allowedStyle)
+                ? cueSource.styles[allowedStyle]
+                : null;
             if (alternate && (preset || alternate.performance?.delivery)) {
                 try {
                     const checked = alternate.read();
@@ -623,7 +693,60 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                     audio = checked;
                     take = alternate;
                 } catch { /* fallback to normal take */ }
+            } else if (style && reference.deliveryTakes) {
+                // 2) Route to saved per-character Layer B Delivery Take (exact slot key first, then DELIVERY_TO_SLOT alias).
+                const mappedSlot = Object.hasOwn(reference.deliveryTakes, style)
+                    ? style
+                    : (Object.hasOwn(DELIVERY_TO_SLOT, style) ? DELIVERY_TO_SLOT[style] : '');
+                const customTake = mappedSlot && Object.hasOwn(reference.deliveryTakes, mappedSlot)
+                    ? reference.deliveryTakes[mappedSlot]
+                    : null;
+                if (customTake?.audio) {
+                    audio.fill(0);
+                    audio = Buffer.from(customTake.audio);
+                    take = {
+                        transcript: customTake.transcript || '',
+                        seed: customTake.seed ?? reference.recipe.seed,
+                        performance: {
+                            temperature: Number.isFinite(customTake.temperature) ? customTake.temperature : 0.78,
+                            top_p: 0.95,
+                            delivery: style,
+                        },
+                    };
+                    usedCustomTake = true;
+                }
             }
+            // Zero any unused cloned deliveryTakes buffers immediately.
+            if (reference.deliveryTakes) {
+                for (const dt of Object.values(reference.deliveryTakes)) dt?.audio?.fill?.(0);
+                reference.deliveryTakes = null;
+            }
+
+            // Build Layer A performance parameters when style is active without an explicit take.
+            const resolvedSlotKey = style ? (Object.hasOwn(DELIVERY_TO_SLOT, style) ? DELIVERY_TO_SLOT[style] : style) : '';
+            const slotMeta = resolvedSlotKey && Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, resolvedSlotKey)
+                ? STANDARD_DELIVERY_SLOTS_BY_KEY[resolvedSlotKey]
+                : null;
+            const customSlotMeta = (!slotMeta && resolvedSlotKey && Array.isArray(worldRules?.voiceDeliveries))
+                ? worldRules.voiceDeliveries.find(d => d?.key === resolvedSlotKey)
+                : null;
+            let performance = take?.performance
+                ? { ...take.performance }
+                : (reference.recipe === narrator || isArchetypeRecipe(reference.recipe)
+                    ? { ...storybookPerformance }
+                    : undefined);
+            if (style) {
+                const layerATemp = style === 'whisper' || style === 'shy' ? 0.70
+                    : style === 'angry' || style === 'excited' ? 0.86
+                    : 0.78;
+                performance = {
+                    ...(performance || { temperature: layerATemp, top_p: 0.95 }),
+                    delivery: style,
+                };
+            }
+            const targetPeak = style === 'whisper' ? (usedCustomTake ? 0.68 : 0.62) : undefined;
+            const language = reference.recipe?.language || 'english';
+
             let voiceHint;
             if (worker.directTts) {
                 let instruct = '';
@@ -633,8 +756,19 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                 if (!instruct && (!chunk.speaker || !reference.preset)) {
                     instruct = narrSpec.request?.instruct || '';
                 }
+                const moodHint = slotMeta?.openaiMoodHint || customSlotMeta?.instructHint || '';
+                if (moodHint) {
+                    instruct = [instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
+                }
+                const baseSpeed = Number.isFinite(reference.recipe?.speed) ? reference.recipe.speed : 1.0;
+                const speedNudge = slotMeta?.openaiSpeedNudge || 1.0;
+                const effectiveSpeed = Math.round(Math.min(1.35, Math.max(0.75, baseSpeed * speedNudge)) * 100) / 100;
                 voiceHint = {
                     instruct,
+                    ttsVoice: reference.recipe?.ttsVoice || '',
+                    speed: effectiveSpeed,
+                    autoVariety: session.getAutoVariety?.() !== false,
+                    seed: reference.recipe?.seed,
                     preset: preset?.id || reference.preset || '',
                     speaker: chunk.speaker && chunk.speaker !== PLAYER ? (ctx.labels.get(chunk.speaker) || '') : '',
                     ...(reference.recipe?.archetype ? { archetype: reference.recipe.archetype } : {}),
@@ -644,14 +778,14 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
             const job = {
                 audio,
                 transcript: take?.transcript ?? reference.transcript,
+                language,
                 ...(identity && { identity }),
                 ...(reactionLine ?? spokenLine(take, line.slice(0, 450), reference.recipe.seed)),
-                ...(take?.performance ? { performance: take.performance }
-                    : reference.recipe === narrator || reference.recipe.version === 3
-                        ? { performance: storybookPerformance } : {}),
+                ...(performance ? { performance } : {}),
+                ...(targetPeak !== undefined ? { target_peak: targetPeak } : {}),
                 ...(voiceHint && { voiceHint }),
             };
-            const progressive = !body.part && job.text.length >= 32 && !(style === 'sob' && take?.readBreath);
+            const progressive = !body.part && job.text.length >= 32 && Boolean(job.transcript) && !(style === 'sob' && take?.readBreath);
             if (draft) {
                 clipLive();
                 if (!busy()) ahead.stage(draft.owner, draft.turn, plan.stamp, tagJob(draft.owner, job), progressive);
@@ -709,9 +843,13 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
             wav = null;
             return rendered;
         } finally {
-            audio.fill(0);
-            identity?.fill(0);
-            wav?.fill(0);
+            if (reference?.deliveryTakes) {
+                for (const dt of Object.values(reference.deliveryTakes)) dt?.audio?.fill?.(0);
+            }
+            if (reference?.audio && reference.audio !== audio) reference.audio.fill(0);
+            audio?.fill?.(0);
+            identity?.fill?.(0);
+            wav?.fill?.(0);
         }
     }
 }

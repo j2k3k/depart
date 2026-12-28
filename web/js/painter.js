@@ -24,6 +24,10 @@ import {
     isPaintedPicture,
     buildDirectPrompt,
     assemblePaintPrompt,
+    stripRefTags,
+    extractRefTags,
+    applyGuidedNoteToPrompt,
+    resolveScenePortraitRefs,
 } from '../../shared/lib/pictures.js';
 import { escapeRegex, wordBoundaryRegex } from '../../shared/lib/text.js';
 
@@ -91,6 +95,16 @@ function waitWhileHiddenOrDelay(ms, signal, { waitForVisible = false } = {}) {
     });
 }
 
+export function describeRefOffReason(offReason, modelFallback) {
+    if (offReason === 'provider') {
+        return "Your image server doesn't support painting from a reference. Repaint or upload a photo instead.";
+    }
+    if (offReason === 'auto-no-ref') {
+        return 'Tweak and Expressions need a reference-capable mflux model (Qwen-Image-2.1 or FLUX.2-klein) installed. Repaint or upload a photo instead.';
+    }
+    return modelFallback || "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
+}
+
 export function normalizeImageUrl(url) {
     const raw = String(url || '').trim();
     if (!raw || raw.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
@@ -132,6 +146,7 @@ export function createPainterController({
 }) {
     let activeJob = null; // { id, controller, generation, tryId }
     let deletingImage = false;
+    const deletingImages = new Set();
     let pendingFlip = null; // { gen, msgIndex, msg, savedIdx, timer }
     let imageModels = { available: false, checked: false, standard: [], nsfw: [], defaultStandard: '', defaultNsfw: '' };
     // Cached ping capabilities (refreshed on story open / World Rules save) so previewNextShot() stays synchronous.
@@ -223,13 +238,85 @@ export function createPainterController({
     /** Story Card portrait-button gating: `{ offline, refsEnabled, offReason }` (offline = painter missing). */
     function portraitRefState() {
         const caps = refCaps({ mature: false });
-        return { offline: Boolean(imageModels.checked && !imageModels.available), refsEnabled: caps.refsEnabled, offReason: caps.offReason };
+        let offReason = caps.offReason;
+        if (!caps.refsEnabled && offReason === 'model') {
+            const selected = String(store.activeSettings().paintStandardModel || 'auto').trim();
+            const hasAnyRefModel = Boolean(paintCaps.autoSupportsRefs) || imageModels.standard.some(m => m?.supportsRefs);
+            if (paintCaps.provider && paintCaps.provider !== 'mflux') offReason = 'provider';
+            else if (paintCaps.provider === 'mflux' && (!hasAnyRefModel || !selected || selected === 'auto')) offReason = 'auto-no-ref';
+            else if (!paintCaps.provider && !hasAnyRefModel) offReason = 'provider';
+        }
+        return { offline: Boolean(imageModels.checked && !imageModels.available), refsEnabled: caps.refsEnabled, offReason };
     }
 
     function getPlayerPortrait() {
         const metaPorts = store.state.session.lines.length ? store.getMeta().portraits : null;
         if (metaPorts?.player?.url) return metaPorts.player;
         return null;
+    }
+
+    /**
+     * Collects `[ref: Name = url]` tags for characters explicitly named in `text`,
+     * optionally resolving expression portraits matching moods in `text`.
+     */
+    function collectMentionedPortraitRefs(
+        text,
+        {
+            maxExtra = 2,
+            excludeNames = [],
+            excludeUrls = [],
+            excludeCardUid = null,
+            excludeBook = '',
+            includePlayer = false,
+            matchMoods = false,
+        } = {},
+    ) {
+        const cleanText = String(text || '').trim();
+        if (!cleanText || maxExtra <= 0) return [];
+        const seenNames = new Set((excludeNames || []).map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+        const seenUrls = new Set((excludeUrls || []).map(u => String(u || '').replace(/^\/+/, '').trim()).filter(Boolean));
+        const candidates = [];
+        if (includePlayer) {
+            const meta = store.state.session.lines.length ? store.getMeta() : {};
+            const s = store.activeSettings();
+            const playerName = String(meta.playerName || s.userName || '').trim();
+            const playerUrl = String(getPlayerPortrait()?.url || '').replace(/^\/+/, '').trim();
+            if (playerName.length >= 2 && playerUrl && !seenNames.has(playerName.toLowerCase()) && !seenUrls.has(playerUrl)) {
+                if (wordBoundaryRegex([playerName], 'iu').test(cleanText)) {
+                    seenNames.add(playerName.toLowerCase());
+                    seenUrls.add(playerUrl);
+                    candidates.push({ name: playerName, url: playerUrl, posePortraits: null, moodWords: null });
+                }
+            }
+        }
+        for (const row of allEntryRows()) {
+            if (candidates.length >= maxExtra) break;
+            const e = row?.entry;
+            if (!e || e.disable || e.depart_type === 'location') continue;
+            if (excludeCardUid !== null && Number(e.uid) === Number(excludeCardUid) && (row.book || '') === excludeBook) continue;
+            const otherName = String(e.comment || '').trim();
+            const otherUrl = String(getCardPortrait(e)?.url || '').replace(/^\/+/, '').trim();
+            if (!otherName || otherName.length < 2 || !otherUrl || seenUrls.has(otherUrl)) continue;
+            if (seenNames.has(otherName.toLowerCase())) continue;
+            if (wordBoundaryRegex([otherName], 'iu').test(cleanText)) {
+                seenNames.add(otherName.toLowerCase());
+                seenUrls.add(otherUrl);
+                candidates.push({
+                    name: otherName,
+                    url: otherUrl,
+                    posePortraits: matchMoods ? getCardPosePortraits(e) : null,
+                    moodWords: matchMoods ? (e.depart_mood_words || null) : null,
+                });
+            }
+        }
+        if (!candidates.length) return [];
+        const resolved = matchMoods
+            ? resolveScenePortraitRefs(cleanText, candidates, getExpressionSlots(), [], { singleFallback: candidates.length === 1 })
+            : candidates;
+        return resolved
+            .slice(0, maxExtra)
+            .map(c => formatRefTag(c.name, c.url))
+            .filter(Boolean);
     }
 
     function buildShotCast({ passageText = '', seeText = '', priorNarration = '', seeBackground = '', mature = false, overrides = null } = {}) {
@@ -401,33 +488,35 @@ export function createPainterController({
     /* -------------------------------------------------------------- */
     /* Prompt Composition (Normal via LLM vs NSFW Direct Z-Image)     */
     /* -------------------------------------------------------------- */
-    async function composeVisualPrompt({ passageText, seeText = '', mature = false, seeOverrides = null, signal = null }) {
+    async function composeVisualPrompt({ passageText, seeText = '', mature = false, seeOverrides = null, guideNote = '', sourcePrompt = '', signal = null }) {
         const s = store.activeSettings();
         const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
         const picCards = applicablePictureCards();
         const targetTrim = String(passageText || '').trim();
-        const hasSee = Boolean(String(seeText || '').trim());
+        const cleanGuide = String(guideNote || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+        const combinedSeeText = [String(seeText || '').trim(), cleanGuide].filter(Boolean).join('. ');
+        const hasSee = Boolean(combinedSeeText);
         const priorNarration = store.getMessages()
             .filter(m => m && !m.is_system && !m.is_user && String(m.mes || '').trim() !== targetTrim)
             .slice(-3)
             .map(m => String(m.mes || '').trim())
             .join('\n\n')
             .slice(-3600);
-        const seeBackground = hasSee ? collectSeeBackground(seeText, [passageText, priorNarration].filter(Boolean).join('\n')) : '';
-        const shot = buildShotCast({ passageText, seeText, priorNarration, seeBackground, mature, overrides: seeOverrides });
+        const seeBackground = hasSee ? collectSeeBackground(combinedSeeText, [passageText, priorNarration].filter(Boolean).join('\n')) : '';
+        const shot = buildShotCast({ passageText, seeText: combinedSeeText, priorNarration, seeBackground, mature, overrides: seeOverrides });
         const triggers = resolvePainterDetailTriggers();
         const playerName = String(store.getMeta().playerName || s.userName || 'the player').trim();
 
         if (mature) {
             const members = buildKindMembers(picCards, shot.matchedEntries);
-            const activeCards = shownPictureCards(picCards, seeText || passageText, { members });
+            const activeCards = shownPictureCards(picCards, combinedSeeText || passageText, { members });
             const matureHints = [
                 ...(activeCards.length ? activeCards : shot.matchedPicCards).map(c => c.hint).filter(Boolean),
-                ...matchDetailTriggers([seeText, passageText].filter(Boolean).join(' '), triggers),
+                ...matchDetailTriggers([combinedSeeText, passageText].filter(Boolean).join(' '), triggers),
             ];
             const direct = buildDirectPrompt({
                 stylePrefix: style.prefix,
-                seeText,
+                seeText: combinedSeeText,
                 passage: passageText,
                 looks: shot.allLooks,
                 hints: matureHints,
@@ -439,9 +528,12 @@ export function createPainterController({
         // Standard mode: ask the faithful local LLM to distill a concrete visual scene description
         const sys = 'You write vivid, candid single-paragraph live-action movie still descriptions for a local illustrator. Start with the camera angle and setting, matching the camera perspective naturally to the action (for example, an over-the-shoulder or three-quarter rear angle when someone looks out a window or gazes into the distance — never force characters to stare stiffly at the camera or line up in a row). Give each visible subject a clear, natural position in the frame (left, center, right, foreground, background) so characters never blend together. When a specific Focus request is given, frame ONLY that requested moment and subjects — do not insert unrelated characters from the surrounding passage. Describe only what is visibly present: subjects, concise defining physical traits (age, hair, species, size, fur or ears, muzzle/face, clothing), natural expressions, candid poses, and imperfect natural lighting. Always refer to named characters by their exact names from the story (never replace a named character with only "the man" or "the creature") so portrait references stay linked. Never write negative traits like "no tail" or "not human" — describe only what IS there. No preamble, no markdown, no refusal lecturing.';
         const activeNames = shot.activeCast.map(m => m.name);
+        const cleanPrevVisual = cleanGuide ? stripRefTags(sourcePrompt).slice(0, 900) : '';
         const promptParts = [
             `Write one concise visual scene description (80–130 words) illustrating this moment. In the story, "you" is ${playerName}.`,
-            hasSee && `Focus specifically on (PRIMARY SHOT — show ONLY this requested moment and subjects): ${seeText}`,
+            String(seeText || '').trim() && `Focus specifically on (PRIMARY SHOT — show ONLY this requested moment and subjects): ${String(seeText).trim()}`,
+            cleanPrevVisual && `Previous visual description (keep what already works and change only what the adjustment note asks for):\n${cleanPrevVisual}`,
+            cleanGuide && `Requested adjustment (apply clearly and visibly): ${cleanGuide}`,
             seeBackground && `Relevant story context for people/places mentioned above:\n${seeBackground}`,
             passageText && (hasSee
                 ? `Current passage context (use ONLY for consistent setting/lighting/clothes; omit characters not in the Focus above):\n${passageText.slice(-1400)}`
@@ -457,8 +549,8 @@ export function createPainterController({
         if (declined) {
             throw Object.assign(new Error('The narrator declined to describe this scene. Switch on the NSFW chip in See mode to paint directly.'), { declined: true });
         }
-        let body = withoutAbsent(raw || seeText || passageText.slice(0, 600)).replace(/\s+/g, ' ').trim();
-        if (!body) body = String(seeText || passageText).slice(0, 500).trim();
+        let body = withoutAbsent(raw || combinedSeeText || passageText.slice(0, 600)).replace(/\s+/g, ' ').trim();
+        if (!body) body = String(combinedSeeText || passageText).slice(0, 500).trim();
 
         // Post-LLM Picture Card & detail trigger matching against the actual composed visual description (`body`):
         // guarantees species/character notes & LoRA triggers attach when shown (even via member names) and never leak when absent.
@@ -467,7 +559,7 @@ export function createPainterController({
         const shownCards = shownPictureCards(picCards, body, { members });
         const finalHints = [...new Set([
             ...shownCards.map(c => c.hint).filter(Boolean),
-            ...matchDetailTriggers([seeText, passageText, body].filter(Boolean).join(' '), triggers),
+            ...matchDetailTriggers([combinedSeeText, passageText, body].filter(Boolean).join(' '), triggers),
         ])];
 
         // Zero-drift handoff: emit portrait ref tags and pose_overrides directly from resolveShotCast()
@@ -819,11 +911,183 @@ export function createPainterController({
         return true;
     }
 
-    async function paintPassage(msgIndex, { seeText = '', mature = false, replaceIndex = null, seeOverrides = null } = {}) {
-        if (activeJob) return toast('A picture is already being painted.', 'info');
+    function canSceneTweakItem(sourceItem, effectiveMature) {
+        if (store.state.session.tryId || effectiveMature) return false;
+        const srcUrl = String(sourceItem?.url || '').replace(/^\/+/, '').trim();
+        if (!srcUrl.startsWith('user/images/') || !/\.(?:jpe?g|png|webp)$/i.test(srcUrl)) return false;
+        const caps = refCaps({ mature: false });
+        return Boolean(caps.refsEnabled && caps.maxRefs > 0);
+    }
+
+    function openGuidedPaintModal(msgIndex, sourceIndex = 0) {
+        if (activeJob) {
+            toast('A picture is already being painted.', 'info');
+            return false;
+        }
         const { session } = store.state;
         const msgs = store.getMessages();
         const idx = Number.isInteger(msgIndex) ? msgIndex : msgs.length - 1;
+        if (idx < 0 || idx >= msgs.length) return false;
+        const target = session.lines[idx + 1];
+        const mediaList = Array.isArray(target?.extra?.media) ? target.extra.media : [];
+        const srcIdx = Number.isInteger(sourceIndex) && sourceIndex >= 0 && sourceIndex < mediaList.length ? sourceIndex : 0;
+        const sourceItem = mediaList[srcIdx];
+        if (!sourceItem || !openModal) return false;
+
+        const effectiveMature = sourceItem.slot === 'mature';
+        const allowSceneEdit = canSceneTweakItem(sourceItem, effectiveMature);
+        const rawSourcePrompt = typeof sourceItem.prompt === 'string' ? sourceItem.prompt.trim() : '';
+        const baseEditablePrompt = stripRefTags(rawSourcePrompt);
+        let selectedMode = allowSceneEdit ? 'edit' : 'new';
+
+        const modeToggleHtml = allowSceneEdit
+            ? '<div class="dep-seg-row">'
+                + '<span class="dep-muted dep-text-xs">Mode</span>'
+                + '<div class="dep-seg" role="radiogroup" aria-label="Tweak mode">'
+                + '<button type="button" class="dep-seg-btn is-active" data-guide-mode="edit" role="radio" aria-checked="true">Edit this picture</button>'
+                + '<button type="button" class="dep-seg-btn" data-guide-mode="new" role="radio" aria-checked="false">New shot with note</button>'
+                + '</div></div>'
+                + '<div class="dep-muted dep-text-xs" id="guidedPaintModeHint">Keeps this composition and applies your note directly.</div>'
+            : `<div class="dep-muted dep-text-xs">${
+                session.tryId
+                    ? 'Try mode paints a fresh shot from this scene prompt with your note (no saved portraits).'
+                    : (effectiveMature
+                        ? 'Mature mode paints a fresh shot from this prompt with your note.'
+                        : 'Paints a fresh shot from this scene prompt with your note.')
+            }</div>`;
+
+        const aiRewriteHtml = !effectiveMature
+            ? '<label class="dep-toggle-row"><span>Rewrite full prompt with story AI</span>'
+                + '<input type="checkbox" id="guidedPaintRewriteAi" /></label>'
+                + '<small>Optional. Uses the story model to rewrite the description; slower while the image model is warm.</small>'
+            : '';
+
+        const bodyHtml = `${modeToggleHtml}`
+            + '<div class="dep-field">'
+            + '<label for="guidedPaintNote">What should change?</label>'
+            + '<textarea id="guidedPaintNote" name="guided_paint_note" class="dep-input" rows="3" autocomplete="off" autocapitalize="sentences" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="e.g. warmer firelight, softer smile, move the lantern to the table"></textarea>'
+            + '</div>'
+            + '<details class="dep-studio-box">'
+            + '<summary>Advanced: prompt options</summary>'
+            + '<div class="dep-studio-inner">'
+            + '<div class="dep-field">'
+            + '<label for="guidedPaintPrompt">Scene prompt</label>'
+            + '<textarea id="guidedPaintPrompt" name="guided_paint_prompt" class="dep-input" rows="4" autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"></textarea>'
+            + '<small>Editing this directly paints a new shot with your text (portrait links stay attached when allowed).</small>'
+            + '</div>'
+            + aiRewriteHtml
+            + '</div></details>';
+
+        let noteEl = null;
+        let promptEl = null;
+        let rewriteEl = null;
+
+        const submit = (close, replaceIdx) => {
+            const note = String(noteEl?.value || '').trim();
+            const editedPrompt = String(promptEl?.value || '').trim();
+            const promptChanged = editedPrompt !== baseEditablePrompt;
+            const rewriteWithAi = Boolean(rewriteEl?.checked);
+            if (!note && !promptChanged && !rewriteWithAi) {
+                toast('Describe what should change, or edit the prompt in Advanced.', 'info');
+                return;
+            }
+            const guideMode = (allowSceneEdit && selectedMode === 'edit' && !promptChanged && !rewriteWithAi) ? 'edit' : 'new';
+            close();
+            void paintPassage(idx, {
+                replaceIndex: replaceIdx,
+                sourceIndex: srcIdx,
+                guideNote: note,
+                guideMode,
+                customPrompt: promptChanged ? editedPrompt : '',
+                rewriteWithAi,
+            });
+        };
+
+        return openModal({
+            title: 'Tweak picture',
+            bodyHtml,
+            buttons: [
+                { label: 'Cancel', onClick: close => close() },
+                { label: 'Replace current', onClick: close => submit(close, srcIdx) },
+                { label: 'Paint another (+)', primary: true, onClick: close => submit(close, null) },
+            ],
+            onMount: (body, { close }) => {
+                noteEl = body.querySelector('#guidedPaintNote');
+                promptEl = body.querySelector('#guidedPaintPrompt');
+                rewriteEl = body.querySelector('#guidedPaintRewriteAi');
+                const modeBtns = [...body.querySelectorAll('[data-guide-mode]')];
+                const modeHint = body.querySelector('#guidedPaintModeHint');
+
+                if (promptEl) {
+                    promptEl.value = baseEditablePrompt;
+                    if (!baseEditablePrompt) {
+                        promptEl.placeholder = 'No saved prompt on this picture -- leave blank to compose from the passage.';
+                    }
+                }
+                const onShortcut = (e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        submit(close, null);
+                    }
+                };
+                noteEl?.addEventListener('keydown', onShortcut);
+                promptEl?.addEventListener('keydown', onShortcut);
+
+                const setMode = (next) => {
+                    selectedMode = next === 'edit' && allowSceneEdit ? 'edit' : 'new';
+                    for (const btn of modeBtns) {
+                        const active = btn.dataset.guideMode === selectedMode;
+                        btn.classList.toggle('is-active', active);
+                        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+                    }
+                    if (modeHint) {
+                        modeHint.textContent = selectedMode === 'edit'
+                            ? 'Keeps this composition and applies your note directly.'
+                            : 'Paints a fresh composition steered by your note.';
+                    }
+                };
+
+                for (const btn of modeBtns) {
+                    btn.addEventListener('click', () => {
+                        const next = btn.dataset.guideMode;
+                        if (next === 'edit' && rewriteEl) rewriteEl.checked = false;
+                        setMode(next);
+                    });
+                }
+                promptEl?.addEventListener('input', () => {
+                    if (selectedMode === 'edit' && promptEl.value.trim() !== baseEditablePrompt) setMode('new');
+                });
+                rewriteEl?.addEventListener('change', () => {
+                    if (rewriteEl.checked && selectedMode === 'edit') setMode('new');
+                });
+            },
+        });
+    }
+
+    async function paintPassage(
+        msgIndex,
+        {
+            seeText = '',
+            mature = false,
+            replaceIndex = null,
+            sourceIndex = null,
+            seeOverrides = null,
+            guided = false,
+            guideNote = '',
+            guideMode = '',
+            customPrompt = '',
+            rewriteWithAi = false,
+        } = {},
+    ) {
+        const { session } = store.state;
+        const msgs = store.getMessages();
+        const idx = Number.isInteger(msgIndex) ? msgIndex : msgs.length - 1;
+        if (guided) {
+            const srcIdx = Number.isInteger(sourceIndex) ? sourceIndex : (Number.isInteger(replaceIndex) ? replaceIndex : 0);
+            openGuidedPaintModal(idx, srcIdx);
+            return;
+        }
+        if (activeJob) return toast('A picture is already being painted.', 'info');
         if (idx < 0 || idx >= msgs.length) {
             toast('No passage to illustrate yet.', 'info');
             return;
@@ -832,42 +1096,156 @@ export function createPainterController({
         if (!target) return;
         const gen = session.generation;
         const s = store.activeSettings();
+        const style = PAINT_STYLES[s.paintStyle] || PAINT_STYLES.cinematic;
         const prevItem = Number.isInteger(replaceIndex) ? target.extra?.media?.[replaceIndex] : null;
-        const effectiveSeeText = seeText || (prevItem?.title && prevItem.title !== 'Scene picture' ? prevItem.title : '');
-        const effectiveMature = mature || (seeText ? !!s.seeNsfw : prevItem?.slot === 'mature');
+        const sourceItem = prevItem || (Number.isInteger(sourceIndex) ? target.extra?.media?.[sourceIndex] : null);
+        const effectiveSeeText = seeText || (sourceItem?.title && sourceItem.title !== 'Scene picture' ? sourceItem.title : '');
+        const effectiveMature = mature || (seeText ? !!s.seeNsfw : sourceItem?.slot === 'mature');
         if (!(await checkPaintReady(gen))) return;
         const jobCtrl = new AbortController();
         activeJob = { id: '', controller: jobCtrl, generation: gen, tryId: session.tryId || '', kind: 'passage', label: 'scene' };
 
-        updateBanner({ phase: 'composing', etaSeconds: 0 });
-        const composeOpts = {
-            passageText: String(target.mes || ''),
-            seeText: effectiveSeeText,
-            mature: effectiveMature,
-            seeOverrides,
-            signal: jobCtrl.signal,
-        };
-        let built;
-        try {
-            try {
-                built = await composeVisualPrompt(composeOpts);
-            } catch (firstErr) {
-                if (jobCtrl.signal.aborted || !store.isCurrent(gen) || !(firstErr instanceof TypeError)) {
-                    throw firstErr;
+        const cleanGuideNote = String(guideNote || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+        const cleanCustomPrompt = String(customPrompt || '').trim();
+        const rawSourcePrompt = typeof sourceItem?.prompt === 'string' ? sourceItem.prompt.trim() : '';
+        const slot = effectiveMature ? 'mature' : (sourceItem?.slot === 'mature' ? 'mature' : 'standard');
+        const allowSourceRefs = Boolean(slot !== 'mature' && !session.tryId && sourceItem?.refs !== false);
+        const srcUrl = String(sourceItem?.url || '').replace(/^\/+/, '').trim();
+        const caps = refCaps({ mature: slot === 'mature' });
+
+        let built = null;
+        if (guideMode === 'edit' && cleanGuideNote && !cleanCustomPrompt && !rewriteWithAi && canSceneTweakItem(sourceItem, slot === 'mature')) {
+            const maxExtra = Math.min(2, Math.max(0, caps.maxRefs - 1));
+            const extraRefs = collectMentionedPortraitRefs(cleanGuideNote, {
+                maxExtra,
+                excludeUrls: [srcUrl],
+                includePlayer: true,
+                matchMoods: true,
+            });
+            const editPrompt = assemblePaintPrompt({
+                stylePrefix: '',
+                body: cleanGuideNote,
+                refs: [formatRefTag('Scene', srcUrl), ...extraRefs].filter(Boolean),
+                maxLen: 2950,
+            });
+            const savedPrompt = rawSourcePrompt
+                ? applyGuidedNoteToPrompt(rawSourcePrompt, cleanGuideNote, {
+                    stylePrefix: style.prefix,
+                    extraRefs,
+                    stripRefs: false,
+                    maxLen: 2950,
+                })
+                : cleanGuideNote;
+            built = {
+                prompt: editPrompt,
+                savedPrompt,
+                editMode: 'scene_tweak',
+                slot: 'standard',
+                refs: true,
+                excludeNames: Array.isArray(sourceItem?.excludeNames) ? [...sourceItem.excludeNames] : [],
+                poseOverrides: sourceItem?.poseOverrides && typeof sourceItem.poseOverrides === 'object'
+                    ? { ...sourceItem.poseOverrides }
+                    : {},
+            };
+        } else if (!rewriteWithAi && (cleanGuideNote || cleanCustomPrompt)) {
+            const maxLen = slot === 'mature' ? 1990 : 2950;
+            const sourceTags = allowSourceRefs ? extractRefTags(rawSourcePrompt) : [];
+            const keptSourceTags = cleanCustomPrompt
+                ? sourceTags.filter((tag) => {
+                    const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(tag);
+                    const tagName = m ? m[1].trim() : '';
+                    return tagName && wordBoundaryRegex([tagName], 'iu').test(cleanCustomPrompt);
+                })
+                : sourceTags;
+            const baseText = cleanCustomPrompt || stripRefTags(rawSourcePrompt);
+            if (baseText) {
+                const usedUrls = keptSourceTags.map((tag) => {
+                    const m = /=\s*([^\]]+?)\s*\]$/.exec(tag);
+                    return m ? m[1].trim() : '';
+                }).filter(Boolean);
+                const usedNames = keptSourceTags.map((tag) => {
+                    const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(tag);
+                    return m ? m[1].trim() : '';
+                }).filter(Boolean);
+                const refHeadroom = allowSourceRefs && caps.refsEnabled ? Math.max(0, caps.maxRefs - keptSourceTags.length) : 0;
+                const extraRefs = refHeadroom > 0
+                    ? collectMentionedPortraitRefs([cleanGuideNote, cleanCustomPrompt].filter(Boolean).join(' '), {
+                        maxExtra: refHeadroom,
+                        excludeNames: usedNames,
+                        excludeUrls: usedUrls,
+                        includePlayer: true,
+                        matchMoods: true,
+                    })
+                    : [];
+                const baseWithRefs = [baseText, ...keptSourceTags].filter(Boolean).join(' ');
+                const steered = applyGuidedNoteToPrompt(baseWithRefs, cleanGuideNote, {
+                    stylePrefix: style.prefix,
+                    extraRefs,
+                    stripRefs: !allowSourceRefs,
+                    maxLen,
+                });
+                if (steered) {
+                    built = {
+                        prompt: steered,
+                        savedPrompt: steered,
+                        slot,
+                        refs: allowSourceRefs,
+                        excludeNames: allowSourceRefs && Array.isArray(sourceItem?.excludeNames) ? [...sourceItem.excludeNames] : [],
+                        poseOverrides: allowSourceRefs && sourceItem?.poseOverrides && typeof sourceItem.poseOverrides === 'object'
+                            ? { ...sourceItem.poseOverrides }
+                            : {},
+                    };
                 }
-                await waitWhileHiddenOrDelay(900, jobCtrl.signal, { waitForVisible: true });
-                if (jobCtrl.signal.aborted || !store.isCurrent(gen)) throw firstErr;
-                built = await composeVisualPrompt(composeOpts);
             }
-        } catch (err) {
-            if (activeJob?.controller === jobCtrl) {
-                activeJob = null;
-                updateBanner(null);
+        } else if (!seeText && !seeOverrides && !rewriteWithAi && rawSourcePrompt) {
+            // Reuse the saved visual prompt directly for + ("Paint another") and Repaint when available:
+            // preserves the exact scene/See prompt (including inside a Try) and avoids waking the LLM while painter is warm.
+            const reusedPrompt = allowSourceRefs ? rawSourcePrompt : stripRefTags(rawSourcePrompt).trim();
+            if (reusedPrompt) {
+                built = {
+                    prompt: reusedPrompt,
+                    slot,
+                    refs: allowSourceRefs,
+                    excludeNames: allowSourceRefs && Array.isArray(sourceItem.excludeNames) ? [...sourceItem.excludeNames] : [],
+                    poseOverrides: allowSourceRefs && sourceItem.poseOverrides && typeof sourceItem.poseOverrides === 'object'
+                        ? { ...sourceItem.poseOverrides }
+                        : {},
+                };
             }
-            if (!jobCtrl.signal.aborted && store.isCurrent(gen)) {
-                toast(formatPaintError(err, 'Could not describe scene'), 'error');
+        }
+
+        if (!built) {
+            updateBanner({ phase: 'composing', etaSeconds: 0 });
+            const composeOpts = {
+                passageText: String(target.mes || ''),
+                seeText: effectiveSeeText,
+                mature: effectiveMature,
+                seeOverrides,
+                guideNote: cleanGuideNote,
+                sourcePrompt: rawSourcePrompt,
+                signal: jobCtrl.signal,
+            };
+            try {
+                try {
+                    built = await composeVisualPrompt(composeOpts);
+                } catch (firstErr) {
+                    if (jobCtrl.signal.aborted || !store.isCurrent(gen) || !(firstErr instanceof TypeError)) {
+                        throw firstErr;
+                    }
+                    await waitWhileHiddenOrDelay(900, jobCtrl.signal, { waitForVisible: true });
+                    if (jobCtrl.signal.aborted || !store.isCurrent(gen)) throw firstErr;
+                    built = await composeVisualPrompt(composeOpts);
+                }
+            } catch (err) {
+                if (activeJob?.controller === jobCtrl) {
+                    activeJob = null;
+                    updateBanner(null);
+                }
+                if (!jobCtrl.signal.aborted && store.isCurrent(gen)) {
+                    toast(formatPaintError(err, 'Could not describe scene'), 'error');
+                }
+                return;
             }
-            return;
         }
         if (!store.isCurrent(gen) || jobCtrl.signal.aborted || activeJob?.controller !== jobCtrl) {
             if (activeJob?.controller === jobCtrl) {
@@ -888,6 +1266,7 @@ export function createPainterController({
                 ...(steps !== undefined ? { steps } : {}),
                 slot: built.slot,
                 refs: built.refs,
+                ...(built.editMode ? { edit_mode: built.editMode } : {}),
                 ...(built.excludeNames?.length ? { exclude_names: built.excludeNames } : {}),
                 ...(built.poseOverrides && Object.keys(built.poseOverrides).length ? { pose_overrides: built.poseOverrides } : {}),
             }],
@@ -906,10 +1285,13 @@ export function createPainterController({
                         type: 'image',
                         title: effectiveSeeText || 'Scene picture',
                         depart: true,
-                        prompt: built.prompt,
+                        prompt: built.savedPrompt || built.prompt,
                         seed: r.seed,
                         engine: r.engine || '',
                         slot: built.slot,
+                        refs: Boolean(built.refs),
+                        ...(built.excludeNames?.length ? { excludeNames: built.excludeNames } : {}),
+                        ...(built.poseOverrides && Object.keys(built.poseOverrides).length ? { poseOverrides: built.poseOverrides } : {}),
                         createdAt: Date.now(),
                     };
                     const repIdx = prevItem ? msg.extra.media.findIndex(m => m === prevItem || (prevItem.url && m?.url === prevItem.url)) : -1;
@@ -1038,38 +1420,43 @@ export function createPainterController({
         const gen = session.generation;
         const msg = session.lines[msgIndex + 1];
         const targetItem = msg?.extra?.media?.[mediaIndex];
-        if (!targetItem) return;
+        if (!targetItem || deletingImages.has(targetItem)) return;
         deletingImage = true;
+        deletingImages.add(targetItem);
+        let removed = null;
         try {
-            if (!globalThis.confirm?.('Delete this picture?')) return;
-            if (!store.isCurrent(gen)) return;
-            clearPendingFlip();
-            let removed = null;
-            const out = await transactPassage(store, persistStory, msgIndex, (curMsg) => {
-                const idx = Array.isArray(curMsg?.extra?.media) ? curMsg.extra.media.indexOf(targetItem) : -1;
-                if (idx < 0) return false;
-                removed = curMsg.extra.media[idx];
-                curMsg.extra.media.splice(idx, 1);
-                if (!curMsg.extra.media.length) {
-                    delete curMsg.extra.media;
-                    delete curMsg.extra.media_index;
-                } else {
-                    curMsg.extra.media_index = Math.max(0, Math.min(curMsg.extra.media.length - 1, idx));
+            try {
+                if (!globalThis.confirm?.('Delete this picture?')) return;
+                if (!store.isCurrent(gen)) return;
+                clearPendingFlip();
+                const out = await transactPassage(store, persistStory, msgIndex, (curMsg) => {
+                    const idx = Array.isArray(curMsg?.extra?.media) ? curMsg.extra.media.indexOf(targetItem) : -1;
+                    if (idx < 0) return false;
+                    removed = curMsg.extra.media[idx];
+                    curMsg.extra.media.splice(idx, 1);
+                    if (!curMsg.extra.media.length) {
+                        delete curMsg.extra.media;
+                        delete curMsg.extra.media_index;
+                    } else {
+                        curMsg.extra.media_index = Math.max(0, Math.min(curMsg.extra.media.length - 1, idx));
+                    }
+                    onRender?.(msgIndex);
+                }, {
+                    targetRef: msg,
+                    toast,
+                    errorMessage: 'Could not update story',
+                    onRollback: () => onRender?.(msgIndex),
+                });
+                if (out.status === 'conflicted') {
+                    if (lightbox.isOpen) lightbox.close();
+                    onRender?.();
+                    return;
                 }
-                onRender?.(msgIndex);
-            }, {
-                targetRef: msg,
-                toast,
-                errorMessage: 'Could not update story',
-                onRollback: () => onRender?.(msgIndex),
-            });
-            if (out.status === 'conflicted') {
+                if (out.status !== 'saved' || !removed) return;
                 if (lightbox.isOpen) lightbox.close();
-                onRender?.();
-                return;
+            } finally {
+                deletingImage = false;
             }
-            if (out.status !== 'saved' || !removed) return;
-            if (lightbox.isOpen) lightbox.close();
             try {
                 await api.deleteImage({ path: removed.url, tryId: session.tryId || '' });
             } catch (err) {
@@ -1079,7 +1466,7 @@ export function createPainterController({
             }
             toast('Picture deleted', 'ok');
         } finally {
-            deletingImage = false;
+            deletingImages.delete(targetItem);
         }
     }
 
@@ -1499,8 +1886,9 @@ export function createPainterController({
         }
         const gen = session.generation;
         if (!(await checkPaintReady(gen))) return empty;
-        if (!refCaps({ mature: false }).refsEnabled) {
-            toast(NON_REF_MODEL_COPY, 'info');
+        const refSt = portraitRefState();
+        if (!refSt.refsEnabled) {
+            toast(describeRefOffReason(refSt.offReason, NON_REF_MODEL_COPY), 'info');
             return empty;
         }
         const key = stagedKey(bookName, cardUid);
@@ -1622,8 +2010,9 @@ export function createPainterController({
         const gen = session.generation;
         if (!(await checkPaintReady(gen))) return empty;
         const caps = refCaps({ mature: false });
-        if (!caps.refsEnabled) {
-            toast(NON_REF_MODEL_COPY, 'info');
+        const refSt = portraitRefState();
+        if (!refSt.refsEnabled) {
+            toast(describeRefOffReason(refSt.offReason, NON_REF_MODEL_COPY), 'info');
             return empty;
         }
         const editMode = mode === 'derive' ? 'derive' : 'tweak';
@@ -1644,26 +2033,15 @@ export function createPainterController({
         }
         // In Tweak mode, if the user explicitly names another character who has a portrait (e.g. "younger like Pipkin"),
         // attach their portrait as a secondary visual reference right after the primary portrait being edited.
-        const extraRefTags = [];
-        if (editMode === 'tweak' && cleanReq && caps.maxRefs > 1) {
-            const maxExtra = Math.min(2, caps.maxRefs - 1);
-            const seenNames = new Set([refOwner.toLowerCase(), name.toLowerCase()]);
-            for (const row of allEntryRows()) {
-                if (extraRefTags.length >= maxExtra) break;
-                const e = row?.entry;
-                if (!e || e.disable || e.depart_type === 'location') continue;
-                if (Number(e.uid) === Number(cardUid) && (row.book || '') === bookName) continue;
-                const otherName = String(e.comment || '').trim();
-                const otherUrl = String(getCardPortrait(e)?.url || '').replace(/^\/+/, '');
-                if (!otherName || otherName.length < 2 || !otherUrl || otherUrl === srcUrl) continue;
-                if (seenNames.has(otherName.toLowerCase())) continue;
-                if (wordBoundaryRegex([otherName], 'iu').test(cleanReq)) {
-                    seenNames.add(otherName.toLowerCase());
-                    const tag = formatRefTag(otherName, otherUrl);
-                    if (tag) extraRefTags.push(tag);
-                }
-            }
-        }
+        const extraRefTags = (editMode === 'tweak' && cleanReq && caps.maxRefs > 1)
+            ? collectMentionedPortraitRefs(cleanReq, {
+                maxExtra: Math.min(2, caps.maxRefs - 1),
+                excludeNames: [refOwner, name],
+                excludeUrls: [srcUrl],
+                excludeCardUid: cardUid,
+                excludeBook: bookName,
+            })
+            : [];
         const prompt = assemblePaintPrompt({
             stylePrefix: editMode === 'tweak' ? '' : style.prefix,
             body,
@@ -1845,6 +2223,7 @@ export function createPainterController({
         previewNextShot,
         portraitRefState,
         paintPassage,
+        openGuidedPaintModal,
         flipPassageImage,
         flushPendingFlip,
         deletePassageImage,

@@ -437,13 +437,17 @@ export function createLlmBackend({
             propsCache = null;
             return null;
         }
-        if (propsCache && propsCache.model === name) return propsCache.data;
+        if (propsCache && propsCache.model === name && (!propsCache.expiresAt || Date.now() < propsCache.expiresAt)) {
+            return propsCache.data;
+        }
+        let permanentNoProps = false;
         try {
             const r = await requestJson('/props', { timeout: 3000 });
             if (r.ok && r.json && typeof r.json === 'object') {
                 propsCache = { model: name, data: r.json };
                 return r.json;
             }
+            if (r.status === 404 || r.status === 405 || r.status === 501) permanentNoProps = true;
         } catch { /* backend may not expose /props */ }
         if (isOpenAiCompat) {
             const serverModels = await listServerModels();
@@ -452,6 +456,9 @@ export function createLlmBackend({
                 const synthesized = { n_ctx: hit.nCtx, default_generation_settings: { n_ctx: hit.nCtx } };
                 propsCache = { model: name, data: synthesized };
                 return synthesized;
+            }
+            if (permanentNoProps && serverModels.length > 0) {
+                propsCache = { model: name, data: null, expiresAt: Date.now() + 60_000 };
             }
         }
         return null;

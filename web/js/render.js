@@ -29,6 +29,8 @@ export function createRenderer({
     onDeleteImage,
     onOpenLightbox,
     onGetReply = null,
+    onOpenSetup = null,
+    onFocusComposer = null,
 }) {
     let liveEl = null;
     let liveReveal = null;
@@ -38,6 +40,7 @@ export function createRenderer({
     let speakingPassageIdx = null;
     let branchDividerEl = null;
     let missingReplyEl = null;
+    let emptyStoryCardEl = null;
     let editorMountedIdx = null;
     let editorInitialText = '';
     let editorCountRaf = 0;
@@ -215,6 +218,18 @@ export function createRenderer({
             }
             return;
         }
+        const writeBtn = e.target.closest?.('[data-act="write-opening"]');
+        if (writeBtn) {
+            e.stopPropagation();
+            onFocusComposer?.();
+            return;
+        }
+        const setupBtn = e.target.closest?.('[data-act="open-setup"]');
+        if (setupBtn) {
+            e.stopPropagation();
+            onOpenSetup?.();
+            return;
+        }
         const art = e.target.closest?.('article.dep-passage');
         if (!art) return;
         const idx = Number(art.dataset.index);
@@ -265,7 +280,8 @@ export function createRenderer({
             const act = imgActBtn.dataset.imgAct;
             if (act === 'prev') onFlipImage?.(idx, -1);
             else if (act === 'next') onFlipImage?.(idx, 1);
-            else if (act === 'add') onPaintPassage?.(idx, { replaceIndex: null });
+            else if (act === 'add') onPaintPassage?.(idx, { replaceIndex: null, sourceIndex: media.index });
+            else if (act === 'guide') onPaintPassage?.(idx, { replaceIndex: null, sourceIndex: media.index, guided: true });
             else if (act === 'repaint') onPaintPassage?.(idx, { replaceIndex: media.index });
             else if (act === 'delete') onDeleteImage?.(idx, media.index);
             return;
@@ -502,9 +518,10 @@ export function createRenderer({
                             <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>` : '<span class="dep-muted">Picture</span>'}
                     </div>
                     <div class="dep-media-ops">
-                        <button type="button" class="dep-chip" data-img-act="add" title="Paint another">+</button>
+                        <button type="button" class="dep-chip" data-img-act="add" title="Paint another" aria-label="Paint another version">+</button>
+                        <button type="button" class="dep-chip" data-img-act="guide" title="Paint another with a note" aria-label="Tweak or paint another with a note">Tweak</button>
                         <button type="button" class="dep-chip" data-img-act="repaint" title="Repaint in place">Repaint</button>
-                        <button type="button" class="dep-chip dep-chip-danger" data-img-act="delete" title="Delete picture">&times;</button>
+                        <button type="button" class="dep-chip dep-chip-danger" data-img-act="delete" title="Delete picture" aria-label="Delete picture">&times;</button>
                     </div>
                 </div>`;
             art._mediaEl = box;
@@ -577,6 +594,7 @@ export function createRenderer({
             lastRenderedGen = -1;
             branchDividerEl = null;
             missingReplyEl = null;
+            emptyStoryCardEl = null;
             listEl.innerHTML = '';
             return;
         }
@@ -588,6 +606,7 @@ export function createRenderer({
             speakingPassageIdx = null;
             branchDividerEl = null;
             missingReplyEl = null;
+            emptyStoryCardEl = null;
             listEl.innerHTML = '';
             lastRenderedGen = session.generation;
         }
@@ -645,7 +664,7 @@ export function createRenderer({
                 branchDividerEl.classList.toggle('is-try', !!session.tryId);
                 if (branchDividerEl.dataset.label !== branchLabel) {
                     branchDividerEl.dataset.label = branchLabel;
-                    branchDividerEl.innerHTML = `<span>${escapeHtml(branchLabel)}</span>`;
+                    branchDividerEl.innerHTML = `<span class="dep-branch-label" title="${escapeHtml(branchLabel)}">${escapeHtml(branchLabel)}</span>`;
                 }
                 if (listEl.children[visiblePos] !== branchDividerEl) {
                     listEl.insertBefore(branchDividerEl, listEl.children[visiblePos] || null);
@@ -682,6 +701,50 @@ export function createRenderer({
         } else if (missingReplyEl) {
             missingReplyEl.remove();
             missingReplyEl = null;
+        }
+        const showEmptyStoryCard = Boolean(
+            visiblePos === 0
+            && !generating.active
+            && !generating.submitting
+            && session.editingPassage === null,
+        );
+        if (showEmptyStoryCard) {
+            const st = store.state;
+            const routing = st.models?.routing || null;
+            const apiReady = Boolean(routing?.apiEnabled && routing.model);
+            const hasEngine = !st.models?.checked || apiReady || Boolean(st.models?.list?.length || st.models?.current || st.models?.loadedName);
+            const isAdmin = st.account?.isAdmin !== false;
+            const sig = `${hasEngine ? 1 : 0}|${isAdmin ? 1 : 0}`;
+            if (!emptyStoryCardEl) {
+                emptyStoryCardEl = document.createElement('div');
+                emptyStoryCardEl.className = 'dep-missing-reply';
+                emptyStoryCardEl.setAttribute('role', 'status');
+            }
+            if (emptyStoryCardEl.dataset.sig !== sig) {
+                emptyStoryCardEl.dataset.sig = sig;
+                if (hasEngine) {
+                    emptyStoryCardEl.innerHTML = `
+                        <span>Your story is ready for its first passage.</span>
+                        <div class="dep-row-wrap">
+                            <button type="button" class="dep-chip" data-act="write-opening">Write the opening</button>
+                            <button type="button" class="dep-chip dep-chip-accent" data-act="resume-reply">Let the narrator begin</button>
+                        </div>`;
+                } else {
+                    emptyStoryCardEl.innerHTML = `
+                        <span>${isAdmin ? 'Connect an AI to let the narrator open, or write the first passage yourself.' : 'Ask the host to finish setup, or write the first passage yourself.'}</span>
+                        <div class="dep-row-wrap">
+                            ${isAdmin ? '<button type="button" class="dep-chip dep-chip-accent" data-act="open-setup">Connect an AI</button>' : ''}
+                            <button type="button" class="dep-chip" data-act="write-opening">Write the opening</button>
+                        </div>`;
+                }
+            }
+            if (listEl.children[visiblePos] !== emptyStoryCardEl) {
+                listEl.insertBefore(emptyStoryCardEl, listEl.children[visiblePos] || null);
+            }
+            visiblePos++;
+        } else if (emptyStoryCardEl) {
+            emptyStoryCardEl.remove();
+            emptyStoryCardEl = null;
         }
         for (const stale of existing.values()) stale.remove();
         while (listEl.children.length > visiblePos) listEl.lastElementChild.remove();
@@ -734,6 +797,12 @@ export function createRenderer({
             }
         }
     }
+
+    store.subscribe?.((_, topic) => {
+        if ((topic === 'models' || topic === 'account') && emptyStoryCardEl) {
+            render();
+        }
+    });
 
     return { render, renderPassage, updateLiveText, finishLiveReveal, stopLiveReveal, scrollToBottom, isNearBottom, scrollToPassage, setSpeakingPassage, updateLatestButton, openEditor, closeEditor };
 }

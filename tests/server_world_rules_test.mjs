@@ -1990,6 +1990,36 @@ assert 'Mira has the exact same face, colouring, hair, species features, outfit,
 assert 'changing only their facial expression and upper-body mood posture' in p_pose
 assert 'show only how they look' not in p_pose
 
+# 4J. scene_tweak edit mode preserves up to 3 refs (scene + up to 2 named character portraits) and emits scene-editing prompt
+p_scene_solo = mod.klein_prompt(
+    'warmer firelight, move the lantern to the table [ref: Scene = user/images/Story/scene1.jpg]',
+    [{'name': 'Scene', 'person': True}], rules, prof, ref_tag_style='angle', edit_mode='scene_tweak',
+)
+assert p_scene_solo.startswith('Edit the scene in <image1>: warmer firelight, move the lantern to the table.')
+assert 'keeping the rest of the composition, characters, setting, lighting, and rendering style consistent with <image1>' in p_scene_solo
+assert 'For character likeness reference' not in p_scene_solo
+
+p_scene_multi = mod.klein_prompt(
+    'make Mira smile warmly [ref: Scene = user/images/Story/scene1.jpg] [ref: Mira = user/images/Story/mira_smile.jpg]',
+    [{'name': 'Scene', 'person': True}, {'name': 'Mira', 'person': True}], rules, prof, ref_tag_style='image', edit_mode='scene_tweak',
+)
+assert 'For character likeness reference, image 2 shows Mira.' in p_scene_multi
+assert 'Edit the scene in image 1: make Mira smile warmly.' in p_scene_multi
+
+prep_scene = mod.prepare_item({
+    'id': 'st-1',
+    'prompt': 'adjust Mira [ref: Scene = user/images/s.jpg] [ref: Mira = user/images/m.jpg] [ref: Bram = user/images/b.jpg] [ref: Rook = user/images/r.jpg]',
+    'refs': True,
+    'edit_mode': 'scene_tweak',
+    'ref_images': {
+        'user/images/s.jpg': sys.argv[6],
+        'user/images/m.jpg': sys.argv[6],
+        'user/images/b.jpg': sys.argv[6],
+        'user/images/r.jpg': sys.argv[6],
+    },
+}, rules, True, prof, max_refs=6)
+assert len(prep_scene['_refs']) == 3 and prep_scene['_refs'][0]['name'] == 'Scene'
+
 print('PY_OK')
 `,
         path.join(rootDir, 'server', 'relay', 'painter.py'),

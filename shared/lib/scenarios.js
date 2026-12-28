@@ -12,6 +12,15 @@ export const SCENARIOS = [
         opening: 'Rain hammers the shutters of the Gilded Eel, the last inn on the Drowned Road still serving anything warmer than river water. You are {name}, and your purse holds exactly two copper bits and a button you keep hoping is silver.\n\nAcross the common room, a woman in a waxed oilcloak has been watching you for the better part of an hour. She finally stands, crosses the sticky floorboards, and sets a folded letter on your table. The wax seal shows a heron with a broken neck.\n\n"They say you\'re the one who walked out of the Sunken Chapel alive," she says, low enough that the drinkers nearby can\'t hear. "I need someone to go back in. Forty crowns now. Two hundred when you return." She glances at the door, then back at you. "I don\'t have long."',
     },
     {
+        id: 'bookshop',
+        title: 'Second Chances Bookshop',
+        genre: 'Slice of Life - Cozy',
+        icon: 'fa-book-open',
+        blurb: 'A rainy harbor town, an inherited corner bookshop, and neighbors with stories of their own.',
+        essentials: 'You are {name}, who recently moved to the coastal town of Alder Bay to reopen your late aunt\'s corner bookshop, Second Chances, with a sunlit flat upstairs. The shop shares a brick courtyard with a small espresso bar run by Maren Holt, a quick-witted baker and former cellist, and a steady stream of regulars, artists, and weekend visitors. The tone is warm, grounded, character-driven slice of life with room for friendship, slow-burn romance, and small-town mysteries.',
+        opening: 'The brass bell over the front door gives a cheerful clink as you flip the cardboard sign from CLOSED to OPEN. Outside, a soft October drizzle beads on the windowpanes of Second Chances Bookshop, reflecting the amber string lights of the espresso bar across the courtyard.\n\nYou are {name}, surrounded by cedar shelves that still smell faintly of old paperbacks and lemon oil, with two cardboard boxes of unsorted stock left on the front counter.\n\nBefore the kettle in the back room even finishes whistling, the door swings open again. Maren Holt steps in from the courtyard, shaking out a yellow umbrella and balancing two paper cups and a warm paper bag.\n\n"Figured opening morning called for emergency cardamom buns," she says with an easy grin, setting a cup beside your register. "Also, before you unpack that top box - someone slipped a handwritten postcard under your door at six this morning."',
+    },
+    {
         id: 'mystery',
         title: 'Rain on Halloway Street',
         genre: 'Noir Mystery',

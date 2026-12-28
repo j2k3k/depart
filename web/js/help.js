@@ -831,18 +831,21 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         rootEl.querySelectorAll('[data-story-mode]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 syncInputs();
+                const prevMode = apiDraft.mode;
                 const nextMode = btn.dataset.storyMode;
-                if (!nextMode || nextMode === apiDraft.mode) return;
+                if (!nextMode || nextMode === prevMode) return;
                 apiDraft.mode = nextMode;
                 if (nextMode === 'local') {
+                    apiDraft.storyRoute = 'local';
+                    apiDraft.helperRoute = 'local';
                     apiDraft.apiKey = '';
                     apiDraft.clearApiKey = false;
                 } else if (nextMode === 'api') {
                     apiDraft.storyRoute = 'api';
                     apiDraft.helperRoute = 'api';
-                } else if (nextMode === 'hybrid' && apiDraft.storyRoute !== 'api') {
-                    apiDraft.storyRoute = 'api';
-                    apiDraft.helperRoute = 'local';
+                } else if (nextMode === 'hybrid') {
+                    if (prevMode === 'local' || apiDraft.storyRoute !== 'api') apiDraft.storyRoute = 'api';
+                    if (prevMode === 'api') apiDraft.helperRoute = 'local';
                 }
                 dirty.api = true;
                 stepMsgs.story = null;
@@ -1127,7 +1130,15 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             try { await fn(); }
             catch (err) {
                 if (err?.code === 'account-changed' || err?.name === 'AbortError' || destroyed) return;
-                stepMsgs[stepId] = { ok: false, text: err?.message || fallbackErr };
+                const errMsg = { ok: false, text: err?.message || fallbackErr };
+                if (err?.status === 409) {
+                    const synced = await refreshStatus({ silent: true, reset: stepId, skipRender: true }).then(() => true).catch(() => false);
+                    if (synced) {
+                        if (stepId === 'story') { dirty.story = false; dirty.api = false; dirty.playerName = false; dirty.modelsDir = false; }
+                        else if (Object.hasOwn(dirty, stepId)) dirty[stepId] = false;
+                    }
+                }
+                stepMsgs[stepId] = errMsg;
             } finally {
                 if (!destroyed && busyAction === act) busyAction = '';
                 render();

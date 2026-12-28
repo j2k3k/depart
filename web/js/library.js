@@ -1,5 +1,5 @@
 /**
- * Stories Library, New Story (6 scenarios), and Native Importer (.jsonl / .json / .png).
+ * Stories Library, New Story (7 scenarios), and Native Importer (.jsonl / .json / .png).
  *
  * Uses JSON-tuple story keys + explicit `data-avatar`/`data-file` attributes (zero `::` split bugs),
  * `forkOf.parentIntegrity` fork-tree grouping with `forkOf.chat` fallback,
@@ -192,16 +192,16 @@ export function createLibrary({
             const snippet = searchHits?.get(storyKey(s.avatar, s.file)) || s.preview;
             const branchNote = isChild && Number.isInteger(s.forkOf?.at) ? html` &middot; from passage ${s.forkOf.at + 1}` : '';
             return html`<div class="dep-card dep-clickable ${isOpen ? 'dep-card-active' : ''} ${isChild ? 'dep-card-fork-child' : ''}" data-open-story="1" data-avatar="${s.avatar}" data-file="${s.file}">
-                <div class="dep-card-row">
-                    <strong>${s.title}</strong>
-                    <div class="dep-banner-actions">
+                <div class="dep-card-row dep-lib-head">
+                    <strong class="dep-lib-title">${s.title}</strong>
+                    <div class="dep-banner-actions dep-lib-actions">
                         ${forkCount > 0 && html`<button type="button" class="dep-chip dep-chip-accent" data-toggle-tree="${treeKey}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? '-' : '+'} ${forkCount} fork${forkCount === 1 ? '' : 's'}</button>`}
                         ${!isChild && s.forkOf && html`<span class="dep-chip dep-chip-xs">Fork</span>`}
                         <button type="button" class="dep-chip" data-rename="1" data-avatar="${s.avatar}" data-file="${s.file}"${tryDisabledAttr}>Rename</button>
                         <button type="button" class="dep-chip dep-chip-danger" data-del="1" data-avatar="${s.avatar}" data-file="${s.file}"${tryDisabledAttr}>Delete</button>
                     </div>
                 </div>
-                ${snippet && html`<div class="dep-muted">${snippet}</div>`}
+                ${snippet && html`<div class="dep-muted dep-lib-snippet">${snippet}</div>`}
                 <div class="dep-muted dep-text-xs">${s.count} passage${s.count === 1 ? '' : 's'} &middot; ${s.characterName}${branchNote}</div>
             </div>`;
         };

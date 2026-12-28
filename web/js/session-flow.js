@@ -105,7 +105,7 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                     turnRunner?.clearPendingUserTurn?.();
                     await revealDone;
                 } else {
-                    rollbackTurnSlot(session, slot);
+                    rollbackTurnSlot(session, slot, { restoreExtend: true });
                 }
             } catch (err) {
                 if (store.isCurrent(gen)) {

@@ -477,6 +477,7 @@ export function renderAiTab(ctx) {
     if (existingVoiceBox && typeof voiceSlot?.replaceChildren === 'function') {
         if (voices?.autoMode && existingVoiceBox.querySelector?.('select')) existingVoiceBox.querySelector('select').value = voices.autoMode();
         voiceSlot.replaceChildren(existingVoiceBox);
+        voices?.refreshSettings?.();
     } else voices?.mountSettings(voiceSlot);
     const bindControls = ctx.bindSettingControls || bindSettingControls;
     renderDisplaySection({ slotEl: bodyEl.querySelector('#displaySettingsSlot'), store, onSaveSettings, bindControls });

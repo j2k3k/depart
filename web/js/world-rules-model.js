@@ -75,6 +75,7 @@ export function cloneInitialDraft(existing) {
         copy.voiceTone = copy.voiceTone && typeof copy.voiceTone === 'object'
             ? { presetRoles: copy.voiceTone.presetRoles || {}, directors: copy.voiceTone.directors || {} }
             : { presetRoles: {}, directors: {} };
+        copy.voiceDeliveries = Array.isArray(copy.voiceDeliveries) ? copy.voiceDeliveries : [];
         copy.painter = copy.painter && typeof copy.painter === 'object' ? copy.painter : {};
         copy.scenarios = Array.isArray(copy.scenarios) ? copy.scenarios : [];
         copy.starterCards = Array.isArray(copy.starterCards) ? copy.starterCards : [];

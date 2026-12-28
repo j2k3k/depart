@@ -199,7 +199,7 @@ Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
 
 **Custom character voices:** see **`/help#voices`** in the app for the complete guide. It covers both methods:
 
-- **Voice Studio, in-app with no audio editing:** go to **Story Tools -> Cards -> a character -> Speaking voice**. Describe the voice and optionally set the name pronunciation. Then **Make a voice**, audition it, and **Save to this card**. Archetypes for whole groups live in **Story Tools -> Plot -> Character & Story Setup -> Edit rules & voices**.
+- **Voice Studio, in-app with no audio editing:** configure Narrator genre presets (6 presets including Classic Literary) and your user-wide **Player Voice** under **Story Tools -> AI -> Read aloud**, or open any character card under **Story Tools -> Cards -> Speaking voice** to create/tweak voices with A/B/C auditions, voice blending, 5 **Delivery takes**, a private cross-story **My Voices** library, and browser-side clip upload/recording (no `ffmpeg` required). Archetypes for whole groups live in **Story Tools -> Plot -> Character & Story Setup -> Edit rules & voices**.
 - **Cloned reference voices:**
   1. Record a clean, dry 5–15 s clip.
   2. Convert it to a canonical 24 kHz mono 16-bit WAV. The last two flags strip the metadata chunk, which Depart would otherwise reject:
@@ -207,7 +207,7 @@ Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
      ffmpeg -i pip-raw.m4a -ac 1 -ar 24000 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact pip.wav
      ```
   3. Compute a lowercase SHA-256 checksum. On macOS and Linux use `shasum -a 256 pip.wav`. In Windows PowerShell use `(Get-FileHash pip.wav -Algorithm SHA256).Hash.ToLower()`.
-  4. Add the clip to `<dataRoot>/voice-presets/references.json` with a `solo` take and its verbatim `spokenTranscript`. You can also add `audition`, a tuned `performance` (`seed`, `temperature`, `top_p`, `short`, `breath`), and dramatic `styles`. The valid style keys are `yell`, `scream`, `beg`, `cry`, `sob`, `gasp`, `pain`, `whine`, `flirty`, and `playful`.
+  4. Add the clip to `<dataRoot>/voice-presets/references.json` with a `solo` take and its verbatim `spokenTranscript`. You can also add `audition`, a tuned `performance` (`seed`, `temperature`, `top_p`, `short`, `breath`), and dramatic `styles`. The valid style keys are `yell`, `scream`, `beg`, `cry`, `sob`, `gasp`, `pain`, `whine`, `flirty`, `playful`, `whisper`, and `scowl`.
 
   Narrator and accent reference clips go in `<dataRoot>/voice-storybook/manifest.json` and `<dataRoot>/voice-accents/manifest.json`.
 
@@ -217,8 +217,9 @@ Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
 
 - **Apple Silicon: mflux** (`"painter": { "provider": "auto" }` or `"mflux"`). Install it with `uv tool install mflux`, then put model folders in `models/image_models/standard/<name>/`. The standard picks are:
   - **Z-Image-Turbo**, the fast 9-step default
-  - **FLUX.2-klein-4B**, fast at 4 steps, with up to 4 reference images for consistent portraits
-  - **Qwen-Image-2.1-Turbo**, 8 steps, with up to 6 reference images for scenes and portraits
+  - **FLUX.2-klein-4B**, fast at 4 steps, with up to 4 reference images for consistent portraits and inline scene **Tweak** edits
+  - **Qwen-Image-2.1-Turbo**, 8 steps, with up to 6 reference images for scenes, portraits, and inline scene **Tweak** edits
+  - **Warm painter across consecutive paints:** when sharing memory with KoboldCpp, Depart keeps the local `mflux` image model loaded across back-to-back `+`, **Tweak**, **Repaint**, and portrait batch runs, automatically unloading it and restoring the Story AI when you take a turn, read aloud, switch models, or discard a Try.
 - **Windows / Linux / Intel macOS: KoboldCpp Built-In SD / sd-webui / openai-images.**
   - `"painter": { "provider": "sd-webui", "endpoint": "http://127.0.0.1:5011" }` for `koboldcpp --sdmodel ...`
   - `"http://127.0.0.1:7860"` for Forge, Automatic1111, or SD.Next

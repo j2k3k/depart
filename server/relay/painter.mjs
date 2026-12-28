@@ -61,7 +61,7 @@ export function sanitizePaintItem(item, { forceNoRefs = false } = {}) {
     };
 }
 
-const VALID_EDIT_MODES = new Set(['tweak', 'derive', 'pose']);
+const VALID_EDIT_MODES = new Set(['tweak', 'derive', 'pose', 'scene_tweak']);
 const SAFE_ALT_REF_KEY_RE = /^ref_[a-z0-9][a-z0-9_-]{0,59}$/i;
 const FORBIDDEN_POSE_KEYS = new Set([
     '__proto__', 'prototype', 'constructor', 'path', 'ref', 'ref_only', 'ref_always',
@@ -167,14 +167,24 @@ export function createPainter(o) {
     const provider = o.provider || 'mflux';
     const useHttpProvider = provider === 'sd-webui' || provider === 'openai-images';
     const unloadLlmForHttp = o.unloadLlm !== undefined ? Boolean(o.unloadLlm) : !useHttpProvider;
+    const keepWarmEnabled = o.keepWarm !== false;
+    const useDaemon = !useHttpProvider && keepWarmEnabled && (String(o.script || '').endsWith('.py') || o.daemonScript === true);
     const canUnloadLlm = () => (engine?.capabilities ? engine.capabilities.canUnload : engine?.backend === 'koboldcpp');
     const resolvePainterKey = () => (typeof o.painterApiKey === 'function' ? o.painterApiKey() : (o.painterApiKey || ''));
     let httpQueue = Promise.resolve();
     let httpBusy = false;
+    let warmDaemon = null; // { child, scratch, readyPromise, closedPromise, stopPromise, stopping, activeHandler, errTail, lastUser, lastTryId }
     const jobs = new Map();
     const memberGpuUsage = new Map(); // user -> [{ at, ms }]
     const evictHooks = new Set();
     const closeHooks = new Set();
+    const warmReleasedHooks = new Set();
+
+    function notifyWarmReleased() {
+        for (const fn of [...warmReleasedHooks]) {
+            try { fn(); } catch { /* non-fatal */ }
+        }
+    }
 
     function hasActiveExclusivePaint() {
         for (const job of jobs.values()) {
@@ -266,8 +276,9 @@ export function createPainter(o) {
             return Math.max(0, left * per + 6 - elapsed);
         }
         let s = left * 12 + 6;
-        if (p === 'queued' || p === 'waiting-for-turn' || p === 'freeing-memory') s += 15;
-        if (p === 'loading-painter') s += 10;
+        const alreadyWarm = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
+        if (!alreadyWarm && (p === 'queued' || p === 'waiting-for-turn' || p === 'freeing-memory')) s += 15;
+        if (!alreadyWarm && p === 'loading-painter') s += 10;
         return Math.max(0, s - elapsed);
     }
 
@@ -295,7 +306,308 @@ export function createPainter(o) {
         job.phaseAt = Date.now();
     }
 
+    function buildDispatchPayload(job) {
+        const hasDefaultModel = Boolean(o.model && fs.existsSync(o.model));
+        const stdModels = hasDefaultModel ? [] : scanImageCategory(o.imageModelsDir, 'standard');
+        const zimageStd = stdModels.find(m => m.kind === 'z-image-turbo') || null;
+        const fallbackStd = zimageStd || stdModels[0] || null;
+        const effectiveModel = hasDefaultModel ? o.model : (zimageStd?.path || o.model);
+        const fallbackModel = !hasDefaultModel && fallbackStd ? pickImageModel(fallbackStd) : null;
+        const dispatchedItems = job.items.map((it) => ({
+            ...it,
+            prompt: applyPromptRewrites(it.prompt, job.painterRules),
+        }));
+        return {
+            model: effectiveModel,
+            ...(fallbackModel ? { fallback_model: fallbackModel } : {}),
+            quality: 90,
+            items: dispatchedItems,
+            painterRules: job.painterRules || {},
+        };
+    }
+
+    function buildPainterEnv(scratch) {
+        const extraEnv = {};
+        if (String(o.script).endsWith('fake_painter.mjs') || o.daemonScript === true) {
+            for (const [key, value] of Object.entries(process.env)) {
+                if (key.startsWith('FAKE_PAINTER_') && value !== undefined) extraEnv[key] = value;
+            }
+        }
+        return buildPythonSubprocessEnv({ scratchDir: scratch, extra: extraEnv });
+    }
+
+    function cleanupScratch(dir) {
+        if (!dir) return;
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
+    }
+
+    function stopWarmDaemon({ force = false } = {}) {
+        const d = warmDaemon;
+        if (!d) return Promise.resolve();
+        if (d.stopPromise) {
+            if (force && d.child && d.child.exitCode === null) terminateWithEscalation(d.child, 1500);
+            return d.stopPromise;
+        }
+        d.stopping = true;
+        let killTimer = null;
+        let safetyTimer = null;
+        if (force) {
+            killTimer = terminateWithEscalation(d.child, 1500);
+        } else {
+            try {
+                d.child.stdin.write('{"cmd":"shutdown"}\n');
+                d.child.stdin.end();
+            } catch {
+                killTimer = terminateWithEscalation(d.child, 1500);
+            }
+            if (!killTimer) {
+                killTimer = setTimeout(() => {
+                    if (d.child && d.child.exitCode === null && d.child.signalCode === null) {
+                        terminateWithEscalation(d.child, 1500);
+                    }
+                }, 2000);
+                killTimer.unref?.();
+            }
+        }
+        d.stopPromise = Promise.race([
+            d.closedPromise,
+            new Promise((resolve) => {
+                safetyTimer = setTimeout(() => {
+                    if (d.child && d.child.exitCode === null && d.child.signalCode === null) safeKill(d.child, 'SIGKILL');
+                    resolve();
+                }, 5000);
+                safetyTimer.unref?.();
+            }),
+        ]).finally(() => {
+            clearTimeout(killTimer);
+            clearTimeout(safetyTimer);
+            if (warmDaemon === d) warmDaemon = null;
+            cleanupScratch(d.scratch);
+            d.scratch = '';
+        });
+        return d.stopPromise;
+    }
+
+    async function ensureWarmDaemon() {
+        if (warmDaemon && !warmDaemon.stopping && warmDaemon.child.exitCode === null && warmDaemon.child.signalCode === null) {
+            await warmDaemon.readyPromise;
+            if (warmDaemon && !warmDaemon.stopping && warmDaemon.child.exitCode === null && warmDaemon.child.signalCode === null) {
+                return warmDaemon;
+            }
+        }
+        if (warmDaemon) await stopWarmDaemon({ force: true });
+
+        const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-paint-daemon-'));
+        safeChmodSync(scratch, 0o700);
+        const paintEnv = buildPainterEnv(scratch);
+        const paintArgs = String(o.script).endsWith('.py') ? ['-B', o.script, '--daemon'] : [o.script, '--daemon'];
+        const child = spawn(o.python, paintArgs, {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: paintEnv,
+        });
+
+        let resolveReady, rejectReady, resolveClosed;
+        let isReady = false;
+        const readyPromise = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
+        readyPromise.catch(() => {});
+        const closedPromise = new Promise((res) => { resolveClosed = res; });
+        const readyTimer = setTimeout(() => {
+            if (!isReady) {
+                rejectReady(new Error('Image painter daemon timed out starting'));
+                safeKill(child, 'SIGKILL');
+            }
+        }, 30000);
+        readyTimer.unref?.();
+
+        const daemon = {
+            child,
+            scratch,
+            readyPromise,
+            closedPromise,
+            stopPromise: null,
+            stopping: false,
+            activeHandler: null,
+            errTail: '',
+            lastUser: '',
+            lastTryId: '',
+        };
+        warmDaemon = daemon;
+
+        let buf = '';
+        child.stdin.on('error', () => { /* early exit may close stdin */ });
+        child.stdout.on('data', (d) => {
+            buf += d.toString('utf8');
+            if (buf.length > 32 * 1024 * 1024) {
+                const err = new Error('Painter output too large');
+                if (!isReady) { isReady = true; clearTimeout(readyTimer); rejectReady(err); }
+                daemon.activeHandler?.onFatal?.(err);
+                safeKill(child, 'SIGKILL');
+                return;
+            }
+            let i;
+            while ((i = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, i).trim();
+                buf = buf.slice(i + 1);
+                if (!line) continue;
+                let ev;
+                try { ev = JSON.parse(line); } catch { continue; }
+                if (ev.event === 'ready') {
+                    if (!isReady) {
+                        isReady = true;
+                        clearTimeout(readyTimer);
+                        resolveReady();
+                    }
+                    continue;
+                }
+                if (ev.event === 'bye' || ev.event === 'unloaded') continue;
+                daemon.activeHandler?.onEvent?.(ev);
+            }
+        });
+        child.stderr?.on('data', (d) => {
+            daemon.errTail = (daemon.errTail + d.toString('utf8')).slice(-600);
+        });
+        child.on('error', (err) => {
+            clearTimeout(readyTimer);
+            if (!isReady) { isReady = true; rejectReady(err); }
+            if (warmDaemon === daemon) warmDaemon = null;
+            daemon.activeHandler?.onClose?.(null, err);
+            cleanupScratch(daemon.scratch);
+            daemon.scratch = '';
+            resolveClosed();
+            notifyWarmReleased();
+        });
+        child.on('close', (code) => {
+            clearTimeout(readyTimer);
+            if (!isReady) {
+                isReady = true;
+                const detail = daemon.errTail.split('\n').filter(Boolean).slice(-1)[0] || 'no details';
+                rejectReady(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
+            }
+            if (warmDaemon === daemon) warmDaemon = null;
+            daemon.activeHandler?.onClose?.(code, null);
+            cleanupScratch(daemon.scratch);
+            daemon.scratch = '';
+            resolveClosed();
+            notifyWarmReleased();
+        });
+
+        await readyPromise;
+        return daemon;
+    }
+
+    async function runDaemonPaintJob(job) {
+        const batchStarted = Date.now();
+        const deadline = batchStarted + T.base + T.perItem * job.items.length;
+        const completedIds = new Set();
+        let preempted = false;
+        let daemon = null;
+        try {
+            const alreadyWarm = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
+            setPhase(job, alreadyWarm ? 'painting' : 'loading-painter');
+            daemon = await ensureWarmDaemon();
+            if (job.cancelled) throw new Error('Cancelled');
+            const stamp = paintTimestampSlug();
+            const names = new Map(job.items.map((it) => [it.id, `depart-${stamp}-${++job._fileSeq}-${it.seed}.jpg`]));
+            daemon.errTail = '';
+            daemon.lastUser = job.user;
+            daemon.lastTryId = job.tryId || '';
+            job.child = daemon.child;
+
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                let fatalMsg = '';
+                const finish = (err = null) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    if (daemon.activeHandler === handler) daemon.activeHandler = null;
+                    job.child = null;
+                    if (err) reject(err);
+                    else resolve();
+                };
+                const yieldBetweenItems = () => {
+                    if (preempted || settled) return;
+                    const remaining = job.items.filter(x => !completedIds.has(x.id));
+                    if (!remaining.length) return;
+                    preempted = true;
+                    job.items = remaining;
+                    job._yielded = true;
+                    void stopWarmDaemon({ force: true }).finally(() => finish());
+                };
+                const timer = setTimeout(() => {
+                    void stopWarmDaemon({ force: true });
+                    finish(new Error('Painting took too long'));
+                }, Math.max(1000, deadline - Date.now()));
+                timer.unref?.();
+
+                const handler = {
+                    onFatal(err) {
+                        finish(err);
+                    },
+                    onClose(code, err) {
+                        if (preempted) return finish();
+                        if (job.cancelled) return finish(new Error('Cancelled'));
+                        if (err) return finish(err);
+                        if (!job.results.length) {
+                            const detail = job.tryId
+                                ? 'no details'
+                                : (fatalMsg || daemon.errTail.split('\n').filter(Boolean).slice(-1)[0] || 'no details');
+                            return finish(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
+                        }
+                        job.items = [];
+                        finish();
+                    },
+                    onEvent(ev) {
+                        if (settled || job.cancelled || preempted) return;
+                        if (ev.event === 'loaded') setPhase(job, 'painting');
+                        else if (ev.event === 'done') {
+                            const it = job.items.find(x => x.id === ev.id);
+                            if (it) completedIds.add(it.id);
+                            try {
+                                if (!it || typeof ev.jpeg !== 'string') throw new Error('The painter sent no picture');
+                                const url = job.save(names.get(it.id), Buffer.from(ev.jpeg, 'base64'));
+                                job.results.push({ id: ev.id, url, seed: it.seed, seconds: ev.seconds, ...(ev.engine ? { engine: String(ev.engine) } : {}) });
+                            } catch (error) {
+                                job.failed.push({ id: ev.id, message: redactJobError(job, error, { maxLen: 200 }) });
+                            }
+                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
+                                yieldBetweenItems();
+                                return;
+                            }
+                        } else if (ev.event === 'error') {
+                            if (ev.id) completedIds.add(ev.id);
+                            job.failed.push({ id: ev.id, message: redactJobError(job, ev.message || '', { maxLen: 200 }) });
+                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
+                                yieldBetweenItems();
+                                return;
+                            }
+                        } else if (ev.event === 'fatal') {
+                            fatalMsg = String(ev.message || '');
+                        } else if (ev.event === 'finished') {
+                            if (fatalMsg && !job.results.length) {
+                                return finish(new Error(redactJobError(job, fatalMsg, { fallback: 'Painting failed' })));
+                            }
+                            job.items = [];
+                            finish();
+                        }
+                    },
+                };
+                daemon.activeHandler = handler;
+                try {
+                    daemon.child.stdin.write(`${JSON.stringify(buildDispatchPayload(job))}\n`);
+                } catch (writeErr) {
+                    void stopWarmDaemon({ force: true });
+                    finish(writeErr);
+                }
+            });
+        } finally {
+            job.child = null;
+            if (!job.isAdmin) recordMemberGpuTime(job.user, Date.now() - batchStarted);
+        }
+    }
+
     async function runPainterProcess(job) {
+        if (useDaemon) return runDaemonPaintJob(job);
         const batchStarted = Date.now();
         const deadline = batchStarted + T.base + T.perItem * job.items.length;
         let child = null;
@@ -308,13 +620,7 @@ export function createPainter(o) {
             const names = new Map(job.items.map((it) => [it.id, `depart-${stamp}-${++job._fileSeq}-${it.seed}.jpg`]));
             scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-paint-'));
             safeChmodSync(scratch, 0o700);
-            const extraEnv = {};
-            if (String(o.script).endsWith('fake_painter.mjs')) {
-                for (const [key, value] of Object.entries(process.env)) {
-                    if (key.startsWith('FAKE_PAINTER_') && value !== undefined) extraEnv[key] = value;
-                }
-            }
-            const paintEnv = buildPythonSubprocessEnv({ scratchDir: scratch, extra: extraEnv });
+            const paintEnv = buildPainterEnv(scratch);
             const paintArgs = String(o.script).endsWith('.py') ? ['-B', o.script] : [o.script];
             await new Promise((resolve, reject) => {
                 child = spawn(o.python, paintArgs, {
@@ -399,32 +705,14 @@ export function createPainter(o) {
                     job.items = [];
                     resolve();
                 });
-                const hasDefaultModel = Boolean(o.model && fs.existsSync(o.model));
-                const stdModels = hasDefaultModel ? [] : scanImageCategory(o.imageModelsDir, 'standard');
-                const zimageStd = stdModels.find(m => m.kind === 'z-image-turbo') || null;
-                const fallbackStd = zimageStd || stdModels[0] || null;
-                const effectiveModel = hasDefaultModel ? o.model : (zimageStd?.path || o.model);
-                const fallbackModel = !hasDefaultModel && fallbackStd ? pickImageModel(fallbackStd) : null;
-                const dispatchedItems = job.items.map((it) => ({
-                    ...it,
-                    prompt: applyPromptRewrites(it.prompt, job.painterRules),
-                }));
-                child.stdin.end(JSON.stringify({
-                    model: effectiveModel,
-                    ...(fallbackModel ? { fallback_model: fallbackModel } : {}),
-                    quality: 90,
-                    items: dispatchedItems,
-                    painterRules: job.painterRules || {},
-                }));
+                child.stdin.end(JSON.stringify(buildDispatchPayload(job)));
             });
         } catch (error) {
             if (child && child.exitCode === null) safeKill(child, 'SIGKILL');
             throw error;
         } finally {
             if (!job.isAdmin) recordMemberGpuTime(job.user, Date.now() - batchStarted);
-            if (scratch) {
-                try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* gone */ }
-            }
+            cleanupScratch(scratch);
         }
     }
 
@@ -598,6 +886,8 @@ export function createPainter(o) {
                 job._yielded = false;
                 job.task = engine.enqueueExclusive({
                     user: job.user,
+                    keepWarm: keepWarmEnabled,
+                    onReleaseWarm: useDaemon ? () => stopWarmDaemon({ force: false }) : null,
                     isCancelled: () => job.cancelled,
                     onPhase: (phase) => setPhase(job, phase),
                     work: () => (useHttpProvider ? runHttpPainterBatch(job, { allowYield: true }) : runPainterProcess(job)),
@@ -652,6 +942,25 @@ export function createPainter(o) {
         // Report active local-GPU paint jobs (exclusive KoboldCpp lane OR serial local mflux process).
         get gpuExclusiveBusy() { return hasActiveExclusivePaint() || (!useHttpProvider && httpBusy); },
         get busy() { return hasActiveExclusivePaint() || httpBusy; },
+        get daemonActive() { return Boolean(warmDaemon && warmDaemon.child?.exitCode === null); },
+        get isWarmStandby() {
+            if (hasActiveExclusivePaint() || httpBusy) return false;
+            return Boolean(engine?.isWarmExclusive || (warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null));
+        },
+        onWarmReleased(fn) {
+            if (typeof fn !== 'function') return () => {};
+            warmReleasedHooks.add(fn);
+            return () => { warmReleasedHooks.delete(fn); };
+        },
+        releaseWarm({ force = false } = {}) {
+            if (hasActiveExclusivePaint() || httpBusy) return false;
+            const wokeEngine = Boolean(engine?.releaseWarmExclusive?.());
+            const hadDaemon = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
+            if (!wokeEngine && hadDaemon) {
+                void stopWarmDaemon({ force });
+            }
+            return wokeEngine || hadDaemon;
+        },
         jobsFor(chat, { user, avatar = '', tryId } = {}) {
             return [...jobs.values()]
                 .filter(job => !job.evicted && matchesJob(job, { chat, user, avatar, tryId }))
@@ -663,20 +972,35 @@ export function createPainter(o) {
             for (const fn of [...evictHooks]) {
                 try { fn(owner); } catch { /* non-fatal */ }
             }
-            return evictMatchingJobs(job => job.user === owner);
+            const count = evictMatchingJobs(job => job.user === owner);
+            if (warmDaemon && (warmDaemon.lastUser === owner || warmDaemon.lastTryId) && !hasActiveExclusivePaint() && !httpBusy) {
+                if (!engine?.releaseWarmExclusive?.()) void stopWarmDaemon({ force: true });
+            }
+            return count;
         },
         cancelFor(chat, { user, avatar = '', tryId } = {}) {
             evictMatchingJobs(job => matchesJob(job, { chat, user, avatar, tryId }));
+            if (tryId && warmDaemon && warmDaemon.lastTryId === tryId && !hasActiveExclusivePaint() && !httpBusy) {
+                if (!engine?.releaseWarmExclusive?.()) void stopWarmDaemon({ force: true });
+            }
         },
         killActiveChildren() {
             clearInterval(pruneTimer);
             pruneTimer = null;
             for (const job of jobs.values()) if (job.child) safeKill(job.child, 'SIGKILL');
+            if (warmDaemon) {
+                const d = warmDaemon;
+                warmDaemon = null;
+                safeKill(d.child, 'SIGKILL');
+                cleanupScratch(d.scratch);
+                d.scratch = '';
+            }
             for (const fn of [...closeHooks]) {
                 try { fn(); } catch { /* non-fatal */ }
             }
         },
         async close() {
+            if (warmDaemon) await stopWarmDaemon({ force: true }).catch(() => {});
             this.killActiveChildren();
             if (engine?.close) await engine.close();
         },

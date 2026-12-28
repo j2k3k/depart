@@ -1970,7 +1970,7 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
     assert.equal(toneByKey.get('pain')?.label, 'Pained');
     assert.deepEqual(EXCHANGE_VIBES.map(v => v.key), ['natural', 'banter', 'spark', 'open', 'push', 'peace']);
     assert.deepEqual([...deliveries].sort(), ['beg', 'cry', 'gasp', 'pain', 'scream', 'sob', 'whine', 'yell']);
-    assert.deepEqual([...styles].sort(), ['beg', 'cry', 'flirty', 'gasp', 'pain', 'playful', 'scream', 'sob', 'whine', 'yell']);
+    assert.deepEqual([...styles].sort(), ['beg', 'cry', 'flirty', 'gasp', 'pain', 'playful', 'scowl', 'scream', 'sob', 'whine', 'whisper', 'yell']);
 
     // Literary toned formatting + O(1) parseSayLine round-trip
     assert.equal(formatInput('Wait for me', 'say', []).text, '> You say "Wait for me."');
@@ -2014,13 +2014,16 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
     assert.match(scowlExchange.finalInstruction, /with a scowl/i);
     assert.match(scowlExchange.finalInstruction, /challenge one assumption/i);
 
-    // Voice playback: strips lead-in, reads style from prose, falls back gracefully for scowl/whisper & legacy extra.depart_steer
+    // Voice playback: strips lead-in, reads style from prose (including everyday scowl & whisper) & legacy extra.depart_steer
     const flirtySpans = passage({ is_user: true, mes: '> You say flirtatiously, "Is that an invitation?"' }, 'full', { id: 'p' });
     assert.equal(flirtySpans[0]?.text, 'Is that an invitation?');
     assert.equal(flirtySpans[0]?.style, 'flirty');
     const scowlSpans = passage({ is_user: true, mes: '> You say with a scowl, "Put it back."' }, 'full', { id: 'p' });
     assert.equal(scowlSpans[0]?.text, 'Put it back.');
-    assert.equal(scowlSpans[0]?.style, undefined);
+    assert.equal(scowlSpans[0]?.style, 'scowl');
+    const whisperSpans = passage({ is_user: true, mes: '> You whisper, "Keep your voice down."' }, 'full', { id: 'p' });
+    assert.equal(whisperSpans[0]?.text, 'Keep your voice down.');
+    assert.equal(whisperSpans[0]?.style, 'whisper');
     const legacyFlirty = passage({ is_user: true, mes: '> You say "Come a little closer."', extra: { depart_steer: 'flirty' } }, 'full', { id: 'p' });
     assert.equal(legacyFlirty[0]?.style, 'flirty', 'Legacy depart_steer must remain backward compatible');
 
@@ -3815,13 +3818,16 @@ test('Round 2 Track A invariants: Try draft isolation, submitting save-window lo
             open: true,
             isConnected: true,
             children: kids,
-            set innerHTML(_v) {},
+            _html: '',
+            get innerHTML() { return node._html; },
+            set innerHTML(v) { node._html = String(v); },
             setAttribute() {},
             append: (...n) => kids.push(...n),
             prepend: (...n) => kids.unshift(...n),
             replaceChildren: (...n) => { kids.length = 0; kids.push(...n); },
             addEventListener: (ev, fn) => listeners.set(ev, fn),
             click: () => listeners.get('click')?.({ preventDefault() {} }),
+            querySelectorAll: () => [],
             querySelector: (sel) => {
                 if (sel === '.dep-voice-state') return node._status || (node._status = makeDomNode('small'));
                 if (sel === '.dep-voice-choices') return node._choices || (node._choices = makeDomNode('div'));
@@ -3875,20 +3881,18 @@ test('Round 2 Track A invariants: Try draft isolation, submitting save-window lo
         });
         const cardHost = makeDomNode('div');
         studio.mountCardEditor(cardHost, 'Book1', { uid: 1, comment: 'Elena', depart_type: 'character' }, async () => { ensureKeyCalls++; });
-        const editorDetails = cardHost.children[0];
-        editorDetails.ontoggle();
         await new Promise(r => setTimeout(r, 0));
-        const unconfMakeBtn = editorDetails._controls.children.find(b => b.textContent === 'Make a voice');
-        await unconfMakeBtn.click();
+        const editorContainer = cardHost.children[0];
+        assert.match(editorContainer.innerHTML, /Read Aloud isn’t set up yet/, 'Unconfigured Voice Studio must show unavailable state');
+        assert.match(editorContainer.innerHTML, /id="btnCvTweak"[^>]*disabled/, 'Unconfigured Create voice button must be disabled');
         assert.equal(ensureKeyCalls, 0, 'Unconfigured Voice Studio must not persist depart_speaker_id via ensureKey');
 
         nextInfoAvail = true;
-        editorDetails.ontoggle();
+        const cardHost2 = makeDomNode('div');
+        studio.mountCardEditor(cardHost2, 'Book1', { uid: 1, comment: 'Elena', depart_type: 'character' }, async () => { ensureKeyCalls++; });
         await new Promise(r => setTimeout(r, 0));
-        assert.equal(editorDetails._status.textContent, 'Saved to this card');
-        const listenSavedBtn = editorDetails._controls.children.find(b => b.textContent === 'Listen to saved');
-        await listenSavedBtn.click();
-        assert.equal(editorDetails._status.textContent, 'Saved to this card', 'Aborting Listen to saved must restore baseStatus, not "Stopped"');
+        assert.match(cardHost2.children[0].innerHTML, /Saved voice/, 'Configured attached Voice Studio must show Saved voice');
+        assert.match(cardHost2.children[0].innerHTML, /Delivery takes \(0\/5\)/, 'Card voice editor must render Delivery takes contact sheet');
 
         const recentHost = makeDomNode('div');
         studio.mountRecent(recentHost);
@@ -4394,4 +4398,539 @@ test('responder hygiene: gate-ui and modals blur focused descendants BEFORE sett
         setInert(false);
         assert.equal(sibInert, false);
     });
+});
+
+test('UX & Batch 1+2 regressions: undo rollback, no_engine, portraitRefState, wide modal, Kokoro blend & OpenAI directions, bookshop scenario, zero lore/emojis', async () => {
+    const { createPainterController } = await import('../web/js/painter.js');
+    const { createUiDialogs } = await import('../web/js/modals.js');
+    const { SCENARIOS } = await import('../shared/lib/scenarios.js');
+    const { defaultAuditionTextForLanguage, QWEN_LANGUAGES } = await import('../shared/lib/voice-traits.js');
+    const { openVoiceStudioModal } = await import('../web/js/voice-studio-modal.js');
+    const { createLlmBackend } = await import('../server/relay/llm-backend.mjs');
+
+    // 1. turn-runner rollback pops orphan undo snapshot + no_engine actionable message
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'UndoReg',
+            stamp: 'st-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'UndoReg' } } },
+                { is_user: false, mes: 'The kettle whistles on the hob.' },
+            ],
+        });
+        store.state.account = { isAdmin: true };
+        const toasts = [];
+        const runner = createTurnRunner(makeTurnRunnerOptions({
+            store,
+            toast: (m, k) => toasts.push({ m, k }),
+            persistCurrentStory: async () => ({ stamp: 'st-2' }),
+            api: {
+                acquireWakeLock() {},
+                releaseWakeLock() {},
+                async buildPrompt() {
+                    const err = new Error('No AI engine is configured yet.');
+                    err.code = 'no_engine';
+                    throw err;
+                },
+                async pendingTurn() { return {}; },
+                async startTurn() { throw new Error('should not start'); },
+                async ackTurn() {},
+                async abortTurn() {},
+            },
+        }));
+        await runner.runGeneration({ type: 'normal', fromContinue: true });
+        assert.equal(store.state.session.undoStack.length, 0, '0-token failure must pop orphan undo snapshot');
+        assert.equal(store.getMessages().length, 1, '0-token failure must roll back placeholder passage');
+        assert.ok(toasts.some(t => /Connect an AI|AI engine/i.test(t.m)), 'no_engine must show actionable setup copy');
+
+        store.state.account = { isAdmin: false };
+        toasts.length = 0;
+        await runner.runGeneration({ type: 'normal', fromContinue: true });
+        assert.ok(toasts.some(t => /Ask the host/i.test(t.m)), 'no_engine for member must point to host instead of Setup');
+    }
+
+    // 2. painter portraitRefState distinguishes provider vs auto-no-ref vs explicit model
+    {
+        const makePainter = async ({ provider = 'mflux', autoSupportsRefs = false, standard = [], paintStandardModel = 'auto' }) => {
+            const store = createStore({ storage: makeMemoryStorage() });
+            store.updateSetting('paintStandardModel', paintStandardModel);
+            const p = createPainterController({
+                store,
+                api: {
+                    listImageModels: async () => ({ standard, nsfw: [] }),
+                    paintPing: async () => ({ available: true, provider, autoSupportsRefs, autoMaxRefs: autoSupportsRefs ? 4 : 0 }),
+                },
+                toast: () => {},
+                persistStory: async () => ({}),
+                onRender: () => {},
+                pollMs: 0,
+            });
+            await p.refreshImageModels();
+            return p;
+        };
+        const stProvider = await makePainter({ provider: 'http', autoSupportsRefs: false, standard: [{ id: 'sdxl', supportsRefs: false }] });
+        assert.equal(stProvider.portraitRefState().offReason, 'provider');
+
+        const stAuto = await makePainter({ provider: 'mflux', autoSupportsRefs: false, standard: [{ id: 'z-image-turbo', supportsRefs: false }], paintStandardModel: 'auto' });
+        assert.equal(stAuto.portraitRefState().offReason, 'auto-no-ref');
+
+        const stModel = await makePainter({ provider: 'mflux', autoSupportsRefs: true, standard: [{ id: 'z-image-turbo', supportsRefs: false }, { id: 'flux2-klein-4b', supportsRefs: true }], paintStandardModel: 'z-image-turbo' });
+        assert.equal(stModel.portraitRefState().offReason, 'model');
+    }
+
+    // 3. modals wide option toggles .is-wide and closeModal always clears it
+    {
+        const makeEl = () => {
+            const cls = new Set();
+            return {
+                hidden: true, innerHTML: '', textContent: '', children: [],
+                classList: {
+                    add: (...a) => a.forEach(c => cls.add(c)),
+                    remove: (...a) => a.forEach(c => cls.delete(c)),
+                    toggle: (c, f) => (f ? cls.add(c) : cls.delete(c)),
+                    contains: (c) => cls.has(c),
+                },
+                addEventListener() {}, removeEventListener() {}, append() {}, focus() {},
+                querySelector: () => null, querySelectorAll: () => [],
+            };
+        };
+        const dialogEl = makeEl();
+        await withMockGlobals({
+            document: {
+                createElement: () => makeEl(),
+                body: { classList: makeEl().classList },
+                documentElement: { style: { setProperty() {}, removeProperty() {} } },
+                activeElement: null,
+                contains: () => false,
+            },
+        }, () => {
+            const ui = createUiDialogs({
+                toastStackEl: makeEl(),
+                modalBackdropEl: makeEl(),
+                modalTitleEl: makeEl(),
+                modalBodyEl: makeEl(),
+                modalFooterEl: makeEl(),
+                closeBtn: makeEl(),
+                dialogEl,
+            });
+            ui.openModal({ title: 'Rules', wide: true, onMount() {} });
+            assert.equal(dialogEl.classList.contains('is-wide'), true, 'wide:true must add .is-wide');
+            ui.closeModal({ force: true });
+            assert.equal(dialogEl.classList.contains('is-wide'), false, 'closeModal must clear .is-wide');
+            ui.openModal({ title: 'Standard', onMount() {} });
+            assert.equal(dialogEl.classList.contains('is-wide'), false, 'default modal must stay standard width');
+            ui.closeModal({ force: true });
+        });
+    }
+
+    // 4. Scenarios order & Bookshop + neutral audition prose
+    assert.equal(SCENARIOS[0].id, 'fantasy', 'SCENARIOS[0] must remain The Drowned Road for test stability');
+    assert.equal(SCENARIOS[1].id, 'bookshop', 'SCENARIOS[1] must be Second Chances Bookshop');
+    assert.equal(SCENARIOS.length, 7);
+    const defaultAudition = defaultAuditionTextForLanguage('english');
+    assert.doesNotMatch(defaultAudition, /hear that|again\?/i);
+    assert.equal(QWEN_LANGUAGES[0].auditionText, defaultAudition);
+
+    // 5. Voice Studio modal: Kokoro blend weight round-trip + hiding Directions only on Kokoro (not gpt-4o-mini-tts)
+    {
+        const renderModalHtml = (engine, existingRecipe = null) => {
+            let htmlOut = '';
+            const body = {
+                get innerHTML() { return htmlOut; },
+                set innerHTML(v) { htmlOut = String(v); },
+                querySelector: () => null,
+                querySelectorAll: () => [],
+            };
+            let closeFn = null;
+            openVoiceStudioModal({
+                openModal: ({ onMount, onClose }) => {
+                    closeFn = onClose;
+                    const ctl = { setButtons() {}, close: () => onClose?.() };
+                    onMount(body, ctl);
+                    return ctl;
+                },
+                audio: { stop() {}, isPlaying: () => false, start: () => new AbortController().signal, isCurrentSignal: () => false, play: async () => {} },
+                request: async () => ({}),
+                toast: () => {},
+                owner: { generation: 1 },
+                target: { kind: 'narrator', scope: 'story' },
+                engine,
+                existingRecipe,
+            });
+            closeFn?.();
+            return htmlOut;
+        };
+
+        const kokoroHtml = renderModalHtml(
+            { kind: 'openai-tts', model: 'kokoro', voices: ['af_nicole', 'af_bella'], supportsBlend: true, defaultVoice: 'af_heart' },
+            { ttsVoice: 'af_nicole(0.40)+af_bella(0.60)', speed: 1.0 },
+        );
+        assert.match(kokoroHtml, /40% \/ 60%/, 'Kokoro blend weight must round-trip saved 0.40/0.60 ratio');
+        assert.doesNotMatch(kokoroHtml, /id="vsDirections"/, 'Kokoro must hide unsupported Directions textarea');
+        assert.match(kokoroHtml, /3 speeds to compare/, 'OpenAI-TTS 3-take mode must label speed comparison honestly');
+
+        const oaiTtsHtml = renderModalHtml(
+            { kind: 'openai-tts', model: 'gpt-4o-mini-tts', voices: ['alloy', 'nova'], supportsBlend: false, defaultVoice: 'alloy' },
+            { ttsVoice: 'alloy', directions: 'Warm fireside storyteller' },
+        );
+        assert.match(oaiTtsHtml, /id="vsDirections"/, 'Non-Kokoro OpenAI-TTS must keep Directions textarea');
+        assert.match(oaiTtsHtml, /Sent as instructions; models that don't support them ignore it/, 'Non-Kokoro OpenAI-TTS must show delivery instructions hint');
+    }
+
+    // 6. llm-backend negative caching of /props on OpenAI-compat servers
+    {
+        const http = await import('node:http');
+        let propsHits = 0;
+        const srv = http.createServer((req, res) => {
+            if (req.url === '/props') {
+                propsHits++;
+                res.writeHead(404, { 'content-type': 'application/json' });
+                res.end('{}');
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ data: [{ id: 'mock-oai' }] }));
+        });
+        await new Promise(r => srv.listen(0, '127.0.0.1', r));
+        const llm = createLlmBackend({ host: '127.0.0.1', port: srv.address().port, backend: 'openai-compat', configuredModel: 'mock-oai' });
+        try {
+            const r1 = await llm.modelProps();
+            const r2 = await llm.modelProps();
+            assert.equal(r1, null);
+            assert.equal(r2, null);
+            assert.equal(propsHits, 1, 'OpenAI-compat /props failure must negative-cache so second call does not hit upstream');
+        } finally {
+            llm.destroy?.();
+            srv.close();
+        }
+    }
+
+    // 7. Zero franchise lore, zero empty guide lightbox img[src=""], #menuAppearance present, zero emojis in updated UI
+    {
+        const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+        const rulesSrc = fs.readFileSync(path.join(root, 'shared/lib/world-rules.js'), 'utf8')
+            + fs.readFileSync(path.join(root, 'web/js/world-rules-subeditors.js'), 'utf8');
+        assert.doesNotMatch(rulesSrc, /Middle-earth|Aragorn|Gandalf/i, 'World rules must contain zero franchise lore');
+
+        const guideHtml = fs.readFileSync(path.join(root, 'web/guide.html'), 'utf8');
+        assert.doesNotMatch(guideHtml, /<img[^>]+id="guideLbImg"[^>]+src=""/, 'guideLbImg must not use empty src=""');
+
+        const indexHtml = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+        assert.match(indexHtml, /id="menuAppearance"/, 'More menu must include Text & theme shortcut');
+
+        const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF\u25B6\u25A0]/u;
+        for (const rel of [
+            'web/index.html',
+            'web/js/render.js',
+            'web/js/voice-studio-ui.js',
+            'web/js/voice-studio-modal.js',
+            'web/js/world-rules-ui.js',
+            'web/js/world-rules-subeditors.js',
+            'web/js/tools-cards.js',
+            'web/js/tools-memory.js',
+            'web/js/setup-ui.js',
+            'web/js/turn-runner.js',
+        ]) {
+            const content = fs.readFileSync(path.join(root, rel), 'utf8');
+            assert.equal(emojiRe.test(content), false, `${rel} must contain zero emojis or Unicode play/stop symbols`);
+        }
+    }
+});
+
+test('Security & bug audit regressions: URL secret redaction, transient /props non-poisoning, extend rollback, Kokoro blend ratios, library uniqueness, toast coalescing & backdrop', async () => {
+    const os = await import('node:os');
+    const { resolveConfig } = await import('../server/config.mjs');
+    const { createLlmBackend } = await import('../server/relay/llm-backend.mjs');
+    const { finalizeTurnOnError, createTurnSlot } = await import('../web/js/turn-runner.js');
+    const { saveLibraryEntry, renameLibraryEntry } = await import('../server/relay/voice/library.mjs');
+    const { newRecipe } = await import('../server/relay/voice/design.mjs');
+    const { openVoiceStudioModal } = await import('../web/js/voice-studio-modal.js');
+    const { createUiDialogs } = await import('../web/js/modals.js');
+    const { createPainterController } = await import('../web/js/painter.js');
+
+    // 1. server/config.mjs: redact query secrets, fragments, and @-in-password credentials from configWarnings
+    {
+        const cfg = resolveConfig({
+            configPath: path.join(os.tmpdir(), `nonexistent-${Date.now()}.json`),
+            env: {},
+            overrides: {
+                api: { enabled: true, baseUrl: 'https://user:p@ss@api.example.com/v1?key=SECRET_API_KEY#tok=FRAG_SECRET' },
+                update: { repoUrl: 'https://ghp_TOPSECRET_TOKEN@github.com/org/repo?x=1' },
+            },
+        });
+        const joined = (cfg.configWarnings || []).join('\n');
+        assert.doesNotMatch(joined, /SECRET_API_KEY|FRAG_SECRET|p@ss|ghp_TOPSECRET_TOKEN/, 'Startup configWarnings must never leak URL credentials, query secrets, or fragments');
+        assert.match(joined, /\[redacted\]/, 'Redacted placeholder must appear in sanitized URL warning');
+    }
+
+    // 2. llm-backend.mjs: transient 503 on /props must NOT poison negative cache; 404 with reachable /v1/models caches cleanly
+    {
+        const http = await import('node:http');
+        let propsCalls = 0;
+        const srv = http.createServer((req, res) => {
+            if (req.url === '/props') {
+                propsCalls++;
+                if (propsCalls === 1) {
+                    res.writeHead(503, { 'content-type': 'application/json' });
+                    res.end('{}');
+                    return;
+                }
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ total_slots: 2, default_generation_settings: { n_ctx: 16384 } }));
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ data: [{ id: 'llama-test' }] }));
+        });
+        await new Promise(r => srv.listen(0, '127.0.0.1', r));
+        const llm = createLlmBackend({ host: '127.0.0.1', port: srv.address().port, backend: 'openai-compat', configuredModel: 'llama-test' });
+        try {
+            const first = await llm.modelProps();
+            assert.equal(first, null, '503 returns null');
+            const second = await llm.modelProps();
+            assert.equal(second?.total_slots, 2, 'Transient 503 must NOT permanently poison propsCache');
+            assert.equal(propsCalls, 2);
+        } finally {
+            llm.destroy?.();
+            srv.close();
+        }
+    }
+
+    // 3. turn-runner.js: failed extend with 0 new tokens restores existingPrefix (no trailing \n\n) and pops pushedUndo
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'ExtendReg',
+            stamp: 'st-1',
+            lines: [
+                { chat_metadata: {} },
+                { is_user: false, mes: '  Rain tapped the glass.' },
+            ],
+        });
+        const session = store.state.session;
+        const slot = createTurnSlot(store, { isExtend: true, isSwipe: false, pushUndo: true });
+        assert.equal(session.undoStack.length, 1);
+        slot.msg.mes = `${slot.existingPrefix}\n\n`;
+        await finalizeTurnOnError(session, slot, {});
+        assert.equal(session.undoStack.length, 0, '0-token failed extend must pop pushedUndo');
+        assert.equal(slot.msg.mes, '  Rain tapped the glass.', '0-token failed extend must restore exact existingPrefix without trailing blank lines');
+    }
+
+    // 4. server/relay/voice/library.mjs: server-side duplicate-name auto-suffix on save + 409 on rename collision
+    {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-lib-dup-'));
+        try {
+            const sampleRecipe = newRecipe({ accent: 'neutral', age: 'adult', register: 'androgynous', pitch: 'mid', texture: 'clear', pace: 'conversational', tone: 'warm' });
+            const a = saveLibraryEntry(tmpRoot, { name: 'Warm Narrator', recipe: sampleRecipe });
+            const b = saveLibraryEntry(tmpRoot, { name: 'warm   narrator', recipe: sampleRecipe });
+            assert.equal(a.name, 'Warm Narrator');
+            assert.equal(b.name, 'warm narrator (2)', 'Whitespace-normalized case-insensitive duplicate save must auto-suffix');
+            assert.throws(
+                () => renameLibraryEntry(tmpRoot, b.id, '  WARM   NARRATOR  '),
+                (err) => err?.status === 409,
+                'Whitespace-normalized case-insensitive duplicate rename must throw 409',
+            );
+        } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    }
+
+    // 5. voice-studio-modal.js: non-normalized Kokoro blend ratios, whitespace around +, and <label for="vsTtsVoice">
+    {
+        const renderKokoro = (ttsVoice) => {
+            let htmlOut = '';
+            const body = { get innerHTML() { return htmlOut; }, set innerHTML(v) { htmlOut = String(v); }, querySelector: () => null, querySelectorAll: () => [] };
+            let closeFn = null;
+            openVoiceStudioModal({
+                openModal: ({ onMount, onClose }) => {
+                    closeFn = onClose;
+                    const ctl = { setButtons() {}, close: () => onClose?.() };
+                    onMount(body, ctl);
+                    return ctl;
+                },
+                audio: { stop() {}, isPlaying: () => false, start: () => new AbortController().signal, isCurrentSignal: () => false, play: async () => {} },
+                request: async () => ({}),
+                toast: () => {},
+                owner: { generation: 1 },
+                target: { kind: 'narrator', scope: 'story' },
+                engine: { kind: 'openai-tts', model: 'kokoro', voices: ['af_nicole', 'af_bella'], supportsBlend: true, defaultVoice: 'af_heart' },
+                existingRecipe: { ttsVoice, speed: 1.0 },
+            });
+            closeFn?.();
+            return htmlOut;
+        };
+        const ratioHtml = renderKokoro('af_nicole(2)+af_bella(1)');
+        assert.match(ratioHtml, /65% \/ 35%/, 'Non-normalized 2:1 ratio must parse to ~65%/35% instead of inverting to 10%/90%');
+        assert.match(ratioHtml, /<label for="vsTtsVoice">/, 'When <=12 voices, Server voice label must target #vsTtsVoice');
+
+        const spacedHtml = renderKokoro('af_nicole(0.40) + af_bella(0.60)');
+        assert.match(spacedHtml, /40% \/ 60%/, 'Spaces around + in Kokoro blend must parse cleanly');
+    }
+
+    // 6. modals.js: coalesced toast moves to end (:last-child) so mobile <=560px CSS does not hide it
+    {
+        const kids = [];
+        const stack = {
+            appendChild(el) {
+                const i = kids.indexOf(el);
+                if (i >= 0) kids.splice(i, 1);
+                kids.push(el);
+            },
+            getBoundingClientRect: () => ({ height: 40 }),
+        };
+        const makeEl = () => ({
+            hidden: true, innerHTML: '', textContent: '', isConnected: true, className: '',
+            classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+            addEventListener() {}, removeEventListener() {}, append() {}, focus() {}, remove() {},
+            querySelector: () => null, querySelectorAll: () => [],
+        });
+        await withMockGlobals({
+            document: {
+                createElement: () => makeEl(),
+                body: { classList: makeEl().classList },
+                documentElement: { style: { setProperty() {}, removeProperty() {} } },
+                activeElement: null,
+                contains: () => false,
+            },
+        }, () => {
+            const ui = createUiDialogs({
+                toastStackEl: stack, modalBackdropEl: makeEl(), modalTitleEl: makeEl(),
+                modalBodyEl: makeEl(), modalFooterEl: makeEl(), closeBtn: makeEl(), dialogEl: makeEl(),
+            });
+            ui.toast('First', 'info', 5000);
+            ui.toast('Second', 'info', 5000);
+            ui.toast('First', 'info', 5000);
+            assert.equal(kids.at(-1)?.textContent, 'First', 'Re-triggered coalesced toast must move to :last-child');
+        });
+    }
+
+    // 7. painter.js: mflux without any ref-capable models reports auto-no-ref even on explicit non-ref model; unknown provider without ref models reports provider
+    {
+        const mk = async ({ provider, autoSupportsRefs, standard, paintStandardModel }) => {
+            const store = createStore({ storage: makeMemoryStorage() });
+            store.updateSetting('paintStandardModel', paintStandardModel);
+            const p = createPainterController({
+                store,
+                api: {
+                    listImageModels: async () => ({ standard, nsfw: [] }),
+                    paintPing: async () => (provider === null ? null : { available: true, provider, autoSupportsRefs }),
+                },
+                toast: () => {}, persistStory: async () => ({}), onRender: () => {}, pollMs: 0,
+            });
+            await p.refreshImageModels();
+            return p.portraitRefState();
+        };
+        assert.equal((await mk({ provider: 'mflux', autoSupportsRefs: false, standard: [{ id: 'z-image-turbo', supportsRefs: false }], paintStandardModel: 'z-image-turbo' })).offReason, 'auto-no-ref');
+        assert.equal((await mk({ provider: null, autoSupportsRefs: false, standard: [{ id: 'sdxl', supportsRefs: false }], paintStandardModel: 'auto' })).offReason, 'provider');
+    }
+
+    // 8. HTML/CSS structural guards: #libraryBackdrop, .dep-sheet background-image, button.dep-chip coarse target
+    {
+        const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+        const indexHtml = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+        const cssSrc = fs.readFileSync(path.join(root, 'web/style.css'), 'utf8');
+        assert.match(indexHtml, /id="libraryBackdrop"[^>]+class="dep-sheet-backdrop"/);
+        assert.match(cssSrc, /\.dep-sheet\s*\{[^}]*background-color:\s*var\(--dep-bg\);\s*background-image:\s*var\(--dep-sheet-bg\);/);
+        assert.match(cssSrc, /\.dep-lib-actions\s+button\.dep-chip/);
+        assert.doesNotMatch(cssSrc, /0 0 0 100vmax var\(--dep-scrim\)/, 'Must use real clickable #libraryBackdrop instead of non-interactive 100vmax box-shadow scrim');
+    }
+});
+
+test('Boot performance & Gate resilience: gzip compression on JS/JSON, Gate 96 in-flight burst without 429, fallback delay & #bootLoading', async () => {
+    const http = await import('node:http');
+    const os = await import('node:os');
+    const zlib = await import('node:zlib');
+    const { createDepartServer } = await import('../server/app.mjs');
+    const { createStreamTracker } = await import('../server/gate/streams.mjs');
+
+    // 1. Gate stream tracker allows 25+ parallel ES module GETs without 429, while still capping long SSE streams at 6
+    {
+        const tracker = createStreamTracker({ store: { sessions: [], findAccountById: () => null } });
+        try {
+            const entries = [];
+            for (let i = 0; i < 30; i++) {
+                assert.equal(tracker.canAccept('sessA', false).ok, true, `static module burst #${i + 1} must not 429`);
+                const e = { hash: 'sessA', accountId: 'a1', isLongStream: false, destroy() {} };
+                tracker.track(e);
+                entries.push(e);
+            }
+            for (const e of entries) tracker.untrack(e);
+
+            const streams = [];
+            for (let i = 0; i < 6; i++) {
+                assert.equal(tracker.canAccept('sessA', true).ok, true);
+                const e = { hash: 'sessA', accountId: 'a1', isLongStream: true, destroy() {} };
+                tracker.track(e);
+                streams.push(e);
+            }
+            assert.equal(tracker.canAccept('sessA', true).ok, false, '7th concurrent long stream must still be capped');
+            for (const e of streams) tracker.untrack(e);
+        } finally {
+            tracker.close();
+        }
+    }
+
+    // 2. server/app.mjs gzip-compresses JS & large story JSON when Accept-Encoding: gzip is sent, and skips identity/small responses
+    {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-gz-'));
+        const chatDir = path.join(tmp, 'default-user', 'chats', 'Narrator');
+        fs.mkdirSync(chatDir, { recursive: true });
+        const lines = [JSON.stringify({ chat_metadata: { depart: { title: 'Gzip Story' } } })];
+        for (let i = 0; i < 120; i++) {
+            lines.push(JSON.stringify({ is_user: false, mes: `Passage ${i}. The lanterns glowed along the wet stone pier while rain drummed steadily.` }));
+        }
+        fs.writeFileSync(path.join(chatDir, 'Big.jsonl'), lines.join('\n') + '\n');
+        const srv = await createDepartServer({ port: 0, host: '127.0.0.1', dataRoot: tmp, disableRelay: true, disableTidy: true, log: () => {} });
+        const port = await srv.listen();
+        const rawReq = (method, urlPath, headers = {}, body = null) => new Promise((resolve, reject) => {
+            const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+            });
+            req.on('error', reject);
+            if (body) req.write(body);
+            req.end();
+        });
+        try {
+            const jsGz = await rawReq('GET', '/js/app.js', { 'Accept-Encoding': 'gzip' });
+            assert.equal(jsGz.status, 200);
+            assert.equal(jsGz.headers['content-encoding'], 'gzip');
+            assert.match(String(jsGz.headers.vary || ''), /Accept-Encoding/i);
+            const jsDecoded = zlib.gunzipSync(jsGz.buf).toString('utf8');
+            assert.ok(jsDecoded.includes('dep-booted') && jsGz.buf.length < jsDecoded.length * 0.5, 'app.js must compress >2x cleanly');
+
+            const chatPayload = JSON.stringify({ avatar_url: 'Narrator.png', file_name: 'Big' });
+            const chatGz = await rawReq('POST', '/api/chats/get', { 'Content-Type': 'application/json', 'Accept-Encoding': 'gzip' }, chatPayload);
+            assert.equal(chatGz.status, 200);
+            assert.equal(chatGz.headers['content-encoding'], 'gzip');
+            const parsed = JSON.parse(zlib.gunzipSync(chatGz.buf).toString('utf8'));
+            assert.equal(parsed.length, 121);
+            assert.ok(chatGz.buf.length < 3000, 'Repetitive story JSON must compress dramatically');
+
+            const pingSmall = await rawReq('GET', '/api/ping', { 'Accept-Encoding': 'gzip' });
+            assert.equal(pingSmall.status, 200);
+            assert.equal(pingSmall.headers['content-encoding'], undefined, 'Small <1024B JSON must skip gzip overhead');
+
+            const jsRaw = await rawReq('GET', '/js/app.js', { 'Accept-Encoding': 'identity' });
+            assert.equal(jsRaw.status, 200);
+            assert.equal(jsRaw.headers['content-encoding'], undefined);
+        } finally {
+            await srv.close();
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+
+    // 3. Inline fallback hides until 6s + #bootLoading present
+    {
+        const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+        const indexHtml = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+        const cssSrc = fs.readFileSync(path.join(root, 'web/style.css'), 'utf8');
+        assert.match(indexHtml, /\.dep-reload-fallback\{[^}]*opacity:0;[^}]*animation:dep-fallback-show\s+\.15s\s+6s\s+both/);
+        assert.match(indexHtml, /id="bootLoading"[^>]+class="dep-boot-loading"/);
+        assert.match(cssSrc, /\.dep-app\[data-ready="1"\]\s+\.dep-boot-loading/);
+    }
 });

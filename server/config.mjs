@@ -394,6 +394,11 @@ export function resolveConfig({
         env.DEPART_API_PRIVATE_HOSTS,
         file.api?.privateHosts,
     ));
+    const redactUrlForLog = (raw) => String(raw || '')
+        .replace(/\/\/[^/\s]+@/g, '//[redacted]@')
+        .replace(/\?[^#\s]*/g, '?[redacted]')
+        .replace(/#\S*/g, '#[redacted]');
+
     const rawApiBaseUrl = firstString(
         overrides.api?.baseUrl,
         env.DEPART_API_BASE_URL,
@@ -409,8 +414,7 @@ export function resolveConfig({
             apiIsPrivateEndpoint = parsedApiUrl.isPrivateEndpoint;
         } else {
             if (apiEnabled) {
-                const safeDisplayUrl = rawApiBaseUrl.replace(/\/\/[^/@\s]+@/g, '//[redacted]@');
-                configWarnings.push(`Invalid api.baseUrl "${safeDisplayUrl}": ${parsedApiUrl.error}`);
+                configWarnings.push(`Invalid api.baseUrl "${redactUrlForLog(rawApiBaseUrl)}": ${parsedApiUrl.error}`);
             }
             apiBaseUrl = '';
         }
@@ -653,7 +657,7 @@ export function resolveConfig({
                 configWarnings.push(`Custom update.repoUrl configured (${updateRepoUrl})`);
             }
         } catch {
-            configWarnings.push(`Invalid update.repoUrl "${rawUpdateRepo}"; using default ${DEFAULT_UPDATE_REPO_URL}`);
+            configWarnings.push(`Invalid update.repoUrl "${redactUrlForLog(rawUpdateRepo)}"; using default ${DEFAULT_UPDATE_REPO_URL}`);
         }
     }
     const update = {

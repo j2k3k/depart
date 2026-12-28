@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { resolveUserPath } from '../../platform.mjs';
 import { pickExisting } from '../../util.mjs';
+import { MAX_UPLOAD_WAV_BYTES, normalizeAudioTo24kWav, validateWav } from './presets.mjs';
 import {
     ACCENT_ANCHOR_BASES,
     ANCHOR_ID_RE,
@@ -106,7 +107,19 @@ function createManifestWavStore(resolveDir) {
         if (!entry) return null;
         try {
             const audio = fs.readFileSync(path.join(resolveDir(), `${id}.wav`));
-            if (createHash('sha256').update(audio).digest('hex') === entry[1]) return audio;
+            if (createHash('sha256').update(audio).digest('hex') !== entry[1]) {
+                audio.fill(0);
+                return null;
+            }
+            try {
+                return validateWav(audio, MAX_UPLOAD_WAV_BYTES);
+            } catch {
+                try {
+                    return normalizeAudioTo24kWav(audio, { maxOutBytes: MAX_UPLOAD_WAV_BYTES });
+                } finally {
+                    audio.fill(0);
+                }
+            }
         } catch { /* Missing or altered anchor falls back safely to local voice design. */ }
         return null;
     }

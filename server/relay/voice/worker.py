@@ -5,7 +5,9 @@ import io
 import json
 import base64
 import gc
+import inspect
 import queue
+import struct
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,6 +32,15 @@ from mlx_audio.tts.models import qwen3_tts as _qwen3_tts
 from transformers import AutoTokenizer as _AutoTokenizer
 
 model = kind = silent_codes = None
+
+ALLOWED_LANGUAGES = frozenset({
+    "english", "chinese", "japanese", "korean", "french",
+    "german", "spanish", "portuguese", "italian", "russian",
+})
+MAX_WAV_BYTES = 1024 * 1024
+DRAMATIC_DELIVERIES = frozenset({"yell", "beg", "cry", "scream", "pain", "gasp", "whine", "sob"})
+EVERYDAY_DELIVERIES = frozenset({"flirty", "playful", "tender", "warm", "angry", "scowl", "shy", "excited", "amused", "tearful"})
+SOFTEN_EXCLUDE = frozenset({"sob", "cry", "gasp", "whisper"})
 
 
 class CancelledError(Exception):
@@ -58,15 +69,31 @@ def _cosine_sim(a, b):
     return sim if np.isfinite(sim) else 1.0
 
 
-def _icl_prompt(transcript, text, mode="quote"):
-    """Preserve continuous BPE spacing and speaker continuity across the ICL boundary.
+def _clean_language(raw):
+    lang = str(raw or "english").strip().lower()
+    return lang if lang in ALLOWED_LANGUAGES else "english"
 
-    mlx_audio tokenizes ref_text and text separately and concatenates their token IDs
-    without an intervening space. Wrapping ref_text + target in a single quoted turn
-    ("quote") keeps Qwen3-TTS's audiobook-trained talker locked on the same speaker
-    even on third-person or two-word lines; "continue" softens a terminal full stop
-    into a comma as an alternate boundary; "space" preserves dramatic punctuation.
-    """
+
+def _clamp_float(val, lo, hi, default):
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not np.isfinite(v):
+        return default
+    return max(lo, min(hi, v))
+
+
+def _clamp_int(val, lo, hi, default):
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, v))
+
+
+def _icl_prompt(transcript, text, mode="quote"):
+    """Preserve continuous BPE spacing and speaker continuity across the ICL boundary."""
     ref_text = transcript.rstrip()
     target = text.lstrip()
     if not ref_text:
@@ -81,21 +108,40 @@ def _icl_prompt(transcript, text, mode="quote"):
     return ref_text, " " + target
 
 
-def _min_speaker_similarity(samples, dramatic=False, streaming=False):
+def _similarity_tier(delivery, x_vector_only=False):
+    if delivery == "whisper":
+        return "whisper"
+    if delivery in DRAMATIC_DELIVERIES:
+        return "dramatic"
+    if delivery in EVERYDAY_DELIVERIES or x_vector_only:
+        return "everyday"
+    if delivery:
+        return "everyday"
+    return "calm"
+
+
+def _min_speaker_similarity(samples, tier="calm", streaming=False):
+    if tier == "whisper":
+        if samples < 21600:
+            return None
+        return 0.82 if streaming else 0.84
+    if tier == "dramatic":
+        if samples < 21600:
+            return None
+        if streaming:
+            return 0.915
+        return 0.915 if samples < 43200 else 0.925
+    if tier == "everyday":
+        if samples < 21600:
+            return None
+        return 0.935 if streaming else 0.945
     if streaming:
         if samples < 24000:
             return None
-        return 0.915 if dramatic else 0.973
-    if dramatic:
-        # High-energy deliveries (screams, sobs, pain) legitimately diverge from a
-        # calm actor reference down to ~0.935; only retry on catastrophic collapse.
-        if samples < 21600:
-            return None
-        return 0.915 if samples < 43200 else 0.925
+        return 0.973
     dur = samples / 24000.0
     if dur < 0.50:
         return None
-    # Smooth piecewise-linear floor calibrated across voice archetypes (0.5s -> 2.2s+).
     knots = ((0.50, 0.942), (0.90, 0.955), (1.40, 0.968), (2.20, 0.981))
     if dur >= knots[-1][0]:
         return knots[-1][1]
@@ -203,8 +249,6 @@ def silence():
     global silent_codes
     tokenizer = model.speech_tokenizer
     if silent_codes is None:
-        # A literal zero is a real codec token. Encode pure silence instead.
-        # This is the only cached addition and has no user or voice input.
         codes = tokenizer.encode(mx.zeros((1, 1, 24000)))
         silent_codes = mx.transpose(codes[:, :, -3:], (0, 2, 1))
         mx.eval(silent_codes)
@@ -223,13 +267,9 @@ def spoken_audio(**options):
         _check_cancelled()
         wav, lengths = decode(mx.concatenate([codes, silent_codes], axis=1))
         extra = silent_codes.shape[1] * tokenizer.decode_upsample_rate
-        # MLX trims the reference by proportion of the decoded length.
-        # Give it precisely the original duration or it cuts into word one.
         release = np.array(wav[0, -extra:])
         return wav[:, :-extra], lengths - extra
 
-    # The dedicated worker processes one request at a time. Keep the hook
-    # local to this one reading, even on cancellation or a failed generation.
     with _patch_attr(tokenizer, "decode", decode_to_rest):
         data = []
         for frame in model.generate(**options):
@@ -239,8 +279,6 @@ def spoken_audio(**options):
 
 
 def finish_line(audio, release, rate):
-    # Preserve every original sample. At 12.5 Hz three extra frames give
-    # the final consonant time to decay before the player changes speakers.
     if release is None:
         return np.pad(audio, (0, rate // 4))
     tail = release.copy()
@@ -251,9 +289,6 @@ def finish_line(audio, release, rate):
 
 
 def soften_cutoff(x, rate):
-    # Some takes end a short unvoiced consonant inside the final codec
-    # frame. Extend just its noise into silence, never a pitched syllable.
-    # Inspect at most the last half second of the normalized 24 kHz signal.
     x = x[-rate // 2:]
     edge = np.flatnonzero(np.abs(x) > .004)
     if not len(edge):
@@ -265,8 +300,6 @@ def soften_cutoff(x, rate):
     clip = x[end-size:end]
     if np.mean(clip[-size//2:]**2) < .00012:
         return
-    # Require broad, high-frequency noise in the last 20 ms and
-    # exclude an already sustained hiss in the preceding 40 ms.
     window = np.hanning(size)
     power = np.abs(np.fft.rfft(clip * window)) ** 2
     if power[40:].sum() < .7 * power.sum() or power.max() > .1 * power.sum():
@@ -275,8 +308,6 @@ def soften_cutoff(x, rate):
         previous = np.abs(np.fft.rfft(x[end-3*size:end-size] * np.hanning(2*size))) ** 2
         if previous[80:].sum() > .65 * previous.sum():
             return
-    # Crossfade short, offset grains of the same sound. No additional
-    # text, pitch change or speech generation. Leave the original intact.
     extra = np.zeros(5 * size)
     for i in range(9):
         start = i * (size // 2)
@@ -285,14 +316,26 @@ def soften_cutoff(x, rate):
     x[end:end+len(extra)] += extra
 
 
+def _zero_arr(arr):
+    if arr is not None and hasattr(arr, "fill"):
+        flags = getattr(arr, "flags", None)
+        if flags is None or getattr(flags, "writeable", False):
+            try:
+                arr.fill(0)
+            except Exception:
+                pass
+
+
 class Opening:
     """Keep the last half second for the release and consonant repair."""
-    def __init__(self, check=None):
+    def __init__(self, check=None, target_peak=0.87, min_check=18000):
         self.ready = []
         self.held = np.empty(0, dtype=np.float32)
         self.peak = 0.
         self.gain = None
         self.check = check
+        self.target_peak = float(target_peak)
+        self.min_check = max(18000, int(min_check))
         self._checked = False
 
     def push(self, frame):
@@ -301,7 +344,8 @@ class Opening:
             raise ValueError()
         self.peak = max(self.peak, float(np.max(np.abs(raw))))
         joined = np.concatenate((self.held, raw))
-        if len(joined) < 18000 or self.peak < .015:
+        threshold = self.min_check if (self.check is not None and not self._checked) else 18000
+        if len(joined) < threshold or self.peak < .015:
             self.held = joined
             return
         if self.check is not None and not self._checked:
@@ -310,14 +354,15 @@ class Opening:
         self.held = joined[-12000:].copy()
         block = self.scale(joined[:-12000], self.peak)
         self.ready.append(block)
-        # Use the replay WAV's converter. A separate NumPy quantizer can
-        # round individual samples differently near a PCM16 boundary.
         pcm = io.BytesIO()
-        sf.write(pcm, block, 24000, format="RAW", subtype="PCM_16", endian="LITTLE")
-        print("pcm " + base64.b64encode(pcm.getvalue()).decode("ascii"), file=pipe)
+        try:
+            sf.write(pcm, block, 24000, format="RAW", subtype="PCM_16", endian="LITTLE")
+            print("pcm " + base64.b64encode(pcm.getvalue()).decode("ascii"), file=pipe)
+        finally:
+            pcm.close()
 
     def scale(self, audio, peak):
-        gain = .87 / peak
+        gain = self.target_peak / peak
         block = audio * gain
         if self.gain is not None and self.gain != gain:
             n = min(1200, len(audio))
@@ -329,11 +374,16 @@ class Opening:
         sent = sum(map(len, self.ready))
         return np.concatenate([*self.ready, self.scale(audio[sent:], peak)])
 
+    def clear(self):
+        _zero_arr(self.held)
+        self.held = np.empty(0, dtype=np.float32)
+        for blk in self.ready:
+            _zero_arr(blk)
+        self.ready.clear()
+
 
 def stream_audio(opening, **options):
     from functools import partial
-    # MLX compiles the decoder. Intercept its final reset on this job
-    # alone to flush the same three silence frames as ordinary playback.
     decoder = model.speech_tokenizer.decoder
     reset = decoder.reset_streaming_state
     release = None
@@ -348,8 +398,6 @@ def stream_audio(opening, **options):
         def __getattr__(self, name):
             return getattr(decoder, name)
         reset_streaming_state = staticmethod(flush)
-    # The installed generate() does not forward streaming_context_size.
-    # Prime with the entire reference so the character stays consistent.
     try:
         with _patch_attr(model.speech_tokenizer, "decoder", Proxy()), \
              _patch_attr(model, "_generate_icl", partial(model._generate_icl, streaming_context_size=4096)):
@@ -368,19 +416,43 @@ def stream_audio(opening, **options):
 
 
 def recording(encoded):
-    samples, sr = sf.read(io.BytesIO(base64.b64decode(encoded, validate=True)), dtype="float32")
-    if sr != 24000 or samples.ndim != 1 or not 6000 <= len(samples) <= 504000:
+    """Pure-Python canonical 44-byte 24 kHz mono PCM16 WAV parser (bypasses libsndfile on untrusted input)."""
+    if not isinstance(encoded, str) or len(encoded) > 1400000:
+        raise ValueError()
+    raw = base64.b64decode(encoded, validate=True)
+    n = len(raw)
+    if n < 4844 or n > MAX_WAV_BYTES:
+        raise ValueError()
+    (
+        riff, riff_size, wave, fmt, fmt_size, audio_fmt,
+        channels, sr, byte_rate, block_align, bits, data_id, data_size,
+    ) = struct.unpack("<4sI4s4sIHHIIHH4sI", raw[:44])
+    if (
+        riff != b"RIFF"
+        or riff_size != n - 8
+        or wave != b"WAVE"
+        or fmt != b"fmt "
+        or fmt_size != 16
+        or audio_fmt != 1
+        or channels != 1
+        or sr != 24000
+        or byte_rate != 48000
+        or block_align != 2
+        or bits != 16
+        or data_id != b"data"
+        or data_size != n - 44
+        or data_size % 2 != 0
+    ):
+        raise ValueError()
+    samples = np.frombuffer(raw, dtype="<i2", offset=44).astype(np.float32) / 32768.0
+    if not (2400 <= len(samples) <= (MAX_WAV_BYTES - 44) // 2) or not np.isfinite(samples).all():
+        _zero_arr(samples)
         raise ValueError()
     return samples
 
 
 def shift_vtl(x, rate, factor):
-    """One-time vocal-tract length shift on a character seed WAV only.
-
-    Tempo is preserved via Hanning WSOLA overlap-add before uniform resampling,
-    so small-creature (>1.0) or large-creature (<1.0) vocal tracts are cloned
-    organically by the Base model with zero runtime DSP on spoken lines.
-    """
+    """One-time vocal-tract length shift on a character seed WAV only."""
     if not (0.80 <= factor <= 1.25):
         raise ValueError()
     if abs(factor - 1.0) < 0.005 or len(x) < 2400:
@@ -421,15 +493,67 @@ def shift_vtl(x, rate, factor):
     return z
 
 
-def design_seeded_voice(job, text):
+def _revoice_in_base(anchor, fresh, text, ref_text, seed, blend, vtl, lang, prosody_source, max_tokens, temp):
+    """Run Base-model speaker embedding blend + prosody transfer (either anchor or fresh prosody)."""
+    sr = 24000
+    anchor_vtl = None
+    fresh_vtl = None
+    try:
+        anchor_vtl = shift_vtl(anchor, sr, vtl) if abs(vtl - 1.0) >= 0.06 else anchor
+        fresh_vtl = shift_vtl(fresh, sr, vtl) if abs(vtl - 1.0) >= 0.005 else fresh
+        _check_cancelled()
+        prepare("base")
+        _check_cancelled()
+        if getattr(model, "speaker_encoder", None) is None or not callable(getattr(model, "extract_speaker_embedding", None)):
+            raise ValueError()
+        mx.random.seed(seed)
+        ea = model.extract_speaker_embedding(mx.array(anchor_vtl))
+        ef = model.extract_speaker_embedding(mx.array(fresh_vtl))
+        mix = blend * ea + (1.0 - blend) * ef
+        mix = mix * (mx.linalg.norm(ea) / mx.maximum(mx.linalg.norm(mix), 1e-6))
+        mx.eval(mix)
+        ref_audio = fresh_vtl if prosody_source == "fresh" else anchor_vtl
+        clean_ref_text = str(ref_text or "").strip()
+        x_vector_only = prosody_source == "anchor" and not clean_ref_text
+        options = dict(
+            text=text, ref_audio=mx.array(ref_audio),
+            ref_text=None if x_vector_only else clean_ref_text,
+            lang_code=lang, temperature=temp, top_p=0.96, max_tokens=max_tokens)
+        if x_vector_only and _supports_x_vector_kwarg():
+            options["x_vector_only_mode"] = True
+        with _patch_attr(model, "extract_speaker_embedding", lambda *_, **__: mix):
+            try:
+                bdata, release = spoken_audio(**options)
+            except TypeError:
+                if "x_vector_only_mode" not in options:
+                    raise
+                options.pop("x_vector_only_mode", None)
+                bdata, release = spoken_audio(**options)
+        if not bdata:
+            raise ValueError()
+        audio = np.concatenate([np.array(r.audio).flatten() for r in bdata]).astype(np.float32)
+        return audio, bdata[-1].sample_rate, release
+    finally:
+        if anchor_vtl is not None and anchor_vtl is not anchor:
+            _zero_arr(anchor_vtl)
+        if fresh_vtl is not None and fresh_vtl is not fresh:
+            _zero_arr(fresh_vtl)
+
+
+def design_seeded_voice(job, text, design_only=False):
     """Synthesize a character seed reference via VoiceDesign + optional VTL & anchor blend."""
-    vtl = float(job.get("vtl_shift") or 1.0)
-    if not (0.80 <= vtl <= 1.25):
+    vtl = _clamp_float(job.get("vtl_shift", 1.0), 0.80, 1.25, 1.0)
+    lang = _clean_language(job.get("language"))
+    temp = _clamp_float(job.get("temperature", 0.82), 0.10, 1.50, 0.82)
+    top_p = _clamp_float(job.get("top_p", 0.96), 0.10, 1.00, 0.96)
+    max_tokens = _clamp_int(job.get("max_tokens", 235), 60, 520, 235)
+    instruct = str(job.get("instruct") or "")[:1200]
+    if not instruct:
         raise ValueError()
     data = []
-    for frame in model.generate_voice_design(text=text, instruct=job["instruct"],
-                                             language="english", temperature=.82,
-                                             top_p=.96, max_tokens=235):
+    for frame in model.generate_voice_design(text=text, instruct=instruct,
+                                             language=lang, temperature=temp,
+                                             top_p=top_p, max_tokens=max_tokens):
         _check_cancelled()
         data.append(frame)
     if not data:
@@ -437,54 +561,62 @@ def design_seeded_voice(job, text):
     fresh = np.concatenate([np.array(r.audio).flatten() for r in data]).astype(np.float32)
     sr = data[-1].sample_rate
     if sr != 24000 or not np.isfinite(fresh).all() or len(fresh) < 2400:
+        _zero_arr(fresh)
         raise ValueError()
+    if design_only:
+        return fresh, sr, None
     anchor_b64 = job.get("design_anchor")
     if not anchor_b64:
-        return shift_vtl(fresh, sr, vtl) if abs(vtl - 1.0) >= 0.005 else fresh, sr, None
+        if abs(vtl - 1.0) >= 0.005:
+            try:
+                return shift_vtl(fresh, sr, vtl), sr, None
+            finally:
+                _zero_arr(fresh)
+        return fresh, sr, None
     _check_cancelled()
-    # Anchor-blended seed: preserve the vetted dialect/cadence of the universe anchor
-    # while blending in this character's unique VoiceDesign speaker embedding and VTL shift.
-    anchor = recording(anchor_b64)
-    anchor_text = str(job.get("design_anchor_text") or text)
-    blend = float(job.get("anchor_blend") if job.get("anchor_blend") is not None else 0.55)
-    if not (0.0 <= blend <= 1.0):
-        raise ValueError()
-    # Keep the pristine studio anchor untouched by WSOLA overlap-add for subtle
-    # individual variations (<6%) so high-frequency crispness is never muffled;
-    # still shift fresh_vtl so each character's speaker embedding varies naturally.
-    anchor_vtl = shift_vtl(anchor, sr, vtl) if abs(vtl - 1.0) >= 0.06 else anchor
-    fresh_vtl = shift_vtl(fresh, sr, vtl)
-    _check_cancelled()
-    prepare("base")
-    _check_cancelled()
-    mx.random.seed(job["seed"])
-    ea = model.extract_speaker_embedding(mx.array(anchor_vtl))
-    ef = model.extract_speaker_embedding(mx.array(fresh_vtl))
-    mix = blend * ea + (1.0 - blend) * ef
-    mix = mix * (mx.linalg.norm(ea) / mx.maximum(mx.linalg.norm(mix), 1e-6))
-    mx.eval(mix)
-    with _patch_attr(model, "extract_speaker_embedding", lambda _: mix):
-        options = dict(
-            text=text, ref_audio=mx.array(anchor_vtl), ref_text=anchor_text,
-            lang_code="english", temperature=.75, top_p=.96, max_tokens=235)
-        bdata, release = spoken_audio(**options)
-    audio = np.concatenate([np.array(r.audio).flatten() for r in bdata]).astype(np.float32)
-    return audio, bdata[-1].sample_rate, release
+    anchor = None
+    try:
+        anchor = recording(anchor_b64)
+        prosody_source = "fresh" if job.get("prosody_source") == "fresh" else "anchor"
+        anchor_text = str(job.get("design_anchor_text") or "")[:400]
+        ref_text = text if prosody_source == "fresh" else anchor_text
+        default_blend = 0.85 if prosody_source == "fresh" else 0.55
+        blend = _clamp_float(job.get("anchor_blend", default_blend), 0.0, 1.0, default_blend)
+        seed = _clamp_int(job.get("seed"), 0, 0xFFFFFFFF, 0)
+        return _revoice_in_base(
+            anchor, fresh, text, ref_text, seed,
+            blend, vtl, lang, prosody_source, max_tokens, 0.75,
+        )
+    finally:
+        _zero_arr(anchor)
+        _zero_arr(fresh)
+
+
+def _run_perform_call(opening, options):
+    try:
+        return stream_audio(opening, **options) if opening else spoken_audio(**options)
+    except TypeError:
+        if "x_vector_only_mode" not in options:
+            raise
+        opts = dict(options)
+        opts.pop("x_vector_only_mode", None)
+        return stream_audio(opening, **opts) if opening else spoken_audio(**opts)
 
 
 def perform(opening, identity, options, ref_embed=None):
-    # Qwen normally derives both the speaker embedding and the performance
-    # tokens from the same clip. Use the actor's regular voice for the former.
-    # Reusing this job's pre-extracted ref_embed also avoids re-encoding it.
     if ref_embed is not None:
-        with _patch_attr(model, "extract_speaker_embedding", lambda _: ref_embed):
-            return stream_audio(opening, **options) if opening else spoken_audio(**options)
+        with _patch_attr(model, "extract_speaker_embedding", lambda *_, **__: ref_embed):
+            return _run_perform_call(opening, options)
     if identity:
-        actor = mx.array(recording(identity))
+        rec = recording(identity)
+        try:
+            actor = mx.array(rec)
+        finally:
+            _zero_arr(rec)
         extract = model.extract_speaker_embedding
-        with _patch_attr(model, "extract_speaker_embedding", lambda _: extract(actor)):
-            return stream_audio(opening, **options) if opening else spoken_audio(**options)
-    return stream_audio(opening, **options) if opening else spoken_audio(**options)
+        with _patch_attr(model, "extract_speaker_embedding", lambda *_, **__: extract(actor)):
+            return _run_perform_call(opening, options)
+    return _run_perform_call(opening, options)
 
 
 def _extract_audio_result(data):
@@ -498,125 +630,224 @@ def _extract_audio_result(data):
     return audio, sr
 
 
+def _supports_x_vector_kwarg():
+    try:
+        sig = inspect.signature(model.generate)
+        return "x_vector_only_mode" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except Exception:
+        return False
+
+
 def render(job):
     _check_cancelled()
     opening = None
+    audio = None
+    release = None
+    ref = None
+    full_ref = None
+    fresh = None
+    anchor = None
+    mode = str(job.get("mode") or "").strip().lower()
     voice = job.get("audio")
-    prepare("base" if voice else "model")
-    _check_cancelled()
-    base_seed = int(job["seed"]) & 0xFFFFFFFF
-    mx.random.seed(base_seed)
-    text = job["text"]
-    if voice:
-        ref = recording(voice)
-        performance = job.get("performance") or {}
-        transcript = job["transcript"]
-        # A long reference can trigger an immediate end token on a one-word reply.
-        short = performance.get("short")
-        if short and len(text.split()) <= 2:
-            end = short["endSample"]
-            if not 6000 <= end <= len(ref) or not transcript.startswith(short["transcript"]):
-                raise ValueError()
-            ref = ref[:end]
-            transcript = short["transcript"]
-        dramatic = bool(performance.get("delivery"))
-        identity = job.get("identity")
-        ref_embed = ref_vec = raw_extract = None
-        if getattr(model, "speaker_encoder", None) is not None and callable(getattr(model, "extract_speaker_embedding", None)):
-            raw_extract = model.extract_speaker_embedding
-            actor_samples = recording(identity) if identity else ref
-            ref_embed = raw_extract(mx.array(actor_samples))
-            ref_vec = _to_vec(ref_embed)
-            del actor_samples
-        base_temp = float(performance.get("temperature", .80))
-        base_top_p = float(performance.get("top_p", .95))
-        max_tokens = min(520, 110 + len(text) * 2)
-        ref_arr = mx.array(ref)
-
-        def make_options(mode, temp):
-            r_txt, t_txt = _icl_prompt(transcript, text, mode)
-            return dict(
-                text=t_txt, ref_audio=ref_arr, ref_text=r_txt,
-                lang_code="english", temperature=temp,
-                top_p=base_top_p, max_tokens=max_tokens)
-
-        def check_opening(chunk):
-            floor = _min_speaker_similarity(len(chunk), dramatic=dramatic, streaming=True)
-            if floor is not None and _speaker_similarity(chunk, ref_vec, raw_extract) < floor:
-                raise _SpeakerDrift()
-
-        if job.get("progressive") and hasattr(model, "_generate_icl"):
-            opening = Opening(check=check_opening if ref_vec is not None else None)
-        options = make_options("space" if dramatic else "quote", base_temp)
-        audio = sr = release = None
-        drifted = False
-        try:
-            data, release = perform(opening, identity, options, ref_embed=ref_embed)
-            _check_cancelled()
-            audio, sr = _extract_audio_result(data)
-        except _SpeakerDrift:
-            opening = None
-            drifted = True
-
-        if ref_vec is not None and not (opening and opening.ready):
-            best = None
-            if not drifted:
-                sim = _speaker_similarity(audio, ref_vec, raw_extract)
-                floor = _min_speaker_similarity(len(audio), dramatic=dramatic)
-                if floor is not None and sim < floor:
-                    drifted = True
-                    best = (sim, audio, sr, release)
-            if drifted:
-                opening = None
-                for attempt in (1, 2):
-                    _check_cancelled()
-                    mx.random.seed((base_seed + attempt) & 0xFFFFFFFF)
-                    if dramatic:
-                        retry_mode = "space"
-                        retry_temp = min(base_temp, 0.72)
-                    else:
-                        # Attempt 0 used "quote"; alternate to "continue" first, then cooler "quote".
-                        retry_mode = "continue" if attempt == 1 else "quote"
-                        retry_temp = min(base_temp, 0.58 if attempt == 1 else 0.52)
-                    try:
-                        cdata, crelease = perform(None, identity, make_options(retry_mode, retry_temp), ref_embed=ref_embed)
-                        _check_cancelled()
-                        caudio, csr = _extract_audio_result(cdata)
-                    except CancelledError:
-                        raise
-                    except Exception:
-                        continue
-                    csim = _speaker_similarity(caudio, ref_vec, raw_extract)
-                    if best is None or csim > best[0]:
-                        best = (csim, caudio, csr, crelease)
-                    cfloor = _min_speaker_similarity(len(caudio), dramatic=dramatic)
-                    if cfloor is None or csim >= cfloor:
-                        break
-                if best is None:
-                    raise ValueError()
-                _, audio, sr, release = best
-    else:
-        audio, sr, release = design_seeded_voice(job, text)
-    _check_cancelled()
-    peak = np.max(np.abs(audio))
-    if sr != 24000 or not np.isfinite(peak) or peak < .001 or len(audio) < 2400:
+    text = str(job.get("text") or "")[:600]
+    if not text:
         raise ValueError()
-    if voice or release is not None:
-        audio = finish_line(audio, release, sr)
-        peak = np.max(np.abs(audio))
-        if not np.isfinite(peak):
+    base_seed = _clamp_int(job.get("seed"), 0, 0xFFFFFFFF, 0)
+    lang = _clean_language(job.get("language"))
+    perf_in = job.get("performance") if isinstance(job.get("performance"), dict) else {}
+    raw_peak = job.get("target_peak")
+    if raw_peak is None:
+        raw_peak = perf_in.get("target_peak", 0.87)
+    target_peak = _clamp_float(raw_peak, 0.40, 0.92, 0.87)
+
+    try:
+        if mode == "revoice":
+            fresh = recording(job.get("design_audio"))
+            anchor = recording(job.get("identity") or job.get("design_anchor"))
+            prosody_source = "fresh" if job.get("prosody_source") == "fresh" else "anchor"
+            raw_anchor_text = str(job.get("ref_text") or job.get("design_anchor_text") or "")[:400]
+            ref_text = text if prosody_source == "fresh" else raw_anchor_text
+            default_blend = 0.85 if prosody_source == "fresh" else 0.55
+            blend = _clamp_float(job.get("anchor_blend", default_blend), 0.0, 1.0, default_blend)
+            vtl = _clamp_float(job.get("vtl_shift", 1.0), 0.80, 1.25, 1.0)
+            default_mt = 160 if prosody_source == "fresh" else 235
+            max_tokens = _clamp_int(job.get("max_tokens", default_mt), 60, 520, default_mt)
+            temp = _clamp_float(job.get("temperature", 0.75), 0.10, 1.50, 0.75)
+            audio, sr, release = _revoice_in_base(
+                anchor, fresh, text, ref_text, base_seed, blend, vtl, lang, prosody_source, max_tokens, temp,
+            )
+        elif mode == "design_only":
+            prepare("model")
+            _check_cancelled()
+            mx.random.seed(base_seed)
+            audio, sr, release = design_seeded_voice(job, text, design_only=True)
+        elif voice:
+            prepare("base")
+            _check_cancelled()
+            mx.random.seed(base_seed)
+            full_ref = recording(voice)
+            ref = full_ref
+            performance = perf_in
+            transcript = str(job.get("transcript") or "")[:400]
+            x_vector_only = not bool(transcript.strip())
+            short = performance.get("short")
+            if not x_vector_only and isinstance(short, dict) and len(text.split()) <= 2:
+                end = short.get("endSample")
+                short_tr = short.get("transcript")
+                if (not isinstance(end, int) or isinstance(end, bool) or not isinstance(short_tr, str)
+                        or not 6000 <= end <= len(ref) or not transcript.startswith(short_tr)):
+                    raise ValueError()
+                ref = ref[:end]
+                transcript = short_tr
+            delivery = str(performance.get("delivery") or "").strip().lower()
+            tier = _similarity_tier(delivery, x_vector_only=x_vector_only)
+            dramatic = tier in ("dramatic", "whisper")
+            identity = job.get("identity")
+            ref_embed = ref_vec = raw_extract = None
+            if getattr(model, "speaker_encoder", None) is not None and callable(getattr(model, "extract_speaker_embedding", None)):
+                raw_extract = model.extract_speaker_embedding
+                actor_samples = recording(identity) if identity else ref
+                try:
+                    ref_embed = raw_extract(mx.array(actor_samples))
+                    ref_vec = _to_vec(ref_embed)
+                finally:
+                    if actor_samples is not ref:
+                        _zero_arr(actor_samples)
+                    del actor_samples
+            base_temp = _clamp_float(performance.get("temperature", .80), 0.10, 1.50, 0.80)
+            base_top_p = _clamp_float(performance.get("top_p", .95), 0.10, 1.00, 0.95)
+            max_tokens = min(520, 110 + len(text) * 2)
+            ref_arr = mx.array(ref)
+            use_xv_kwarg = x_vector_only and _supports_x_vector_kwarg()
+
+            def make_options(prompt_mode, temp):
+                if x_vector_only:
+                    opts = dict(
+                        text=text, ref_audio=ref_arr, ref_text=None,
+                        lang_code=lang, temperature=temp,
+                        top_p=base_top_p, max_tokens=max_tokens,
+                    )
+                    if use_xv_kwarg:
+                        opts["x_vector_only_mode"] = True
+                    return opts
+                r_txt, t_txt = _icl_prompt(transcript, text, prompt_mode)
+                return dict(
+                    text=t_txt, ref_audio=ref_arr, ref_text=r_txt,
+                    lang_code=lang, temperature=temp,
+                    top_p=base_top_p, max_tokens=max_tokens)
+
+            def check_opening(chunk):
+                floor = _min_speaker_similarity(len(chunk), tier=tier, streaming=True)
+                if floor is not None and _speaker_similarity(chunk, ref_vec, raw_extract) < floor:
+                    raise _SpeakerDrift()
+
+            # Disable progressive streaming for x-vector-only uploads (stream_audio patches _generate_icl).
+            if job.get("progressive") and not x_vector_only and hasattr(model, "_generate_icl"):
+                min_check = (24000 if tier == "calm" else 21600) if ref_vec is not None else 18000
+                opening = Opening(check=check_opening if ref_vec is not None else None, target_peak=target_peak, min_check=min_check)
+            options = make_options("space" if dramatic else "quote", base_temp)
+            sr = None
+            drifted = False
+            try:
+                data, release = perform(opening, identity, options, ref_embed=ref_embed)
+                _check_cancelled()
+                audio, sr = _extract_audio_result(data)
+            except _SpeakerDrift:
+                if opening is not None:
+                    opening.clear()
+                opening = None
+                drifted = True
+
+            if ref_vec is not None and not (opening and opening.ready):
+                best = None
+                if not drifted:
+                    sim = _speaker_similarity(audio, ref_vec, raw_extract)
+                    floor = _min_speaker_similarity(len(audio), tier=tier)
+                    if floor is not None and sim < floor:
+                        drifted = True
+                        best = (sim, audio, sr, release)
+                if drifted:
+                    if opening is not None:
+                        opening.clear()
+                    opening = None
+                    for attempt in (1, 2):
+                        _check_cancelled()
+                        mx.random.seed((base_seed + attempt) & 0xFFFFFFFF)
+                        if dramatic:
+                            retry_mode = "space"
+                            retry_temp = min(base_temp, 0.72)
+                        else:
+                            retry_mode = "continue" if attempt == 1 else "quote"
+                            retry_temp = min(base_temp, 0.58 if attempt == 1 else 0.52)
+                        try:
+                            cdata, crelease = perform(None, identity, make_options(retry_mode, retry_temp), ref_embed=ref_embed)
+                            _check_cancelled()
+                            caudio, csr = _extract_audio_result(cdata)
+                        except CancelledError:
+                            raise
+                        except Exception:
+                            continue
+                        csim = _speaker_similarity(caudio, ref_vec, raw_extract)
+                        if best is None or csim > best[0]:
+                            if best is not None:
+                                _zero_arr(best[1])
+                                _zero_arr(best[3])
+                            best = (csim, caudio, csr, crelease)
+                        else:
+                            _zero_arr(caudio)
+                            _zero_arr(crelease)
+                        cfloor = _min_speaker_similarity(len(caudio), tier=tier)
+                        if cfloor is None or csim >= cfloor:
+                            break
+                    if best is None:
+                        raise ValueError()
+                    _, audio, sr, release = best
+        else:
+            prepare("model")
+            _check_cancelled()
+            mx.random.seed(base_seed)
+            audio, sr, release = design_seeded_voice(job, text, design_only=False)
+
+        _check_cancelled()
+        if audio is None or not len(audio):
             raise ValueError()
-    audio = opening.finish(audio, peak) if opening else audio * (.87 / peak)
-    # A gasp or a breaking voice can look just like a truncated hiss.
-    # Keep the complete decoder release for these takes without repeating
-    # grains of the breath. The normal consonant repair stays as before.
-    if (voice and performance.get("delivery") not in ("sob", "cry", "gasp")
-            and text.rstrip(" .?!…—,’'”\")").lower().endswith(("f", "s", "sh", "th", "ce", "se", "ch", "gh"))):
-        soften_cutoff(audio, 24000)
-    _check_cancelled()
-    buffer = io.BytesIO()
-    sf.write(buffer, audio, 24000, format="WAV", subtype="PCM_16")
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+        peak = np.max(np.abs(audio))
+        if sr != 24000 or not np.isfinite(peak) or peak < .001 or len(audio) < 2400:
+            raise ValueError()
+        if voice or release is not None:
+            finished = finish_line(audio, release, sr)
+            _zero_arr(audio)
+            audio = finished
+            peak = np.max(np.abs(audio))
+            if not np.isfinite(peak):
+                raise ValueError()
+        scaled = opening.finish(audio, peak) if opening else audio * (target_peak / peak)
+        if scaled is not audio:
+            _zero_arr(audio)
+            audio = scaled
+        delivery_name = str(perf_in.get("delivery") or "").strip().lower()
+        if (voice and delivery_name not in SOFTEN_EXCLUDE
+                and text.rstrip(" .?!…—,’'”\")").lower().endswith(("f", "s", "sh", "th", "ce", "se", "ch", "gh"))):
+            soften_cutoff(audio, 24000)
+        _check_cancelled()
+        buffer = io.BytesIO()
+        try:
+            sf.write(buffer, audio, 24000, format="WAV", subtype="PCM_16")
+            return base64.b64encode(buffer.getvalue()).decode("ascii")
+        finally:
+            buffer.close()
+    finally:
+        if opening is not None:
+            opening.clear()
+        _zero_arr(audio)
+        _zero_arr(release)
+        _zero_arr(full_ref)
+        if ref is not full_ref:
+            _zero_arr(ref)
+        _zero_arr(fresh)
+        _zero_arr(anchor)
 
 
 def run_job(job):
@@ -627,8 +858,6 @@ def run_job(job):
         prepare("base")
         if job.get("silence"):
             _check_cancelled()
-            # Exercise the codec with zeros, without a voice or a text
-            # generation. Release scratch buffers before the next job.
             try:
                 wav, _ = model.speech_tokenizer.decode(mx.tile(silence(), (1, 32, 1)))
                 mx.eval(wav)
@@ -671,20 +900,27 @@ def main():
                     _cancel_event.clear()
             else:
                 _cancel_event.clear()
+        out = None
         try:
             if _cancel_event.is_set():
                 raise CancelledError()
-            print(run_job(job), file=pipe)
+            out = run_job(job)
+            print(out, file=pipe)
         except CancelledError:
             print(f"cancelled {jid}" if jid is not None else "cancelled", file=pipe)
         except Exception:
             print("error", file=pipe)
         finally:
+            if isinstance(job, dict):
+                job.clear()
+            job = None
+            out = None
             with _state_lock:
                 _active_job_id = None
                 if jid is not None:
                     _cancelled_ids.discard(jid)
                 _cancel_event.clear()
+            gc.collect()
 
 
 if __name__ == "__main__":

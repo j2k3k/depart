@@ -78,7 +78,7 @@ export function castOnDevice(request, signal, root = DEFAULT_TTS_ROOT) {
 const injury = /\b(?:ach\w*|agony|blood\w*|bleed\w*|bruise\w*|burn\w*|broken|cramp\w*|flinch\w*|grimac\w*|hurt\w*|injur\w*|limp\w*|pain\w*|sore|sprain\w*|sting\w*|throb\w*|winc\w*|wound\w*)\b/i;
 const tears = /\b(?:sob(?:bed|bing|s)?|weeps?|weeping|wept|crying|tears|tearful|chokes? up)\b/i;
 const recovered = /\b(?:calm(?:s|ed|ly)?|compos(?:ed|ure)|steady|steadie[sd]|regains?|relaxe[sd]|recover(?:s|ed)?|dries|dried|wipes? (?:his|her|their|your|away the) tears|laugh(?:s|ed)?|chuckl(?:es|ed)|pain (?:fades|eases)|stops? (?:crying|sobbing)|catches? (?:his|her|their|your) breath)\b/i;
-const softens = new Map([['sob', 'cry'], ['cry', 'cry'], ['pain', 'pain'], ['gasp', 'gasp']]);
+const softens = new Map([['sob', 'cry'], ['cry', 'cry'], ['pain', 'pain'], ['gasp', 'gasp'], ['whisper', 'whisper']]);
 
 function resolvePresetRoles(voiceTone) {
     return voiceTone?.presetRoles && typeof voiceTone.presetRoles === 'object' ? voiceTone.presetRoles : {};
@@ -120,7 +120,11 @@ export function previousConversation(chat, index, prior, limit = 3, worldRules =
 function roleName(span, expressive, presetRoles = {}) {
     if (span.speaker === PLAYER) return 'You';
     const preset = expressive.get(span.speaker);
-    return (preset && presetRoles[preset]) || '';
+    return (preset && preset !== '@auto' && Object.hasOwn(presetRoles, preset) && presetRoles[preset]) || '';
+}
+
+function carryKey(span, expressive, presetRoles = {}) {
+    return roleName(span, expressive, presetRoles) || (expressive.has(span.speaker) ? span.speaker : '');
 }
 
 export function continuingDelivery(chat, index, spans, expressive, history, voiceTone = null, worldRules = null) {
@@ -149,7 +153,7 @@ export function continuingDelivery(chat, index, spans, expressive, history, voic
             continue;
         }
         const speaker = s.dialogue && identified?.[q++];
-        const who = speaker ? roleName({ speaker: speaker.id }, expressive, presetRoles) : s.speaker === PLAYER ? 'You' : s.speaker;
+        const who = speaker ? carryKey({ speaker: speaker.id }, expressive, presetRoles) : s.speaker === PLAYER ? 'You' : s.speaker;
         if (softens.has(s.style)) recent.set(who, softens.get(s.style));
         else recent.delete(who);
     }
@@ -160,7 +164,7 @@ export function continuingDelivery(chat, index, spans, expressive, history, voic
             updateScene(s.text);
             continue;
         }
-        const who = roleName(s, expressive, presetRoles);
+        const who = carryKey(s, expressive, presetRoles);
         const style = recent.get(who);
         recent.delete(who);
         if (!style || s.style || s.neutral || s.urgent || !s.dialogue || s.reaction || boundary(s.text)
@@ -195,7 +199,7 @@ export function toneJobs(chat, index, spans, chunks, sources, expressive, histor
         }
         const preset = expressive.get(span.speaker);
         const speaker = roleName(span, expressive, presetRoles);
-        const director = speaker && directors[speaker] && typeof directors[speaker] === 'object' ? directors[speaker] : null;
+        const director = speaker && Object.hasOwn(directors, speaker) && directors[speaker] && typeof directors[speaker] === 'object' ? directors[speaker] : null;
         const instructions = typeof director?.instructions === 'string' ? director.instructions.trim().slice(0, 2000) : '';
         const extraTones = sanitizeExtraTones(director?.extraTones);
         while (sources[part] === span) {

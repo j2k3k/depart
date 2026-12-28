@@ -2,13 +2,14 @@
 import { classifyMessage, parseCardDraft, stripFencedOutput, stripThinkingTags, wordBoundaryRegex } from './text.js';
 import { cardNames, cardEvidence, mentionSentences, isStructuredCard } from './memory.js';
 import { CHARACTER_SCALES, cardTextWithLooks, isSafeAltRefKey, parseMoodWords } from './pictures.js';
+import { isSafeDeliverySlotKey } from './voice-traits.js';
 
 export const CARD_TYPES = ['character', 'location', 'item', 'faction', 'race', 'class', 'lore', 'other'];
 export const CARD_EXTRA_FIELDS = Object.freeze([
     'depart_fixed', 'depart_looks', 'depart_personality', 'depart_voice', 'depart_context', 'depart_hidden',
 ]);
 export const CARD_CAST_FIELDS = Object.freeze([
-    'depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words',
+    'depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words', 'depart_delivery_mood_words',
 ]);
 
 /**
@@ -54,6 +55,30 @@ export function sanitizeCardCastFields(raw) {
             count++;
         }
         if (count > 0) out.depart_mood_words = moodMap;
+    }
+
+    if (raw.depart_delivery_mood_words && typeof raw.depart_delivery_mood_words === 'object' && !Array.isArray(raw.depart_delivery_mood_words)) {
+        const deliveryMap = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(raw.depart_delivery_mood_words)) {
+            if (count >= 16) break;
+            const key = String(k || '').trim().toLowerCase();
+            if (!isSafeDeliverySlotKey(key)) continue;
+            const words = parseMoodWords(v, { maxWords: 16, maxWordLen: 40 });
+            if (!words.length) continue;
+            const kept = [];
+            let len = 0;
+            for (const w of words) {
+                const nextLen = len ? len + 2 + w.length : w.length;
+                if (nextLen > 240) break;
+                kept.push(w);
+                len = nextLen;
+            }
+            if (!kept.length) continue;
+            deliveryMap[key] = kept.join(', ');
+            count++;
+        }
+        if (count > 0) out.depart_delivery_mood_words = deliveryMap;
     }
     return out;
 }
@@ -252,6 +277,7 @@ export function narratorCard(entry) {
         depart_hidden,
         depart_expression_cues,
         depart_mood_words,
+        depart_delivery_mood_words,
         ...copy
     } = entry;
     const fixed = String(depart_fixed || '').trim();

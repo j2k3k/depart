@@ -606,6 +606,7 @@ export function createContinuityController({
         dismissSuggestion,
         createEntryForSuggestion,
         pendingMemoryCount,
+        canUpdateSummary: () => Boolean(digestPlan(store.getMeta(), { force: true })),
         memorizedThrough,
         runAutoMemory,
         catchUpMemories,

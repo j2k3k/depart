@@ -94,7 +94,10 @@ export function createTools({
         state.cardExprOpen = false;
         state.cardExprSel = '';
         state.showScaleNote = false;
-        if (prevUid !== null) painter?.discardStagedForCard?.(prevBook, prevUid);
+        if (prevUid !== null) {
+            painter?.discardStagedForCard?.(prevBook, prevUid);
+            voices?.discardStagedForCard?.();
+        }
     }
 
     const ctx = {
@@ -164,14 +167,18 @@ export function createTools({
 
     function syncInlineControls() {
         const memDisabled = !!(store.state.generating.active || continuity?.memoryBusy);
-        bodyEl.querySelectorAll?.('#btnCatchUpMem, #btnUpdateSum, #btnRebuildMem').forEach((b) => {
-            b.disabled = memDisabled;
-        });
-        const pendingEl = bodyEl.querySelector?.('#memPendingStatus'), catchBtn = bodyEl.querySelector?.('#btnCatchUpMem');
-        if ((pendingEl || catchBtn) && continuity?.pendingMemoryCount) {
-            const p = continuity.pendingMemoryCount();
-            if (pendingEl) pendingEl.textContent = p ? `${p} block${p === 1 ? '' : 's'} pending` : 'Up to date';
-            if (catchBtn) catchBtn.textContent = `Catch up memories${p ? ` (${p})` : ''}`;
+        const pendingCount = continuity?.pendingMemoryCount ? continuity.pendingMemoryCount() : null;
+        const canUpdateSum = continuity?.canUpdateSummary ? continuity.canUpdateSummary() : null;
+        const catchBtn = bodyEl.querySelector?.('#btnCatchUpMem');
+        const updateBtn = bodyEl.querySelector?.('#btnUpdateSum');
+        const rebuildBtn = bodyEl.querySelector?.('#btnRebuildMem');
+        if (catchBtn) catchBtn.disabled = memDisabled || pendingCount === 0;
+        if (updateBtn) updateBtn.disabled = memDisabled || canUpdateSum === false;
+        if (rebuildBtn) rebuildBtn.disabled = memDisabled;
+        const pendingEl = bodyEl.querySelector?.('#memPendingStatus');
+        if ((pendingEl || catchBtn) && pendingCount !== null) {
+            if (pendingEl) pendingEl.textContent = pendingCount ? `${pendingCount} block${pendingCount === 1 ? '' : 's'} pending` : 'Up to date';
+            if (catchBtn) catchBtn.textContent = `Catch up memories${pendingCount ? ` (${pendingCount})` : ''}`;
         }
         bodyEl.querySelectorAll?.('#btnAiDraft, #btnAiRefresh, #btnDraftAgain, [data-sug-draft]').forEach((b) => {
             b.disabled = Boolean(store.state.generating.active || b.dataset.busy === '1');

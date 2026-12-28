@@ -18,7 +18,8 @@
 html{background:#030914;color:#fbf7ec;color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
 body{margin:0}
 .dep-app{display:none}
-.dep-reload-fallback{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:24px;text-align:center}
+@keyframes dep-fallback-show{from{opacity:0;pointer-events:none}to{opacity:1;pointer-events:auto}}
+.dep-reload-fallback{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:24px;text-align:center;opacity:0;pointer-events:none;animation:dep-fallback-show .15s 6s both}
 .dep-reload-fallback p{margin:0;color:rgba(251,247,236,.72);font-size:15px}
 .dep-reload-fallback a{color:#e3bc6a;border:1px solid rgba(227,188,106,.48);background:rgba(201,161,74,.14);padding:12px 22px;border-radius:999px;text-decoration:none;font:600 15px/1 -apple-system,BlinkMacSystemFont,sans-serif}
 </style>
@@ -125,6 +126,7 @@ body{margin:0}
     <button class="dep-menu-item" type="button" data-menu="delete-fork" id="menuDeleteForkBtn" hidden>Delete this fork</button>
     <div class="dep-menu-rule"></div>
     <button class="dep-menu-item" type="button" data-menu="scene">Scene &amp; Chapters</button>
+    <button id="menuAppearance" class="dep-menu-item" type="button" data-menu="appearance">Text &amp; theme</button>
     <button class="dep-menu-item" type="button" data-menu="listen">Read last passage</button>
     <button class="dep-menu-item" type="button" data-menu="find">Find in story…</button>
     <button class="dep-menu-item" type="button" data-menu="share">Share / Export .txt</button>
@@ -142,6 +144,10 @@ body{margin:0}
   <!-- ROW 2: Independent scrolling story view (flex: 1; min-height: 0; overflow-y: auto) -->
   <main id="storyScroll" class="dep-story-scroll" tabindex="-1">
     <div class="dep-story-inner">
+      <div id="bootLoading" class="dep-boot-loading" role="status" aria-live="polite">
+        <span class="dep-update-spinner" aria-hidden="true"></span>
+        <span>Opening Depart...</span>
+      </div>
       <div id="storyList" class="dep-story-list"></div>
       <div id="turnAnnouncer" class="dep-sr-only" aria-live="polite" aria-atomic="true"></div>
       <div id="emptyState" class="dep-empty dep-splash" hidden>
@@ -170,8 +176,8 @@ body{margin:0}
           </div>
 
           <div id="emptySetupBanner" class="dep-splash-setup" hidden>
-            <span class="dep-muted dep-text-xs">No local AI backend connected yet.</span>
-            <button id="btnEmptySetup" class="dep-chip dep-chip-accent" type="button">Setup Local AI</button>
+            <span class="dep-muted dep-text-xs">No AI connected yet - connect a local model or external API to play.</span>
+            <button id="btnEmptySetup" class="dep-btn dep-btn-sm dep-btn-primary" type="button">Connect an AI</button>
           </div>
 
           <div class="dep-splash-pillars" aria-label="Studio highlights">
@@ -258,15 +264,9 @@ body{margin:0}
       <button id="btnStop" class="dep-act-btn dep-act-danger" type="button" hidden>Stop</button>
     </div>
 
-    <!-- Open Composer (Sentence Tokens: live golden grammar quotes + 34px token footer that swaps into picker strip) -->
+    <!-- Open Composer (Sentence Tokens: 34px top token bar that swaps into picker strip + live golden grammar typing area) -->
     <div id="composer" class="dep-composer" hidden>
-      <!-- Full-width open typing area with live Say lead-in or Cue Exact golden quotes -->
-      <div class="dep-input-wrap">
-        <div id="composerMirror" class="dep-input-mirror" aria-hidden="true" hidden><span id="composerLead" class="dep-grammar-lead"></span><span id="composerMirrorText" class="dep-mirror-text"></span><span id="composerTrail" class="dep-grammar-trail"></span></div>
-        <textarea id="composerInput" class="dep-textarea" rows="2" placeholder="Write, or tap Go to continue…" enterkeyhint="send" autocomplete="off" autocorrect="on" spellcheck="true"></textarea>
-      </div>
-
-      <!-- Quiet bottom token bar: [ × ] [ Mode ▾ ] [ contextual tokens ]       [ Go ] -->
+      <!-- Quiet top token bar: [ × ] [ Mode ▾ ] [ contextual tokens ]       [ Go ] -->
       <div id="composerFooter" class="dep-composer-footer">
         <div class="dep-composer-footer-left">
           <button id="btnCloseComposer" class="dep-ghost-btn" type="button" title="Close composer" aria-label="Close composer">&times;</button>
@@ -293,6 +293,13 @@ body{margin:0}
       <div id="composerStrip" class="dep-composer-strip" role="region" aria-label="Composer options" hidden>
         <button id="btnStripBack" class="dep-strip-back" type="button" title="Back" aria-label="Close options">&larr;</button>
         <div id="composerStripBody" class="dep-strip-scroll"></div>
+      </div>
+
+      <!-- Full-width open typing area with live Say lead-in or Cue Exact golden quotes -->
+      <div class="dep-input-wrap">
+        <label class="dep-sr-only" for="composerInput">Story turn</label>
+        <textarea id="composerInput" name="story_turn_prose" class="dep-textarea" rows="2" placeholder="Write, or tap Go to continue…" aria-label="Story turn" enterkeyhint="send" autocomplete="off" autocorrect="on" autocapitalize="sentences" spellcheck="true" data-form-type="other" data-lpignore="true" data-1p-ignore="true"></textarea>
+        <div id="composerMirror" class="dep-input-mirror" aria-hidden="true" hidden><span id="composerLead" class="dep-grammar-lead"></span><span id="composerMirrorText" class="dep-mirror-text"></span><span id="composerTrail" class="dep-grammar-trail"></span></div>
       </div>
     </div>
   </footer>
@@ -326,6 +333,7 @@ body{margin:0}
   </section>
 
   <!-- Full-screen Sheet (centered desktop drawer): Stories Library + New Story + Native Import -->
+  <div id="libraryBackdrop" class="dep-sheet-backdrop" hidden></div>
   <section id="librarySheet" class="dep-sheet dep-modal-sheet" role="dialog" aria-modal="true" aria-label="Stories" hidden>
     <div class="dep-sheet-header">
       <h2 id="libraryTitle">Stories</h2>
@@ -351,7 +359,8 @@ body{margin:0}
         <button type="button" class="dep-btn dep-btn-sm dep-btn-primary" data-act="save-edit">Save</button>
       </div>
       <div class="dep-editor-body">
-        <textarea id="passageEditInput" class="dep-edit-input" autocomplete="off" autocorrect="on" spellcheck="true" placeholder="Write passage text…"></textarea>
+        <label class="dep-sr-only" for="passageEditInput">Story passage</label>
+        <textarea id="passageEditInput" name="story_passage_prose" class="dep-edit-input" aria-label="Story passage" autocomplete="off" autocorrect="on" autocapitalize="sentences" spellcheck="true" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Write passage text…"></textarea>
       </div>
       <div class="dep-editor-foot">
         <span class="dep-muted">Esc to cancel | Cmd/Ctrl+Enter to save</span>
@@ -364,7 +373,7 @@ body{margin:0}
     <div id="modalDialog" class="dep-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
       <div class="dep-modal-header">
         <h3 id="modalTitle"></h3>
-        <button id="btnCloseModal" class="dep-icon-mini" type="button" aria-label="Close">&times;</button>
+        <button id="btnCloseModal" class="dep-icon-mini" type="button" aria-label="Close" title="Close">&times;</button>
       </div>
       <div id="modalBody" class="dep-modal-body"></div>
       <div id="modalFooter" class="dep-modal-footer"></div>

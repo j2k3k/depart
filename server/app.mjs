@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { DEFAULT_PORTS, resolveConfig } from './config.mjs';
@@ -48,6 +49,61 @@ const RUNTIME_OPTION_KEYS = new Set([
     'updateProjectRoot', 'updateFetch', 'updateAutoCheckDelayMs', 'updateAutoCheckCadenceMs',
     'onGateCrash',
 ]);
+
+const COMPRESSIBLE_CT_RE = /^(?:application\/(?:json|javascript)|text\/(?:javascript|css|html|plain)|image\/svg\+xml)\b/i;
+
+function installGzipCompression(app) {
+    app.use((req, res, next) => {
+        if (req.method === 'HEAD' || req.headers.range || !/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) {
+            return next();
+        }
+        const origWrite = res.write.bind(res);
+        const origEnd = res.end.bind(res);
+        let decided = false;
+        let gz = null;
+
+        const decide = (firstChunk, isFinal) => {
+            decided = true;
+            if (res.headersSent || res.statusCode !== 200 || res.getHeader('content-encoding')) return;
+            const ct = String(res.getHeader('content-type') || '');
+            if (!COMPRESSIBLE_CT_RE.test(ct)) return;
+            const cl = Number(res.getHeader('content-length'));
+            const chunkLen = firstChunk ? Buffer.byteLength(firstChunk) : 0;
+            if (Number.isFinite(cl) && cl > 0 && cl < 1024) return;
+            if (isFinal && (!Number.isFinite(cl) || cl <= 0) && chunkLen < 1024) return;
+            res.removeHeader('content-length');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.vary('Accept-Encoding');
+            const etag = res.getHeader('etag');
+            if (typeof etag === 'string' && etag.startsWith('"')) res.setHeader('ETag', `W/${etag}`);
+            gz = zlib.createGzip({ level: 6 });
+            let resPaused = false;
+            gz.on('data', (buf) => { if (!origWrite(buf)) { resPaused = true; gz.pause(); } });
+            gz.on('drain', () => { if (!resPaused) res.emit('drain'); });
+            res.on('drain', () => { if (resPaused) { resPaused = false; gz?.resume(); } });
+            gz.on('end', () => origEnd());
+            gz.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+            res.once('close', () => { try { gz?.destroy(); } catch { /* ignore */ } });
+        };
+
+        res.write = (chunk, encoding, cb) => {
+            if (!decided) decide(chunk, false);
+            return gz ? gz.write(chunk, encoding, cb) : origWrite(chunk, encoding, cb);
+        };
+        res.end = (chunk, encoding, cb) => {
+            let fn = cb;
+            let enc = encoding;
+            let data = chunk;
+            if (typeof data === 'function') { fn = data; data = undefined; enc = undefined; }
+            else if (typeof enc === 'function') { fn = enc; enc = undefined; }
+            if (!decided) decide(data, true);
+            if (!gz) return origEnd(data, enc, fn);
+            if (fn) res.once('finish', fn);
+            return data !== undefined ? gz.end(data, enc) : gz.end();
+        };
+        next();
+    });
+}
 
 function extractConfigOverrides(config) {
     const out = {};
@@ -89,6 +145,12 @@ export async function createDepartServer(config = {}) {
         ? config.gateProxySecret
         : crypto.randomBytes(32).toString('base64url');
     const log = config.log || ((m) => console.info(`[Depart] ${m}`));
+    for (const w of (resolved.configWarnings || [])) {
+        log(`Config warning: ${w}`);
+    }
+    if (resolved.api?.enabled && !resolved.api?.baseUrl) {
+        log('Config warning: api.enabled is true, but api.baseUrl was rejected or empty; Remote API is inactive.');
+    }
 
     let activeAdminOp = '';
     const adminOpLock = {
@@ -116,6 +178,7 @@ export async function createDepartServer(config = {}) {
 
     const app = express();
     app.disable('x-powered-by');
+    installGzipCompression(app);
 
     const resolveAllowedHosts = () => {
         const src = config.gate?.hosts ?? resolved.gate?.hosts;

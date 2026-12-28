@@ -58,8 +58,8 @@ export const SAY_TONES = Object.freeze([
     // Core everyday tones (shown by default alongside Natural)
     Object.freeze({ key: 'flirty',  label: 'Flirty',    lead: 'say flirtatiously,', tier: 'core', voice: 'style',    guide: 'The player spoke flirtatiously, with playful warmth or charm.' }),
     Object.freeze({ key: 'playful', label: 'Playful',   lead: 'say playfully,',     tier: 'core', voice: 'style',    guide: 'The player spoke playfully, teasing or light-hearted.' }),
-    Object.freeze({ key: 'whisper', label: 'Whisper',   lead: 'whisper,',           tier: 'core', voice: null,       guide: 'The player whispered that line softly or confidentially.' }),
-    Object.freeze({ key: 'scowl',   label: 'Scowling',  lead: 'say with a scowl,',  tier: 'core', voice: null,       guide: 'The player spoke with a scowl—sharp, irritated, or glaring.' }),
+    Object.freeze({ key: 'whisper', label: 'Whisper',   lead: 'whisper,',           tier: 'core', voice: 'style',    guide: 'The player whispered that line softly or confidentially.' }),
+    Object.freeze({ key: 'scowl',   label: 'Scowling',  lead: 'say with a scowl,',  tier: 'core', voice: 'style',    guide: 'The player spoke with a scowl—sharp, irritated, or glaring.' }),
     Object.freeze({ key: 'yell',    label: 'Yelling',   lead: 'yell,',              tier: 'core', voice: 'delivery', exclaim: true, guide: 'The player shouted that line. React to its force.' }),
     Object.freeze({ key: 'beg',     label: 'Pleading',  lead: 'plead,',             tier: 'core', voice: 'delivery', guide: 'The player pleaded. The listener may still refuse.' }),
     Object.freeze({ key: 'cry',     label: 'Tearful',   lead: 'say through tears,', tier: 'core', voice: 'delivery', guide: 'The player spoke through tears, trying to stay composed.' }),

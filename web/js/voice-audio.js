@@ -27,11 +27,17 @@ const PROBLEMS = new Map([
     ['voice_decode', 'The device could not decode this recording. Tap the speaker to try again.'],
     ['voice_plan', 'The host could not prepare this passage. Check the story has finished saving.'],
     ['voice_speak', 'The host could not read this line. Check Debug > Events for the last audio step.'],
+    ['voice_upload_invalid', 'Audio clip must be a valid WAV file under 1 MiB.'],
+    ['voice_upload_duration', 'Audio clip length is outside the allowed window.'],
+    ['voice_upload_silent', 'Audio clip is too quiet or silent. Record or pick a clearer clip.'],
+    ['voice_forbidden', 'Cannot modify saved defaults or My Voices during a Try.'],
+    ['voice_rate_limit', 'Too many voice uploads right now. Wait a moment and try again.'],
 ]);
 
-export function voiceFailure(code, fallback = 'voice_speak') {
+export function voiceFailure(code, fallback = 'voice_speak', detail = '') {
     const reason = PROBLEMS.has(code) ? code : PROBLEMS.has(fallback) ? fallback : 'voice_speak';
-    return Object.assign(new Error(PROBLEMS.get(reason)), { reason });
+    const msg = (typeof detail === 'string' && detail.trim()) ? detail.trim() : PROBLEMS.get(reason);
+    return Object.assign(new Error(msg), { reason });
 }
 
 const VOICE_FRAME_PCM = 1;
@@ -305,6 +311,11 @@ export function createVoiceAudio({
 
     function primeGesture() {
         if (sessionMode === 'off' || playback || isLocked()) return;
+        unlock({ fromGesture: true });
+    }
+
+    function unlockGesture() {
+        if (isLocked()) return;
         unlock({ fromGesture: true });
     }
 
@@ -729,6 +740,42 @@ export function createVoiceAudio({
         }
     }
 
+    async function playAudioBuffer(audioBuffer, { startSec = 0, durationSec = undefined } = {}) {
+        assert(audioBuffer && !isLocked());
+        const signal = start({ fromGesture: true });
+        try {
+            const player = context;
+            await ensurePlayback(player, signal);
+            signal.throwIfAborted();
+            state('Playing preview…');
+            await new Promise((resolve, reject) => {
+                const node = player.createBufferSource();
+                node.buffer = audioBuffer;
+                node.connect(player.destination);
+                source = node;
+                const finish = () => {
+                    signal.removeEventListener('abort', onAbort);
+                    if (source === node) source = null;
+                    try { node.disconnect(); } catch { /* ignore */ }
+                    resolve();
+                };
+                const onAbort = () => {
+                    try { node.stop(); } catch { /* ignore */ }
+                    try { node.disconnect(); } catch { /* ignore */ }
+                    if (source === node) source = null;
+                    reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+                };
+                node.onended = finish;
+                signal.addEventListener('abort', onAbort, { once: true });
+                const off = Math.max(0, Number(startSec) || 0);
+                if (Number.isFinite(durationSec) && durationSec > 0) node.start(0, off, durationSec);
+                else node.start(0, off);
+            });
+        } finally {
+            if (playback?.signal === signal) stop();
+        }
+    }
+
     function setSessionMode(mode) {
         const next = String(mode || 'off');
         stopInternal(next === 'off');
@@ -751,6 +798,7 @@ export function createVoiceAudio({
     return {
         start,
         play,
+        playAudioBuffer,
         call,
         read,
         received,
@@ -758,6 +806,7 @@ export function createVoiceAudio({
         stop,
         markStale,
         primeGesture,
+        unlockGesture,
         togglePause,
         skipNext,
         setRate,

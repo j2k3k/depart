@@ -4,7 +4,7 @@
 import { escapeHtml } from '../../shared/lib/text.js';
 import { CARD_TYPES, CARD_EXTRA_FIELDS, CARD_CAST_FIELDS, createDefaultCardEntry, nextCardUid, sanitizeCardCastFields } from '../../shared/lib/cards.js';
 import { CHARACTER_SCALES } from '../../shared/lib/pictures.js';
-import { normalizeImageUrl } from './painter.js';
+import { describeRefOffReason, normalizeImageUrl } from './painter.js';
 import {
     expressionSheetModel,
     renderExpressionBox,
@@ -53,7 +53,10 @@ export function renderCardsTab(ctx) {
         state.cardExprOpen = false;
         state.cardExprSel = '';
         state.showScaleNote = false;
-        if (prevUid !== null) painter?.discardStagedForCard?.(prevBook, prevUid);
+        if (prevUid !== null) {
+            painter?.discardStagedForCard?.(prevBook, prevUid);
+            voices?.discardStagedForCard?.();
+        }
     });
 
     function readCardFormValues(baseCard, uidOverride = null, bookName = '') {
@@ -71,6 +74,12 @@ export function renderCardsTab(ctx) {
         const activeScaleEl = scaleChips.find(el => el.classList?.contains?.('is-active'));
         const scaleNoteEl = bodyEl.querySelector('#cScaleNote');
         const exprFields = readExpressionFields(bodyEl);
+        const deliveryMoodInputs = Array.from(bodyEl.querySelectorAll?.('[data-delivery-mood-words]') || []);
+        const deliveryMoodWords = deliveryMoodInputs.length
+            ? Object.fromEntries(deliveryMoodInputs
+                .map(el => [el.dataset?.deliveryMoodWords || '', String(el.value || '').trim()])
+                .filter(([k, v]) => k && v))
+            : baseCard.depart_delivery_mood_words;
         const castFields = sanitizeCardCastFields({
             depart_scale: scaleChips.length ? (activeScaleEl?.dataset?.cardScale || '') : baseCard.depart_scale,
             depart_scale_note: (scaleChips.length && scaleNoteEl && typeof scaleNoteEl.value === 'string')
@@ -82,6 +91,7 @@ export function renderCardsTab(ctx) {
             depart_mood_words: Object.hasOwn(exprFields, 'depart_mood_words')
                 ? exprFields.depart_mood_words
                 : baseCard.depart_mood_words,
+            depart_delivery_mood_words: deliveryMoodWords,
         });
         const baseClean = { ...baseCard };
         for (const f of CARD_CAST_FIELDS) delete baseClean[f];
@@ -185,14 +195,19 @@ export function renderCardsTab(ctx) {
         const exprModel = showExpressions && exprSlots.length
             ? expressionSheetModel({ slots: exprSlots, posePortraits, staged: stagedPoses, busyKeys: busyPoseKeys })
             : null;
+        const refReasonCopy = describeRefOffReason(refState.offReason, NON_REF_COPY);
         const exprBlockedReason = painterOffline
             ? "Picture painting isn't set up."
-            : (isTry ? TRY_COPY : (!portrait?.url ? NO_BASE_COPY : (!refState.refsEnabled ? NON_REF_COPY : '')));
+            : (isTry ? TRY_COPY : (!portrait?.url ? NO_BASE_COPY : (!refState.refsEnabled ? refReasonCopy : '')));
+        const hideDupNonRef = Boolean(exprModel && state.cardExprOpen && portrait?.url && !painterOffline && !isTry && !refState.refsEnabled);
         const portraitStatusHtml = painterOffline
             ? '<div class="dep-muted dep-text-xs">Picture painting isn\'t set up. <a class="dep-inline-link" href="/help#painting">Set up painting</a></div>'
             : (isTry
                 ? `<div class="dep-muted dep-text-xs">${escapeHtml(TRY_COPY)}</div>`
-                : (!refState.refsEnabled ? `<div class="dep-muted dep-text-xs">${escapeHtml(NON_REF_COPY)}</div>` : ''));
+                : (!refState.refsEnabled ? `<div class="dep-muted dep-text-xs" data-portrait-ref-notice="1"${hideDupNonRef ? ' hidden' : ''}>${escapeHtml(refReasonCopy)}</div>` : ''));
+        const refDisabledTitle = (!canUseRefs && !painterOffline && !isTry && !readOnlyTry)
+            ? ` title="${escapeHtml(refReasonCopy)}"`
+            : '';
         const showSize = card.depart_type === 'character' || Boolean(card.depart_scale || card.depart_scale_note);
         const showScaleNote = Boolean(state.showScaleNote || card.depart_scale_note);
         const activeDraft = state.aiDraftState?.uid === state.editingCardUid ? state.aiDraftState : null;
@@ -219,8 +234,8 @@ export function renderCardsTab(ctx) {
                         <div class="dep-row-wrap">
                             <button id="btnPaintPortrait" type="button" class="dep-chip dep-chip-accent" data-paint-action="portrait" data-idle-label="${portrait?.url ? 'Repaint portrait' : 'Paint portrait'}"${paintBaseLocked ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${paintBaseLocked || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : (portrait?.url ? 'Repaint portrait' : 'Paint portrait')}</button>
                             ${portrait?.url
-                                ? `<button id="btnTweakPortrait" type="button" class="dep-chip" data-paint-action="tweak" data-idle-label="Tweak…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Tweak…'}</button>`
-                                : (hasOtherPortrait ? `<button id="btnMatchPortrait" type="button" class="dep-chip" data-paint-action="derive" data-idle-label="Match another character…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Match another character…'}</button>` : '')}
+                                ? `<button id="btnTweakPortrait" type="button" class="dep-chip" data-paint-action="tweak" data-idle-label="Tweak…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''}${refDisabledTitle} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Tweak…'}</button>`
+                                : (hasOtherPortrait ? `<button id="btnMatchPortrait" type="button" class="dep-chip" data-paint-action="derive" data-idle-label="Match another character…"${!canUseRefs ? ' data-locked="1"' : ''}${store.state.painting ? ' data-busy="1"' : ''}${refDisabledTitle} ${!canUseRefs || store.state.painting ? 'disabled' : ''}>${store.state.painting ? 'Painting…' : 'Match another character…'}</button>` : '')}
                             <button id="btnUploadPortrait" type="button" class="dep-chip" ${readOnlyTry || isTry ? 'disabled title="Exit Try to upload saved portrait photos"' : ''}>Upload photo</button>
                             ${portrait?.url && !readOnlyTry ? '<button id="btnRemovePortrait" type="button" class="dep-chip dep-chip-danger">Remove</button>' : ''}
                             <input id="cardPortraitFile" type="file" accept="image/png,image/jpeg,image/webp" hidden />
@@ -242,6 +257,8 @@ export function renderCardsTab(ctx) {
                     readOnly: readOnlyTry,
                 },
             })) : ''}
+
+            <div id="cardVoiceSlot"></div>
 
             ${!readOnlyTry ? `
             <details class="dep-studio-box" ${activeDraft ? 'open' : ''}>
@@ -325,7 +342,6 @@ export function renderCardsTab(ctx) {
                 <label for="cVoice">How they talk</label>
                 <input id="cVoice" class="dep-input" value="${escapeHtml(card.depart_voice || '')}" />
             </div>
-            <div id="cardVoiceSlot"></div>
             <div class="dep-field">
                 <label for="cContext">Scene notes (one bullet per line)</label>
                 <textarea id="cContext" class="dep-input" rows="2">${escapeHtml(card.depart_context || '')}</textarea>
@@ -348,11 +364,7 @@ export function renderCardsTab(ctx) {
             voices.mountCardEditor(voiceSlot, targetBook || session.book, card);
             if (state.focusVoiceEditor) {
                 state.focusVoiceEditor = false;
-                const voiceDetails = voiceSlot?.querySelector('details');
-                if (voiceDetails) {
-                    voiceDetails.open = true;
-                    voiceDetails.scrollIntoView?.({ block: 'nearest' });
-                }
+                voiceSlot?.scrollIntoView?.({ block: 'nearest' });
             }
         }
 
@@ -511,11 +523,24 @@ export function renderCardsTab(ctx) {
             rerender();
         });
 
+        const exprBox = bodyEl.querySelector('#cardExpressionsBox');
+        const portraitRefNotice = bodyEl.querySelector('[data-portrait-ref-notice]');
+        if (exprBox && portraitRefNotice && portrait?.url && !painterOffline && !isTry && !refState.refsEnabled) {
+            exprBox.addEventListener('toggle', () => {
+                portraitRefNotice.hidden = Boolean(exprBox.open);
+            });
+        }
         const captureCardDraft = () => { state.editingDraft = readCardFormValues(card); };
         bodyEl.querySelectorAll('#cName, #cKind, #cKeys, #cContent, #cFixed, #cLooks, #cScaleNote, #cExprCues, [data-mood-words], #cPersonality, #cVoice, #cContext, #cHidden, #cConst, #cDisable').forEach(el => {
             el.addEventListener('input', captureCardDraft);
             el.addEventListener('change', captureCardDraft);
         });
+        const cardVoiceSlotEl = bodyEl.querySelector('#cardVoiceSlot');
+        const onVoiceSlotDraftChange = (e) => {
+            if (e.target?.matches?.('[data-delivery-mood-words]')) captureCardDraft();
+        };
+        cardVoiceSlotEl?.addEventListener('input', onVoiceSlotDraftChange);
+        cardVoiceSlotEl?.addEventListener('change', onVoiceSlotDraftChange);
         bodyEl.querySelector('#cKind')?.addEventListener('change', (e) => {
             const nextShowSize = e.target?.value === 'character' || Boolean(card.depart_scale || card.depart_scale_note);
             if (nextShowSize !== showSize) {

@@ -6,7 +6,7 @@
  */
 import { sessionExpiresAt } from './store.mjs';
 
-const MAX_INFLIGHT_PER_SESSION = 16;
+const MAX_INFLIGHT_PER_SESSION = 96;
 const MAX_STREAMS_PER_SESSION = 6;
 
 export function createStreamTracker({ store, now = Date.now, streamCheckMs = 5000 }) {

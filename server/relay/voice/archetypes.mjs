@@ -286,7 +286,8 @@ export function matchArchetypeVoice(name, entry, narration = [], previous = null
     const priorGender = previous?.register === 'masculine' ? 'male' : previous?.register === 'feminine' ? 'female' : previous?.register === 'androgynous' ? 'neutral' : undefined;
 
     for (const archetype of rules.archetypes) {
-        const canon = archetype.known?.[speakerCtx.label.toLowerCase()] || '';
+        const labelKey = speakerCtx.label.toLowerCase();
+        const canon = (archetype.known && Object.hasOwn(archetype.known, labelKey)) ? archetype.known[labelKey] : '';
         const resolved = resolveSpeciesEvidence(archetype, {
             ...speakerCtx,
             narration,

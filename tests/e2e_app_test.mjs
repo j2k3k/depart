@@ -461,6 +461,48 @@ test(`Real browser full-app E2E (${BROWSER_ENGINE || 'none'}): story play, Try l
     const cardW = await browser.eval(() => document.getElementById('composerInput').getBoundingClientRect().width);
     assert.ok(cardW >= 340, `full-width typing card expected >=340px, got ${cardW}px`);
 
+    const iosComposerGuard = await browser.eval(() => {
+        document.getElementById('btnModeTrigger').click();
+        document.querySelector('#composerStripBody [data-mode="say"]').click();
+        const inp = document.getElementById('composerInput');
+        const mirror = document.getElementById('composerMirror');
+        const footer = document.getElementById('composerFooter');
+        const label = document.querySelector('label[for="composerInput"]');
+        const footerRect = footer.getBoundingClientRect();
+        const taRect = inp.getBoundingClientRect();
+        // Tap off into a story paragraph, then refocus #composerInput (and restore unselected passage state)
+        const art = document.querySelector('#storyList article.dep-passage');
+        art?.click();
+        inp.blur();
+        inp.focus();
+        const focusedAfterRefocus = document.activeElement === inp;
+        const placeholderWhenFilled = inp.placeholder;
+        art?.click();
+        inp.focus();
+        return {
+            barAboveInput: footerRect.bottom <= taRect.top + 2,
+            mirrorAfterInput: Boolean(inp.compareDocumentPosition(mirror) & Node.DOCUMENT_POSITION_FOLLOWING),
+            labelText: label?.textContent?.trim() || '',
+            name: inp.getAttribute('name'),
+            ariaLabel: inp.getAttribute('aria-label'),
+            formType: inp.getAttribute('data-form-type'),
+            autocorrect: inp.getAttribute('autocorrect'),
+            autocapitalize: inp.getAttribute('autocapitalize'),
+            placeholderWhenFilled,
+            focusedAfterRefocus,
+        };
+    });
+    assert.equal(iosComposerGuard.barAboveInput, true, 'composer button bar must sit above #composerInput away from keyboard');
+    assert.equal(iosComposerGuard.mirrorAfterInput, true, '#composerMirror must follow #composerInput in DOM order');
+    assert.equal(iosComposerGuard.labelText, 'Story turn');
+    assert.equal(iosComposerGuard.name, 'story_turn_prose');
+    assert.equal(iosComposerGuard.ariaLabel, 'Story turn');
+    assert.equal(iosComposerGuard.formType, 'other');
+    assert.equal(iosComposerGuard.autocorrect, 'on');
+    assert.equal(iosComposerGuard.autocapitalize, 'sentences');
+    assert.equal(iosComposerGuard.placeholderWhenFilled, 'Write your story turn');
+    assert.equal(iosComposerGuard.focusedAfterRefocus, true);
+
     await browser.eval(() => {
         document.getElementById('btnModeTrigger').click();
         document.querySelector('[data-mode="cue"]').click();
@@ -1179,4 +1221,191 @@ emit({ event: 'finished', seconds: 0.02 });
 
     const errors = await browser.errors();
     assert.deepEqual(errors, [], `Expected 0 browser errors in Cast & Portrait Studio E2E, got: ${JSON.stringify(errors)}`);
+});
+
+test(`Real browser Gate + simulated Tailscale latency + large-story boot E2E (${BROWSER_ENGINE || 'none'}): zero 429 burst, gzip JS/story, fast remembered-story reload during slow LLM`, { skip: !BROWSER_ENGINE }, async (t) => {
+    const { createGateProxy } = await import('../server/gate/proxy.mjs');
+    const { createStreamTracker } = await import('../server/gate/streams.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-e2e-gate-'));
+    const pwFile = path.join(tmp, '.kcpp-admin-pw');
+    fs.writeFileSync(pwFile, 'e2e-gate-secret\n', { mode: 0o600 });
+
+    const fakeKcpp = await startFakeKobold({
+        streamChunks: () => ['Quiet rain falls on the lanterns.'],
+    });
+    const srv = await createDepartServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataRoot: tmp,
+        kcppPort: fakeKcpp.port,
+        adminPasswordFile: pwFile,
+        disableTidy: true,
+        log: () => {},
+        relayLog: () => {},
+    });
+    const upPort = await srv.listen();
+
+    // Seed a valid V2 character card + a 1,200-passage (~2.4 MB uncompressed) story so boot loads real multi-MB history
+    const charRes = await fetch(`http://127.0.0.1:${upPort}/api/characters/create`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${upPort}` },
+        body: JSON.stringify({ name: 'Depart Narrator' }),
+    });
+    assert.equal(charRes.status, 200, 'seed character card must succeed');
+    const chatDir = path.join(tmp, 'default-user', 'chats', 'Depart Narrator');
+    fs.mkdirSync(chatDir, { recursive: true });
+    const storyLines = [JSON.stringify({
+        chat_metadata: {
+            depart: { title: 'Long Tailscale Voyage' },
+            integrity: '99999999-1111-4222-8333-444444444444',
+        },
+    })];
+    const bodyChunk = 'Lantern light flickered across wet cobblestones while distant harbor bells echoed through the mist. '.repeat(18);
+    for (let i = 0; i < 1200; i++) {
+        storyLines.push(JSON.stringify({
+            is_user: i % 2 === 1,
+            is_system: false,
+            name: i % 2 === 1 ? 'Traveler' : 'Depart Narrator',
+            mes: `Passage ${i + 1}. ${bodyChunk}`,
+        }));
+    }
+    const rawStoryText = `${storyLines.join('\n')}\n`;
+    fs.writeFileSync(path.join(chatDir, 'Long Voyage.jsonl'), rawStoryText);
+
+    // Latency shim (35ms simulated Tailscale RTT) + optional /api/relay/models stall for reload test
+    let slowModelsMs = 0;
+    const delayedUpstream = http.createServer((req, res) => {
+        req.pause();
+        const extra = (slowModelsMs > 0 && req.url?.startsWith('/api/relay/models')) ? slowModelsMs : 0;
+        const timer = setTimeout(() => {
+            const p = http.request({
+                host: '127.0.0.1',
+                port: upPort,
+                method: req.method,
+                path: req.url,
+                headers: req.headers,
+            }, (ans) => {
+                res.writeHead(ans.statusCode || 502, ans.headers);
+                ans.pipe(res);
+            });
+            p.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+            req.pipe(p);
+            req.resume();
+        }, 35 + extra);
+        timer.unref?.();
+    });
+    await new Promise(r => delayedUpstream.listen(0, '127.0.0.1', r));
+
+    const session = { hash: 'e2e-gate-sess', accountId: 'acc-admin', expiresAt: Date.now() + 300_000 };
+    const account = { id: 'acc-admin', handle: 'default-user', username: 'admin', role: 'admin', disabled: false };
+    const streams = createStreamTracker({
+        store: { sessions: [session], findAccountById: () => account },
+    });
+    const gateProxy = createGateProxy({
+        upstreamPort: delayedUpstream.address().port,
+        getProxySecret: () => srv.gateProxySecret,
+        streams,
+    });
+
+    const gateStats = { count429: 0, gzipped: new Set(), chatWireBytes: 0 };
+    const gateSrv = http.createServer((req, res) => {
+        if (req.url?.startsWith('/__gate/status')) {
+            res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+            res.end(JSON.stringify({ gate: false }));
+            return;
+        }
+        const origWriteHead = res.writeHead.bind(res);
+        const origWrite = res.write.bind(res);
+        const origEnd = res.end.bind(res);
+        const reqPath = String(req.url || '').split('?')[0];
+        let wireBytes = 0;
+        res.writeHead = (code, ...rest) => {
+            if (code === 429) gateStats.count429++;
+            const hdrs = typeof rest[0] === 'object' ? rest[0] : rest[1];
+            const ce = hdrs?.['content-encoding'] || hdrs?.['Content-Encoding'] || res.getHeader('content-encoding');
+            if (String(ce || '').toLowerCase() === 'gzip') gateStats.gzipped.add(reqPath);
+            return origWriteHead(code, ...rest);
+        };
+        if (reqPath === '/api/chats/get') {
+            res.write = (chunk, ...rest) => { if (chunk) wireBytes += Buffer.byteLength(chunk); return origWrite(chunk, ...rest); };
+            res.end = (chunk, ...rest) => {
+                if (chunk && typeof chunk !== 'function') wireBytes += Buffer.byteLength(chunk);
+                if (wireBytes > 0) gateStats.chatWireBytes = wireBytes;
+                return origEnd(chunk, ...rest);
+            };
+        }
+        if (typeof req.headers.origin === 'string' && req.headers.origin.startsWith('http://')) {
+            // Simulate Tailscale Serve HTTPS termination in front of Gate
+            req.headers.origin = req.headers.origin.replace(/^http:\/\//, 'https://');
+        }
+        gateProxy.proxy(req, res, { session, account });
+    });
+    await new Promise(r => gateSrv.listen(0, '127.0.0.1', r));
+    const gatePort = gateSrv.address().port;
+    const browser = await launchBrowser({ engine: BROWSER_ENGINE, width: 390, height: 844 });
+
+    t.after(async () => {
+        await browser.close().catch(() => {});
+        gateSrv.close();
+        delayedUpstream.close();
+        streams.close();
+        await srv.close().catch(() => {});
+        await fakeKcpp.close().catch(() => {});
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    // 1. Simulate HTTP/2 multiplexed ES module burst (25 concurrent requests through Gate + 35ms RTT): must return zero 429s
+    const burstModules = [
+        '/js/app.js', '/js/api.js', '/js/viewport.js', '/js/store.js', '/js/persistence.js',
+        '/js/session-flow.js', '/js/turn-runner.js', '/js/render.js', '/js/composer.js', '/js/library.js',
+        '/js/tools.js', '/js/scene-drawer.js', '/js/voices.js', '/js/painter.js', '/js/continuity-ui.js',
+        '/js/extras.js', '/js/sync.js', '/js/chrome.js', '/js/passage-actions.js', '/js/modals.js',
+        '/js/gate-ui.js', '/js/shortcuts.js', '/js/theme.js', '/js/voice-studio-ui.js', '/js/html.js',
+    ];
+    const burstStatuses = await Promise.all(burstModules.map(u => fetch(`http://127.0.0.1:${gatePort}${u}`).then(r => r.status)));
+    assert.equal(burstStatuses.filter(s => s === 429).length, 0, `HTTP/2 ES module burst through Gate must have 0 429s, got: ${burstStatuses}`);
+    assert.ok(burstStatuses.every(s => s === 200), `All 25 ES modules must return 200 through Gate, got: ${burstStatuses}`);
+
+    // 2. Real WebKit cold boot through Gate + 35ms RTT with 1,200-passage (~2.4 MB) story
+    await browser.goto(`http://127.0.0.1:${gatePort}/`);
+    await browser.waitFor(
+        () => document.getElementById('app')?.dataset.ready === '1' && document.querySelectorAll('#storyList article').length === 1200,
+        { timeoutMs: 12_000, label: 'Gate cold boot + 1200 passages rendered' },
+    );
+    const bootCheck = await browser.eval(() => {
+        const fb = document.querySelector('.dep-reload-fallback');
+        const bl = document.getElementById('bootLoading');
+        return {
+            booted: document.body.classList.contains('dep-booted'),
+            fallbackDisplay: fb ? getComputedStyle(fb).display : 'missing',
+            bootLoadingDisplay: bl ? getComputedStyle(bl).display : 'missing',
+            title: document.getElementById('storyTitle')?.textContent?.trim() || '',
+            articles: document.querySelectorAll('#storyList article').length,
+        };
+    });
+    assert.equal(bootCheck.booted, true);
+    assert.equal(bootCheck.fallbackDisplay, 'none', '.dep-reload-fallback must stay hidden after boot');
+    assert.equal(bootCheck.bootLoadingDisplay, 'none', '#bootLoading must hide once story renders');
+    assert.equal(bootCheck.title, 'Long Tailscale Voyage');
+    assert.equal(bootCheck.articles, 1200);
+    assert.equal(gateStats.count429, 0, 'Zero 429 responses allowed during Gate cold boot');
+    assert.equal(gateStats.gzipped.has('/js/app.js'), true, 'app.js must be served gzipped through Gate');
+    assert.equal(gateStats.gzipped.has('/api/chats/get'), true, '/api/chats/get must be served gzipped through Gate');
+    assert.ok(gateStats.chatWireBytes > 0 && gateStats.chatWireBytes < rawStoryText.length * 0.25, `Expected gzipped 2.4MB story to compress >4x (wire=${gateStats.chatWireBytes}, raw=${rawStoryText.length})`);
+
+    // 3. Reload remembered story while /api/relay/models is stalled (2.5s): story must paint without blocking on slow LLM check
+    slowModelsMs = 2500;
+    const tReload = Date.now();
+    await browser.goto(`http://127.0.0.1:${gatePort}/`);
+    await browser.waitFor(
+        () => document.querySelectorAll('#storyList article').length === 1200,
+        { timeoutMs: 8000, label: 'remembered story painted while models endpoint stalled' },
+    );
+    const reloadPaintMs = Date.now() - tReload;
+    assert.ok(reloadPaintMs < 2000, `Remembered story must render before 2.5s slow /api/relay/models finishes (took ${reloadPaintMs}ms)`);
+    assert.equal(gateStats.count429, 0, 'Zero 429 responses allowed during reload');
+
+    const errors = await browser.errors();
+    assert.deepEqual(errors, [], `Expected 0 browser errors in Gate + latency E2E, got: ${JSON.stringify(errors)}`);
 });

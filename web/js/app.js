@@ -20,9 +20,6 @@ import { createExtrasController } from './extras.js';
 import { createRemoteSyncHandlers, getActiveBookContext, lastNonSystemText } from './sync.js';
 import { collectShellElements, createChromeController } from './chrome.js';
 import { createPassageActions } from './passage-actions.js';
-import { openWorldRulesManager } from './world-rules-ui.js';
-import { openSetupWizard } from './setup-ui.js';
-import { openUpdateModal } from './update-ui.js';
 import { createUiDialogs } from './modals.js';
 import { createGateUiController, isAppLocked } from './gate-ui.js';
 import { bindShortcuts } from './shortcuts.js';
@@ -31,7 +28,7 @@ import { readSavedThemePref } from './theme.js';
 const $ = (id) => document.getElementById(id);
 const els = collectShellElements();
 const store = createStore();
-const { toast, openModal, closeModal } = createUiDialogs({
+const { toast, openModal, closeModal, confirmDialog } = createUiDialogs({
     toastStackEl: $('toastStack'), modalBackdropEl: els.modalBackdrop,
     modalTitleEl: $('modalTitle'), modalBodyEl: $('modalBody'),
     modalFooterEl: $('modalFooter'), closeBtn: $('btnCloseModal'), dialogEl: $('modalDialog'),
@@ -169,7 +166,7 @@ const turnRunner = createTurnRunner({
 const sessionFlow = createSessionFlow({ ctx: flowCtx, getDeps, storyListEl: els.storyList });
 
 const voices = createVoicesController({
-    store, api, toast, openModal, flush: flushPersist, persistBook: persistCurrentBook,
+    store, api, toast, openModal, confirmDialog, flush: flushPersist, persistBook: persistCurrentBook,
     playerEl: $('voicePlayer'), readAloudBtn: $('btnReadAloud'),
     moreListenBtn: document.querySelector('#moreMenu [data-menu="listen"]'),
     getActiveBooks: () => {
@@ -183,10 +180,22 @@ const voices = createVoicesController({
     onSpeakingPassage: (idx) => renderer.setSpeakingPassage?.(idx),
     onSaveRate: (rate) => { store.updateSetting('voiceRate', rate); void persistSettings(); },
     onFixVoice: (info) => {
-        if (info.kind === 'player') { tools.open('ai'); voices.openSettingsDetails(); }
-        else if (info.cardUid !== undefined && store.getAllBookEntries().some(r => r.entry?.uid === info.cardUid)) tools.openCard(info.cardUid, { focusVoice: true });
-        else tools.openRecentVoices();
-        chrome.renderHeader();
+        const cardMatch = info.cardUid !== undefined
+            ? store.getAllBookEntries().find(r =>
+                r.entry?.uid === info.cardUid
+                && r.entry?.depart_type === 'character'
+                && (!info.cardBook || (r.book || store.state.session.book) === info.cardBook))
+            : null;
+        const cardRef = cardMatch
+            ? { book: cardMatch.book || store.state.session.book, uid: cardMatch.entry.uid, name: cardMatch.entry.comment }
+            : null;
+        void voices.openFixVoiceModal(info, { cardRef, cardEntry: cardMatch?.entry || null }).then((opened) => {
+            if (opened) return;
+            if (info.kind === 'player' || info.kind === 'narrator') { tools.open('ai'); voices.openSettingsDetails(); }
+            else if (cardMatch) tools.openCard(info.cardUid, { bookName: cardRef?.book || '', focusVoice: true });
+            else tools.openRecentVoices();
+            chrome.renderHeader();
+        });
     },
     reportEvent: extras.reportEvent,
 });
@@ -247,6 +256,8 @@ const renderer = createRenderer({
     onDeleteImage: (idx, mediaIdx) => painter.deletePassageImage(idx, mediaIdx),
     onOpenLightbox: (items, startIdx) => painter.openLightbox(items, startIdx),
     onGetReply: () => turnRunner.runGeneration({ type: 'normal' }),
+    onOpenSetup: () => openLocalSetup(),
+    onFocusComposer: () => composer.open(),
 });
 
 const composer = createComposer({
@@ -268,16 +279,27 @@ const composer = createComposer({
     onRequestIdeas: turnRunner.requestIdeas, onRequestExpand: turnRunner.requestExpand,
 });
 
-const openWorldPacks = (onPackSaved = null) => openWorldRulesManager({ store, api, toast, openModal, voices, packOnly: true, onPackSaved });
-const openLocalSetup = () => openSetupWizard({
-    api, store, openModal, toast,
-    onApplied: async () => {
-        await turnRunner.refreshModels();
-        void painter.refreshImageModels?.().then(() => composer.render());
-        if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') tools.render();
-        extras.broadcastSync({ type: 'model-changed' });
-    },
-});
+const openWorldPacks = (onPackSaved = null) => {
+    void import('./world-rules-ui.js').then(({ openWorldRulesManager }) => {
+        if (isAppLocked()) return;
+        openWorldRulesManager({ store, api, toast, openModal, voices, packOnly: true, onPackSaved });
+    }).catch(() => toast('Could not load World Packs editor.', 'error'));
+};
+const openLocalSetup = () => {
+    if (store.state.account?.isAdmin === false) return;
+    void import('./setup-ui.js').then(({ openSetupWizard }) => {
+        if (isAppLocked()) return;
+        openSetupWizard({
+            api, store, openModal, toast,
+            onApplied: async () => {
+                await turnRunner.refreshModels();
+                void painter.refreshImageModels?.().then(() => composer.render());
+                if (store.state.ui.toolsOpen && store.state.ui.toolsTab === 'ai') tools.render();
+                extras.broadcastSync({ type: 'model-changed' });
+            },
+        });
+    }).catch(() => toast('Could not load Setup Wizard.', 'error'));
+};
 let cachedUpdateCheck = null;
 let cachedUpdateCheckAt = 0;
 let updateStateSeq = 0;
@@ -305,16 +327,19 @@ const openDepartUpdate = () => {
         && cachedUpdateCheck.updateAvailable && cachedUpdateCheck.planId
         ? cachedUpdateCheck
         : null;
-    openUpdateModal({
-        api, store, openModal, toast, gateUi,
-        initialResult: freshCached,
-        onUpdateState: (next) => {
-            updateStateSeq++;
-            cachedUpdateCheck = next?.updateAvailable && next?.planId ? next : null;
-            cachedUpdateCheckAt = cachedUpdateCheck ? Date.now() : 0;
-            rerenderAiTab();
-        },
-    });
+    void import('./update-ui.js').then(({ openUpdateModal }) => {
+        if (isAppLocked()) return;
+        openUpdateModal({
+            api, store, openModal, toast, gateUi,
+            initialResult: freshCached,
+            onUpdateState: (next) => {
+                updateStateSeq++;
+                cachedUpdateCheck = next?.updateAvailable && next?.planId ? next : null;
+                cachedUpdateCheckAt = cachedUpdateCheck ? Date.now() : 0;
+                rerenderAiTab();
+            },
+        });
+    }).catch(() => toast('Could not load Update dialog.', 'error'));
 };
 
 const library = createLibrary({
@@ -423,29 +448,51 @@ async function boot() {
             store.state.update = { ...(store.state.update || {}), version: pingRes.version };
         }
         const remembered = store.loadLastOpenedStory();
-        const [setRes, libRes, _models, preloadedStory] = await Promise.all([
-            api.getSettings(),
-            api.listStories(),
-            turnRunner.refreshModels().catch(() => {}),
-            remembered ? api.loadStory(remembered).catch((err) => ({ _error: err })) : Promise.resolve(null),
-        ]);
-        store.state.ui.offlineMessage = '';
-        store.applyServerSettings(setRes);
-        store.state.characters = Array.isArray(libRes?.characters) ? libRes.characters : [];
-        store.state.tries = Array.isArray(libRes?.tries) ? libRes.tries : [];
-        chrome.applyAppearance();
+        const modelsP = turnRunner.refreshModels().catch(() => {});
+        const listStoriesP = api.listStories();
+        const applyLibraryMeta = (libRes) => {
+            if (!libRes) return;
+            store.state.characters = Array.isArray(libRes.characters) ? libRes.characters : [];
+            store.state.tries = Array.isArray(libRes.tries) ? libRes.tries : [];
+        };
 
-        if (remembered && preloadedStory?.lines?.length) {
-            await sessionFlow.openStory(remembered.avatar, remembered.file, {
-                preloaded: preloadedStory, knownTries: store.state.tries,
-            });
+        if (remembered) {
+            const [setRes, preloadedStory] = await Promise.all([
+                api.getSettings(),
+                api.loadStory(remembered).catch((err) => ({ _error: err })),
+            ]);
+            store.state.ui.offlineMessage = '';
+            store.applyServerSettings(setRes);
+            chrome.applyAppearance();
+            if (preloadedStory?.lines?.length) {
+                const openP = sessionFlow.openStory(remembered.avatar, remembered.file, {
+                    preloaded: preloadedStory,
+                });
+                void listStoriesP.then((libRes) => {
+                    applyLibraryMeta(libRes);
+                    chrome.renderHeader();
+                }).catch(() => {});
+                await openP;
+            } else {
+                const missing = !preloadedStory?._error || preloadedStory._error?.status === 404 || preloadedStory._error?.status === 400;
+                if (missing) store.clearLastOpenedStory();
+                const libRes = await listStoriesP;
+                applyLibraryMeta(libRes);
+                const latest = Array.isArray(libRes?.stories) && libRes.stories.length ? libRes.stories[0] : null;
+                if (latest) await sessionFlow.openStory(latest.avatar, latest.file, { knownTries: store.state.tries });
+                else renderAll();
+            }
         } else {
-            const missing = !preloadedStory?._error || preloadedStory._error?.status === 404 || preloadedStory._error?.status === 400;
-            if (remembered && missing) store.clearLastOpenedStory();
+            const [setRes, libRes] = await Promise.all([api.getSettings(), listStoriesP]);
+            store.state.ui.offlineMessage = '';
+            store.applyServerSettings(setRes);
+            applyLibraryMeta(libRes);
+            chrome.applyAppearance();
             const latest = Array.isArray(libRes?.stories) && libRes.stories.length ? libRes.stories[0] : null;
             if (latest) await sessionFlow.openStory(latest.avatar, latest.file, { knownTries: store.state.tries });
             else renderAll();
         }
+        void modelsP.then(() => { chrome.renderHeader(); });
         void painter.refreshImageModels?.().then(() => composer.render());
         extras.startEvents();
         if (store.state.account?.isAdmin !== false) {

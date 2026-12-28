@@ -33,6 +33,7 @@ const PRESET_HINTS = {
 };
 
 export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
+    if (store?.state?.account?.isAdmin === false) return;
     const isTry = !!store.state.session.tryId;
     let bodyRef = null;
     let closed = false;
@@ -241,7 +242,7 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
                         })
                         : html`<div class="dep-muted dep-text-xs">No local AI engine is running yet. Pick one below, start it, then tap <strong>Test connection</strong>.</div>`)}
                 <div class="dep-row-wrap dep-mt-sm">
-                    ${presets.map(p => html`<button type="button" class="dep-chip ${draft.preset === p.id ? 'is-active' : ''}" data-setup-preset="${p.id}">${p.label}${p.recommended ? ' ★' : ''}</button>`)}
+                    ${presets.map(p => html`<button type="button" class="dep-chip ${draft.preset === p.id ? 'is-active' : ''}" data-setup-preset="${p.id}">${p.label}${p.recommended ? ' *' : ''}</button>`)}
                 </div>
                 <div class="dep-muted dep-text-2xs">${hint}</div>
                 <details id="setupAdvanced" class="dep-studio-box dep-mt-sm" ${advancedOpen ? 'open' : ''}>
@@ -399,7 +400,22 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
                         toast?.(activeLabel, res?.probe?.ok ? 'ok' : 'info');
                         close();
                     } catch (err) {
-                        toast?.(err?.message || 'Could not apply local AI setup', 'error');
+                        if (err?.code === 'account-changed' || err?.name === 'AbortError' || closed) return;
+                        const msg = err?.message || 'Could not apply local AI setup';
+                        probeMsg = { ok: false, text: msg };
+                        toast?.(msg, 'error');
+                        if (!closed && bodyRef) {
+                            if (err?.status === 409) {
+                                const savedMsg = probeMsg;
+                                await scan({ autoSelect: false }).catch(() => {});
+                                if (!closed && bodyRef) {
+                                    probeMsg = savedMsg;
+                                    render();
+                                }
+                            } else {
+                                render();
+                            }
+                        }
                     } finally {
                         saving = false;
                     }

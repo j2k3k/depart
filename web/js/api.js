@@ -422,13 +422,19 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         nameBreakers: ({ names, privateTry = false }, signal) =>
             jsonPost(`${RELAY}/name-breakers`, { names, privateTry }, {}, signal).then(r => r.data),
 
-        // Voices (JSON + NDJSON progressive PCM streaming)
+        // Voices (JSON + binary-framed progressive PCM streaming + uncompressed WAV upload)
         voicesRaw: (payload, signal) => rawFetch(`${RELAY}/voices`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...diskTryHdrs() },
             body: JSON.stringify(payload),
             signal,
         }),
+        uploadVoiceRaw: (payload, signal) => rawFetch(`${RELAY}/voices/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...diskTryHdrs() },
+            body: JSON.stringify(payload),
+            signal,
+        }, { timeoutMs: 45_000 }),
 
         // Scene Painting & Try-Safe Image Deletion
         // paintPing(lorasFile?, signal?) — legacy paintPing(signal) still accepted.

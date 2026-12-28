@@ -110,7 +110,14 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
         const existing = activeToasts.find(t => t.text === text && t.kind === kind && t.el?.isConnected !== false);
         if (existing) {
             if (existing.timer) clearTimeout(existing.timer);
+            const idx = activeToasts.indexOf(existing);
+            if (idx >= 0 && idx < activeToasts.length - 1) {
+                activeToasts.splice(idx, 1);
+                activeToasts.push(existing);
+                toastStackEl.appendChild(existing.el);
+            }
             existing.timer = setTimeout(() => removeToastEntry(existing), ms);
+            syncToastLayout();
             return;
         }
         while (activeToasts.length >= MAX_TOASTS) {
@@ -129,15 +136,22 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
     let modalOnClose = null;
     let modalCanClose = null;
     let modalReturnFocus = null;
+    let syncingClose = false;
     const setBackgroundInert = createSiblingInert(modalBackdropEl, toastStackEl);
     const onTrapKeydown = (e) => trapOverlayTab(e, modalBackdropEl, dialogEl || modalBackdropEl);
 
     function syncCloseBtn() {
-        if (closeBtn) closeBtn.disabled = Boolean(modalCanClose && !modalCanClose());
+        if (!closeBtn || syncingClose) return;
+        syncingClose = true;
+        try {
+            closeBtn.disabled = Boolean(modalCanClose && !modalCanClose({ dryRun: true }));
+        } finally {
+            syncingClose = false;
+        }
     }
 
     function closeModal({ force = false } = {}) {
-        if (!force && modalCanClose && !modalCanClose()) return false;
+        if (!force && modalCanClose && !modalCanClose({ dryRun: false })) return false;
         const fn = modalOnClose;
         const prevFocus = modalReturnFocus;
         modalOnClose = null;
@@ -145,6 +159,8 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
         modalReturnFocus = null;
         if (closeBtn) closeBtn.disabled = false;
         modalBackdropEl.hidden = true;
+        dialogEl?.classList?.remove?.('is-wide');
+        modalFooterEl?.classList?.remove?.('dep-cand-actions');
         globalThis.document?.body?.classList?.remove('dep-modal-open');
         setBackgroundInert(false);
         modalBodyEl.innerHTML = '';
@@ -158,8 +174,8 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
         return true;
     }
 
-    function openModal({ title, bodyHtml, buttons = [], onMount = null, onClose = null, canClose = null }) {
-        if (!modalBackdropEl.hidden && modalCanClose && !modalCanClose()) return false;
+    function openModal({ title, bodyHtml, buttons = [], onMount = null, onClose = null, canClose = null, wide = false }) {
+        if (!modalBackdropEl.hidden && modalCanClose && !modalCanClose({ dryRun: false })) return false;
         if (modalOnClose) {
             const prevClose = modalOnClose;
             modalOnClose = null;
@@ -169,13 +185,24 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
             const cur = globalThis.document?.activeElement;
             modalReturnFocus = (typeof HTMLElement !== 'undefined' && cur instanceof HTMLElement) ? cur : (cur || null);
         }
+        dialogEl?.classList?.toggle?.('is-wide', Boolean(wide));
         modalTitleEl.textContent = title;
         modalBodyEl.innerHTML = String(bodyHtml ?? '');
+        modalFooterEl?.classList?.remove?.('dep-cand-actions');
         modalOnClose = typeof onClose === 'function' ? onClose : null;
         modalCanClose = typeof canClose === 'function' ? canClose : null;
 
-        function setButtons(nextButtons = []) {
+        function setButtons(nextButtons = [], opts = {}) {
             modalFooterEl.innerHTML = '';
+            if (typeof opts?.candActions === 'boolean') {
+                modalFooterEl.classList?.toggle?.('dep-cand-actions', opts.candActions);
+            }
+            if (opts?.question) {
+                const q = document.createElement('span');
+                q.className = 'dep-muted dep-text-xs dep-modal-confirm-q';
+                q.textContent = String(opts.question);
+                modalFooterEl.appendChild(q);
+            }
             for (const b of nextButtons) {
                 const btn = document.createElement('button');
                 btn.type = 'button';
@@ -210,9 +237,38 @@ export function createUiDialogs({ toastStackEl, modalBackdropEl, modalTitleEl, m
         return true;
     }
 
+    /** Non-blocking DOM-safe confirmation dialog (never interpolates strings into innerHTML). */
+    function confirmDialog({ title = 'Confirm', message = '', confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false } = {}) {
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (val) => {
+                if (settled) return;
+                settled = true;
+                resolve(Boolean(val));
+            };
+            const opened = openModal({
+                title: String(title || 'Confirm'),
+                bodyHtml: '',
+                buttons: [
+                    { label: String(cancelLabel || 'Cancel'), onClick: (close) => { finish(false); close({ force: true }); } },
+                    { label: String(confirmLabel || 'Confirm'), primary: !danger, danger: Boolean(danger), onClick: (close) => { finish(true); close({ force: true }); } },
+                ],
+                onMount: (body) => {
+                    const p = document.createElement('p');
+                    p.className = 'dep-muted';
+                    p.style.margin = '0';
+                    p.textContent = String(message || '');
+                    body.appendChild(p);
+                },
+                onClose: () => finish(false),
+            });
+            if (!opened) finish(false);
+        });
+    }
+
     closeBtn?.addEventListener?.('click', () => closeModal());
     modalBackdropEl?.addEventListener?.('click', (e) => { if (e.target === modalBackdropEl) closeModal(); });
     modalBackdropEl?.addEventListener?.('keydown', onTrapKeydown);
 
-    return { toast, openModal, closeModal };
+    return { toast, openModal, closeModal, confirmDialog };
 }
