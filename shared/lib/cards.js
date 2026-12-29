@@ -1,5 +1,8 @@
 /** Story Card evidence, drafting and prompt composition. No browser, storage or network dependencies. */
-import { classifyMessage, parseCardDraft, stripFencedOutput, stripThinkingTags, wordBoundaryRegex } from './text.js';
+import {
+    capitalize, classifyMessage, FRESH_STOP, NOT_NAMES_ALONE, parseCardDraft, stripFencedOutput, stripThinkingTags,
+    TITLE_ABBREV_SRC, wordBoundaryRegex,
+} from './text.js';
 import { cardNames, cardEvidence, mentionSentences, isStructuredCard } from './memory.js';
 import { CHARACTER_SCALES, cardTextWithLooks, isSafeAltRefKey, parseMoodWords } from './pictures.js';
 import { isSafeDeliverySlotKey } from './voice-traits.js';
@@ -266,6 +269,51 @@ export function readCardDraft(raw, entry, mode) {
     return draft;
 }
 
+// Titles of these cards name their subject. A lore, other or untyped title can be a private label
+// ("Harbour rules, v2"), so those cards keep their text as written.
+const NAMED_CARD_TYPES = new Set(['character', 'location', 'item', 'faction', 'race', 'class']);
+const ABBREVIATED_TITLE_RE = new RegExp(`^(?:${TITLE_ABBREV_SRC})$`, 'i');
+const TRAILING_LABEL_RE = /\s*(?:\([^()]*\)|\[[^[\]]*\]|[:;,–—-])$/;
+const FIELD_LINE_RE = /^[\s{[(\-*•]*\p{Lu}[\p{L}\p{N} ]{0,30}:\s*\S/u;
+const straightApostrophes = text => text.replace(/[‘’ʼ]/g, '\'');
+
+/** The card title without labels meant for the author, such as "(antagonist)" or "[NPC]". */
+function subjectTitle(comment) {
+    let title = String(comment || '').replace(/\s+/g, ' ').trim();
+    for (let next = title.replace(TRAILING_LABEL_RE, ''); next !== title; next = title.replace(TRAILING_LABEL_RE, '')) title = next;
+    return title;
+}
+
+/**
+ * True when the text already names the subject. "Mara" is enough for "Mara Venn", but "Captain" or "Dr."
+ * is not enough for "Captain Oren" or "Dr. Vance". Names are matched with their capital, so a card for
+ * Rose is not satisfied by "a rose".
+ */
+function namesSubject(content, title, type) {
+    const text = straightApostrophes(content);
+    const full = straightApostrophes(title);
+    const oneName = type === 'character' && !full.includes(' ');
+    if (!oneName && wordBoundaryRegex(full, 'iu').test(text)) return true;
+    const hasCapitals = /\p{Lu}/u.test(full);
+    const parts = (full.match(/\p{L}[\p{L}\p{M}']*[\p{L}\p{M}]/gu) || []).filter((word) => {
+        const lower = word.toLowerCase();
+        return (!hasCapitals || /^\p{Lu}/u.test(word)) && !ABBREVIATED_TITLE_RE.test(word)
+            && !NOT_NAMES_ALONE.has(lower) && !FRESH_STOP.has(lower);
+    });
+    const spellings = (oneName ? [full, ...parts] : parts)
+        .flatMap(word => [capitalize(word), capitalize(word.toLowerCase()), word.toUpperCase()]);
+    return wordBoundaryRegex([...new Set(spellings)], 'u').test(text);
+}
+
+/** Adds the title when a named subject's description never says who or what it describes. */
+function withSubject(entry) {
+    const content = String(entry.content || '').trimStart();
+    const title = subjectTitle(entry.comment);
+    if (!content || !title || title.length > 60 || !NAMED_CARD_TYPES.has(entry.depart_type)) return entry.content;
+    if (namesSubject(content, title, entry.depart_type)) return entry.content;
+    return FIELD_LINE_RE.test(content) || isStructuredCard(content) ? `${title}\n${content}` : `${title}: ${content}`;
+}
+
 // Only a copy for the current scan is modified. Do not allow writing directions,
 // painter-only cues/mood words, or unabridged notes to become part of card trigger matching, log entries, or hash.
 export function narratorCard(entry) {
@@ -281,7 +329,8 @@ export function narratorCard(entry) {
         ...copy
     } = entry;
     const fixed = String(depart_fixed || '').trim();
-    const content = fixed ? [entry.content, `Fixed facts about ${entry.comment || 'this subject'}: ${fixed}`].filter(Boolean).join('\n') : entry.content;
+    const core = withSubject(entry);
+    const content = fixed ? [core, `Fixed facts about ${entry.comment || 'this subject'}: ${fixed}`].filter(Boolean).join('\n') : core;
     copy.content = cardTextWithLooks(content, entry.comment, entry.depart_looks, {
         scale: entry.depart_scale,
         scaleNote: entry.depart_scale_note,
