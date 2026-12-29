@@ -97,7 +97,7 @@ test('prompt 1: Gemma 4 normal Do turn orders system blocks, depth-1 notes/memor
 
     const expectedSystem = [
         `${DEFAULT_RULES}\n- ${QUICK_EXCHANGE}`,
-        'GLOBAL_LORE_ITEM\nSharp-eyed cartographer.\nFixed facts about Eva: Speaks with a crisp English accent.\nHow Eva always looks: Dark coat, brass compass at her belt.\nNo lantern may burn after the curfew bell.',
+        'GLOBAL_LORE_ITEM\nEva: Sharp-eyed cartographer.\nFixed facts about Eva: Speaks with a crisp English accent.\nHow Eva always looks: Dark coat, brass compass at her belt.\nNo lantern may burn after the curfew bell.',
         'Narrate vividly.',
         '[Plot Essentials]\nAlex and Eva are searching for the missing harbour chart.\n[Story so far]\nEarlier you reached the quay before midnight.',
     ].join('\n');

@@ -664,7 +664,8 @@ export function registerSetupRoutes(app, {
             filename: '',
             error: '',
         };
-        const onProgress = ({ received = 0, total = 0 }) => {
+        const onProgress = ({ received = 0, total = 0, verifying = false }) => {
+            activeDownload.verifying = verifying;
             activeDownload.received = received;
             activeDownload.total = total;
             activeDownload.pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
@@ -700,6 +701,7 @@ export function registerSetupRoutes(app, {
                 activeDownload = {
                     ...activeDownload,
                     state: 'done',
+                    verifying: false,
                     pct: 100,
                     filename: out.filename || out.assetName || '',
                     error: '',
@@ -710,6 +712,7 @@ export function registerSetupRoutes(app, {
                 activeDownload = {
                     ...activeDownload,
                     state: 'error',
+                    verifying: false,
                     error: safeErr,
                 };
             }

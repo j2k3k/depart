@@ -5,7 +5,8 @@
  *   - HTTPS-only with an explicit per-scope host allowlist enforced on every redirect hop.
  *   - Destination filenames are strictly basename-validated and confined inside `modelsDir`.
  *   - Downloads stream to a `.part` file, validate file magic bytes (GGUF / MZ / ELF / Mach-O)
- *     and optional SHA-256 checksum, then atomically rename into place.
+ *     and the publisher's SHA-256 checksum, then atomically rename into place.
+ *   - The KoboldCpp program is never installed without a matching checksum.
  *   - Supports HTTP Range resume for large `.gguf` model downloads.
  */
 import crypto from 'node:crypto';
@@ -201,7 +202,11 @@ function makeTerminalProgressPrinter(label) {
     let lastDraw = 0;
     let lastPct = -1;
     const startedAt = Date.now();
-    return ({ received, total, sessionBytes = received, done = false }) => {
+    return ({ received, total, sessionBytes = received, done = false, verifying = false }) => {
+        if (verifying) {
+            console.log(`  ${label}: checking the whole file (${formatBytes(received)}). This can take a minute...`);
+            return;
+        }
         const now = Date.now();
         const pct = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : -1;
         if (!done && now - lastDraw < 250 && pct === lastPct) return;
@@ -228,6 +233,7 @@ function makeTerminalProgressPrinter(label) {
 function fetchDownload(initialUrl, {
     scope,
     headers = {},
+    onRedirect = null,
     fetchImpl = fetch,
     timeoutMs = 30_000,
 } = {}) {
@@ -241,6 +247,7 @@ function fetchDownload(initialUrl, {
         timeoutMs,
         maxRedirects: MAX_REDIRECTS,
         streaming: true,
+        onRedirect,
         fetchImpl,
     });
 }
@@ -248,6 +255,10 @@ function fetchDownload(initialUrl, {
 function parseOptionalSha256(etagHeader) {
     const clean = String(etagHeader || '').trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
     return /^[0-9a-f]{64}$/i.test(clean) ? clean.toLowerCase() : '';
+}
+
+async function hashFile(hasher, filePath) {
+    for await (const chunk of fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 })) hasher.update(chunk);
 }
 
 function resolveSafeDest(modelsDir, filename) {
@@ -309,13 +320,22 @@ export async function downloadToModelsDir({
     }
 
     const reqHeaders = existingBytes > 0 ? { Range: `bytes=${existingBytes}-` } : {};
-    let { response } = await fetchDownload(url, { scope, headers: reqHeaders, fetchImpl });
+    // Hugging Face sends the file's SHA-256 in x-linked-etag on its own redirect, not on the CDN response after it.
+    let linkedSha = '';
+    // Only huggingface.co itself is believed. A checksum from the CDN would let a swapped file vouch for itself.
+    const readLinkedSha = ({ url: from, headers }) => {
+        if (scope !== 'huggingface' || new URL(from).hostname.toLowerCase() !== 'huggingface.co') return;
+        linkedSha = parseOptionalSha256(headers?.get?.('x-linked-etag')) || linkedSha;
+    };
+    let { response, url: finalUrl } = await fetchDownload(url, { scope, headers: reqHeaders, onRedirect: readLinkedSha, fetchImpl });
 
     // If a stale .part caused 416 Range Not Satisfiable, restart cleanly from byte 0.
     if (response.status === 416 && existingBytes > 0) {
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        linkedSha = '';
         try { fs.unlinkSync(partPath); } catch { /* ignore */ }
         existingBytes = 0;
-        ({ response } = await fetchDownload(url, { scope, headers: {}, fetchImpl }));
+        ({ response, url: finalUrl } = await fetchDownload(url, { scope, headers: {}, onRedirect: readLinkedSha, fetchImpl }));
     }
 
     if (!response.ok) {
@@ -332,10 +352,9 @@ export async function downloadToModelsDir({
     const contentLength = Number(response.headers.get('content-length') || 0);
     const totalBytes = contentLength > 0 ? startOffset + contentLength : 0;
 
-    // Hugging Face serves the Git-LFS SHA-256 in x-linked-etag when downloading from byte 0.
-    const linkedSha = scope === 'huggingface' ? parseOptionalSha256(response.headers.get('x-linked-etag')) : '';
-    const targetSha = String(expectedSha256 || '').trim().toLowerCase() || (!resuming ? linkedSha : '');
-    const hasher = targetSha && !resuming ? crypto.createHash('sha256') : null;
+    readLinkedSha({ url: finalUrl, headers: response.headers });
+    const targetSha = String(expectedSha256 || '').trim().toLowerCase() || linkedSha;
+    const hasher = targetSha ? crypto.createHash('sha256') : null;
 
     if (!response.body) {
         throw new Error('Download response had no body stream.');
@@ -359,7 +378,7 @@ export async function downloadToModelsDir({
             if (streamErr) throw streamErr;
             const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
             received += buf.length;
-            if (hasher) hasher.update(buf);
+            if (hasher && !resuming) hasher.update(buf);
             if (!outStream.write(buf)) {
                 if (streamErr) throw streamErr;
                 await once(outStream, 'drain');
@@ -367,9 +386,11 @@ export async function downloadToModelsDir({
             report({ received, total: totalBytes, sessionBytes: received - startOffset, done: false });
         }
         if (streamErr) throw streamErr;
-        const finishPromise = once(outStream, 'finish');
+        // 'close', not 'finish': Windows can refuse to rename a file whose handle is still open.
+        const closed = once(outStream, 'close');
         outStream.end();
-        await finishPromise;
+        await closed;
+        if (streamErr) throw streamErr;
         report({ received, total: totalBytes || received, sessionBytes: received - startOffset, done: true });
     } catch (err) {
         outStream.destroy();
@@ -381,7 +402,12 @@ export async function downloadToModelsDir({
         outStream.off('error', onStreamError);
     }
 
-    if (hasher && targetSha) {
+    if (hasher) {
+        // A resumed file is read back in full, so the part from the earlier session is checked too.
+        if (resuming) {
+            report({ received, total: received, sessionBytes: received - startOffset, verifying: true });
+            await hashFile(hasher, partPath);
+        }
         const actualSha = hasher.digest('hex');
         if (actualSha !== targetSha) {
             try { fs.unlinkSync(partPath); } catch { /* ignore */ }
@@ -412,6 +438,7 @@ export async function downloadToModelsDir({
         filename,
         sizeBytes: received,
         resumed: resuming,
+        verified: Boolean(targetSha),
     };
 }
 
@@ -451,12 +478,18 @@ export async function downloadKoboldCpp({
             reason: `No prebuilt KoboldCpp binary in release ${release.tag} for ${platform}/${arch}.`,
         };
     }
+    // This file gets run, so refuse it unless GitHub publishes a checksum to compare against.
+    const expectedSha256 = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || '').trim())?.[1] || '';
+    if (!expectedSha256) {
+        throw new Error(`KoboldCpp ${release.tag} has no published SHA-256 for ${asset.name}, so it was not downloaded.`);
+    }
     const result = await downloadToModelsDir({
         url: asset.browser_download_url,
         modelsDir,
         filename: asset.name,
         scope: 'koboldcpp',
         kind: 'koboldcpp',
+        expectedSha256,
         resume: true,
         label: asset.name,
         platform,

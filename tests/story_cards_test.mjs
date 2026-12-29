@@ -388,3 +388,47 @@ test('Cast & Portrait Studio: sanitizeCardCastFields, cardTextWithLooks scale pr
     assert.equal('depart_scale' in wr.starterCards[1], false);
     assert.equal('depart_mood_words' in wr.starterCards[1], false);
 });
+
+test('narratorCard names its subject when the description does not', async () => {
+    const { narratorCard } = await import('../shared/lib/cards.js');
+    const text = (comment, content, extra = {}) => narratorCard({ comment, content, depart_type: 'character', ...extra }).content;
+
+    assert.equal(text('Mara', 'Runs the Kestrel.'), 'Mara: Runs the Kestrel.');
+    assert.equal(text('Mara', 'MARA runs the Kestrel.'), 'MARA runs the Kestrel.');
+    assert.equal(text('mara', 'Mara runs the Kestrel.'), 'Mara runs the Kestrel.', 'a title typed in lowercase still counts');
+    assert.equal(text('Mara Venn', 'Mara runs the Kestrel.'), 'Mara runs the Kestrel.', 'part of the name is enough');
+    assert.equal(text('Captain Oren', 'The captain of the Kestrel.'), 'Captain Oren: The captain of the Kestrel.', 'a bare rank is not a name');
+    assert.equal(text('Ash', 'Washed ashore ten years ago.'), 'Ash: Washed ashore ten years ago.', 'whole words only');
+    assert.equal(text('Mara', 'Role: pilot\nAge: 30\nHome: the Kestrel'), 'Mara\nRole: pilot\nAge: 30\nHome: the Kestrel');
+    assert.equal(text('Mara', 'Runs the Kestrel.', { depart_fixed: 'Never lies.' }), 'Mara: Runs the Kestrel.\nFixed facts about Mara: Never lies.');
+
+    // Abbreviated titles are not names, and two-letter names are.
+    assert.equal(text('Dr. Vance', 'Trained under Dr. Lin.'), 'Dr. Vance: Trained under Dr. Lin.');
+    assert.equal(text('Dr. Vance', 'Vance trained under Dr. Lin.'), 'Vance trained under Dr. Lin.');
+    assert.equal(text('Bo Li', 'Bo keeps the lighthouse.'), 'Bo keeps the lighthouse.');
+    assert.equal(text('Dr. Al', 'Al keeps the clinic.'), 'Al keeps the clinic.');
+    assert.equal(text('J. Marsh', 'Plan J was his idea.'), 'J. Marsh: Plan J was his idea.', 'an initial is not a name');
+
+    // Names that are also common words need their capital. Things and places do not.
+    assert.equal(text('Rose', 'Always wears a rose.'), 'Rose: Always wears a rose.');
+    assert.equal(text('Rose', 'Rose sells maps.'), 'Rose sells maps.');
+    assert.equal(text('Grace Hunter', 'Moves with grace.'), 'Grace Hunter: Moves with grace.');
+    assert.equal(text('Brass Key', 'A small brass key.', { depart_type: 'item' }), 'A small brass key.');
+    assert.equal(text('Lantern', 'An old lantern.', { depart_type: 'item' }), 'An old lantern.');
+
+    // Author labels are left out, apostrophes match either way, and spacing is tidied.
+    assert.equal(text('Mara (antagonist) [NPC]', 'Runs the Kestrel.'), 'Mara: Runs the Kestrel.');
+    assert.equal(text('Mara:', 'Runs the Kestrel.'), 'Mara: Runs the Kestrel.');
+    assert.equal(text('[NPC]', 'Runs the Kestrel.'), 'Runs the Kestrel.');
+    assert.equal(text('O’Brien', "O'Brien keeps the lighthouse."), "O'Brien keeps the lighthouse.");
+    assert.equal(text("O'Brien", 'O’Brien keeps the lighthouse.'), 'O’Brien keeps the lighthouse.');
+    assert.equal(text('Jean-Luc', 'Luc keeps the lighthouse.'), 'Luc keeps the lighthouse.');
+    assert.equal(text('Mara', '\n\n  Runs the Kestrel.'), 'Mara: Runs the Kestrel.');
+    assert.equal(text('Mara', 'Role: pilot'), 'Mara\nRole: pilot');
+
+    // Lore and untyped titles can be private labels, so their text is left alone.
+    assert.equal(text('Harbour rules, v2', 'No lamps after dark.', { depart_type: 'lore' }), 'No lamps after dark.');
+    assert.equal(text('main entry', 'She runs the Kestrel.', { depart_type: undefined }), 'She runs the Kestrel.');
+    assert.equal(text('', 'She runs the Kestrel.'), 'She runs the Kestrel.');
+    assert.equal(text('Mara', ''), '');
+});

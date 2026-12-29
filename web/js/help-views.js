@@ -54,7 +54,7 @@ export function renderDownloadBanner(download) {
             : formatSize(download.received);
         return html`<div class="dep-setup-dl">
             <div class="dep-card-row">
-                <strong>Downloading ${download.label}…</strong>
+                <strong>${download.verifying ? `Checking ${download.label}. This can take a minute…` : `Downloading ${download.label}…`}</strong>
                 <span class="dep-mono dep-text-xs">${sizeLine}</span>
             </div>
             <div class="dep-setup-bar" role="progressbar" aria-valuenow="${String(download.pct)}" aria-valuemin="0" aria-valuemax="100">

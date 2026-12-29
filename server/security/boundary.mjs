@@ -263,6 +263,8 @@ function stripCrossOriginHeaders(headers) {
  * - Strips sensitive headers (`Authorization`, `Cookie`, API headers) whenever redirect changes origin.
  * - When `streaming: true`, the timeout guards headers/redirects only and is cleared before returning
  *   the body stream so large multi-GB downloads are not aborted mid-transfer.
+ * - `onRedirect({ url, headers })` sees each trusted redirect before it is followed (some hosts publish
+ *   a file's checksum only there).
  */
 export async function fetchTrustedHttps(rawUrl, {
     policy,
@@ -271,6 +273,7 @@ export async function fetchTrustedHttps(rawUrl, {
     maxRedirects = 6,
     streaming = false,
     signal = null,
+    onRedirect = null,
     fetchImpl = globalThis.fetch,
 } = {}) {
     let curUrlObj = assertTrustedHttpsUrl(rawUrl, policy);
@@ -329,6 +332,7 @@ export async function fetchTrustedHttps(rawUrl, {
                 throw new Error('Invalid redirect Location header.');
             }
             const nextUrlObj = assertTrustedHttpsUrl(nextUrl, policy);
+            onRedirect?.({ url: curUrlObj, headers: response.headers });
             if (nextUrlObj.origin !== curUrlObj.origin) {
                 reqHeaders = stripCrossOriginHeaders(reqHeaders);
             }
