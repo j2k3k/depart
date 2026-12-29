@@ -210,48 +210,43 @@ function buildGenerationParams({
 }
 
 /**
- * Budgets newest-first turn entries (injected first, then core turns) against `historyLimit`,
- * returning chronological `{ included, inContextMessages, fittedTokens }`.
+ * Selects chronological turn entries under `historyLimit` in two stop-on-overflow
+ * passes: injected notes first (newest to oldest), then story turns (newest to oldest).
  */
-async function budgetTurnEntries(entries, injectedIndices, { baseTokens, historyLimit, measure }) {
-    let tokenCount = baseTokens;
-    let fittedTokens = tokenCount;
-    const picked = new Array(entries.length);
-    const injSet = new Set(injectedIndices);
+async function budgetTurnEntries(turns, injectedPositions, { baseTokens, historyLimit, measure }) {
+    let usedTokens = baseTokens;
+    const kept = new Set();
+    const injectedSet = new Set(injectedPositions);
 
-    const tryTake = async (index) => {
-        const item = entries[index];
-        if (item === undefined || picked[index] !== undefined) return true;
-        const next = tokenCount + await measure(item);
-        if (next < historyLimit) {
-            tokenCount = next;
-            fittedTokens = tokenCount;
-            picked[index] = item;
-            return true;
-        }
-        return false;
+    const keepIfFits = async (pos) => {
+        const turn = turns[pos];
+        if (turn === undefined || kept.has(pos)) return true;
+        const nextTokens = usedTokens + await measure(turn);
+        if (nextTokens >= historyLimit) return false;
+        usedTokens = nextTokens;
+        kept.add(pos);
+        return true;
     };
 
-    for (const index of injectedIndices) {
-        if (!await tryTake(index)) break;
+    for (const pos of injectedPositions) {
+        if (!await keepIfFits(pos)) break;
     }
-    for (let i = 0; i < entries.length; i++) {
-        if (injSet.has(i)) continue;
-        if (!await tryTake(i)) break;
+    for (let pos = turns.length - 1; pos >= 0; pos--) {
+        if (injectedSet.has(pos)) continue;
+        if (!await keepIfFits(pos)) break;
     }
 
     const included = [];
-    let includedInjectedCount = 0;
-    for (let i = 0; i < picked.length; i++) {
-        if (picked[i] !== undefined) {
-            included.push(picked[i]);
-            if (injSet.has(i)) includedInjectedCount++;
-        }
+    let keptInjected = 0;
+    for (let pos = 0; pos < turns.length; pos++) {
+        if (!kept.has(pos)) continue;
+        included.push(turns[pos]);
+        if (injectedSet.has(pos)) keptInjected++;
     }
     return {
-        included: included.reverse(),
-        inContextMessages: included.length - includedInjectedCount,
-        fittedTokens,
+        included,
+        inContextMessages: included.length - keptInjected,
+        fittedTokens: usedTokens,
     };
 }
 
@@ -467,51 +462,49 @@ export async function buildStoryRequest({
     const injections = [];
     if (blocks.bank) injections.push({ key: 'depart_bank', depth: 1, role: ROLE.SYSTEM, value: blocks.bank, dynamic: true });
     const fullNote = [wi.ANTopEntries.join('\n'), notePrompt, wi.ANBottomEntries.join('\n')].join('\n').replace(/^\n+|\n+$/g, '');
-    if (fullNote) injections.push({ key: '2_floating_prompt', depth: noteDepth, role: noteRole, value: fullNote });
+    if (fullNote) injections.push({ key: '1_authors_note', depth: noteDepth, role: noteRole, value: fullNote });
     for (const d of wi.WIDepthEntries) {
-        injections.push({ key: `4_world_info_depth_${d.depth}_${d.role}`, depth: d.depth, role: d.role, value: d.entries.join('\n') });
+        injections.push({ key: `2_card_depth_${d.depth}_${d.role}`, depth: d.depth, role: d.role, value: d.entries.join('\n') });
     }
 
     const { messages: injectedChat, injectedIndices: rawInjectedIndices } = injectInChatPrompts(
         coreChat, injections, isContinue, wi.inlineLore, { user, char: charName },
     );
 
-    // Unified Structured Turn IR budgeting (newest-first, injected before core history).
-    const revTurns = new Array(injectedChat.length);
-    for (let i = injectedChat.length - 1, j = 0; i >= 0; i--, j++) {
-        const m = injectedChat[j];
+    // Build chronological turns once and convert newest-first injected offsets to chronological positions.
+    const chatTurns = injectedChat.map((m) => {
         const isNarrator = !!m.is_narrator;
-        revTurns[i] = {
+        return {
             role: isNarrator ? 'system' : (m.is_user ? 'user' : 'assistant'),
             name: m.is_user ? user : (isNarrator ? '' : (m.name || charName)),
             content: String(m.mes ?? '').replace(/\r/g, ''),
             stable: !m.is_dynamic,
         };
-    }
+    });
 
     const isChatApi = apiType === 'remote-api' || Boolean(caps?.chatCompletions);
-    let injectedIndices = rawInjectedIndices.slice();
-    let cycleTurn = null;
-    if (isContinue && !isChatApi && revTurns.length > 0) {
-        cycleTurn = revTurns.shift();
-        injectedIndices = injectedIndices.map(x => x - 1).filter(x => x >= 0);
+    let injectedPositions = rawInjectedIndices.map(revIdx => chatTurns.length - 1 - revIdx);
+    let continueTail = null;
+    if (isContinue && !isChatApi && chatTurns.length > 0) {
+        continueTail = chatTurns.pop();
+        injectedPositions = injectedPositions.filter(pos => pos < chatTurns.length);
     }
 
     const cleanStory = storyStringRaw.replace(/\r/g, '');
     const cleanFinal = blocks.finalInstruction ? blocks.finalInstruction.replace(/\r/g, '') : '';
     const basePieces = [];
     if (cleanStory) basePieces.push(formatTurnSnippet('system', cleanStory, caps));
-    if (cycleTurn) basePieces.push(formatTurnSnippet(cycleTurn.role, cycleTurn.content, caps));
+    if (continueTail) basePieces.push(formatTurnSnippet(continueTail.role, continueTail.content, caps));
     if (cleanFinal) basePieces.push(formatTurnSnippet('system', cleanFinal, caps));
 
     const historyLimit = coldStory ? baseBudget : contextBudget;
-    const budgeted = await budgetTurnEntries(revTurns, injectedIndices, {
+    const budgeted = await budgetTurnEntries(chatTurns, injectedPositions, {
         baseTokens: (await countTokens(basePieces.join(''))) + tokenPadding,
         historyLimit,
         measure: item => countTokens(formatTurnSnippet(item.role, item.content, caps)),
     });
 
-    const totalCoreIncluded = budgeted.inContextMessages + (cycleTurn ? 1 : 0);
+    const totalCoreIncluded = budgeted.inContextMessages + (continueTail ? 1 : 0);
     steady.start = coreEntries.length > 0
         ? coreEntries[Math.max(0, coreEntries.length - Math.max(1, totalCoreIncluded))].idx
         : 0;
@@ -520,8 +513,8 @@ export async function buildStoryRequest({
     const turns = [];
     if (cleanStory) turns.push({ role: 'system', content: cleanStory, stable: true });
     for (const t of budgeted.included) turns.push(t);
-    const tailRole = cycleTurn ? cycleTurn.role : 'assistant';
-    if (cleanFinal && (!cycleTurn || tailRole === 'assistant')) {
+    const tailRole = continueTail ? continueTail.role : 'assistant';
+    if (cleanFinal && (!continueTail || tailRole === 'assistant')) {
         turns.push({ role: 'system', content: cleanFinal, stable: false });
     }
     if (isChatApi) {
@@ -561,9 +554,9 @@ export async function buildStoryRequest({
 
     const rendered = renderPromptTurns({
         turns,
-        tailText: cycleTurn ? cycleTurn.content : '',
+        tailText: continueTail ? continueTail.content : '',
         tailRole,
-        isContinue: !!cycleTurn,
+        isContinue: !!continueTail,
         hadEmptyThink: false,
     }, caps, {
         skipThinking: Boolean(skipThinking) && caps.thinkingStyle !== 'none',

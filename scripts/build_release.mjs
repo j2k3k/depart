@@ -273,7 +273,17 @@ async function runPlayableSmoke(cloneDir, fakeHome) {
 
 async function verifyReleaseTree(treeDir, { files, fakeHome, label, runTests = false, verbose = false }) {
     auditBundle(treeDir, files);
-    if (verbose) console.log(`PASS  hygiene audit (${files.length} files, 0 leaks, 0 forbidden paths)`);
+    const requiredNoticeFiles = [
+        'LICENSE',
+        'THIRD_PARTY_LICENSES.md',
+        path.join('server', 'tokenizers', 'NOTICE'),
+        path.join('server', 'tokenizers', 'LLAMA2_LICENSE.txt'),
+        path.join('server', 'tokenizers', 'GEMMA_TERMS.txt'),
+    ];
+    for (const rel of requiredNoticeFiles) {
+        assert.ok(fs.existsSync(path.join(treeDir, rel)), `${label} missing required license/notice file: ${rel}`);
+    }
+    if (verbose) console.log(`PASS  hygiene & license notice audit (${files.length} files, 0 leaks, 0 forbidden paths)`);
 
     const env = makeIsolatedEnv(fakeHome, { treeDir });
 
@@ -305,6 +315,7 @@ async function buildAndVerifyImportersAddon({ workRoot, packDest }) {
 
     const manifest = JSON.parse(fs.readFileSync(path.join(addonSrcDir, 'addon.json'), 'utf8'));
     assert.equal(manifest.id, 'importers', 'addon.json id must be "importers"');
+    assert.equal(manifest.license, 'MIT', 'addons-src/importers/addon.json license must be "MIT"');
     assert.equal(manifest.version, PKG.version, `addons-src/importers/addon.json version (${manifest.version}) must match package.json (${PKG.version})`);
 
     const stageRoot = path.join(workRoot, 'addon-stage');
@@ -314,6 +325,11 @@ async function buildAndVerifyImportersAddon({ workRoot, packDest }) {
         const dst = path.join(stagePkg, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(addonSrcDir, rel), dst);
+    }
+    // Stage root license & notice files so the standalone add-on tarball is self-contained under MIT.
+    const stagedNotices = ['LICENSE', 'THIRD_PARTY_LICENSES.md'];
+    for (const notice of stagedNotices) {
+        fs.copyFileSync(path.join(ROOT, notice), path.join(stagePkg, notice));
     }
 
     const tgzName = `depart-importers-${manifest.version}.tgz`;
@@ -330,13 +346,16 @@ async function buildAndVerifyImportersAddon({ workRoot, packDest }) {
     // Verify with Depart's exact runtime extractor (`extractTarGzSafe`) + standalone dynamic import!
     const unpackDir = path.join(workRoot, 'addon-unpacked');
     extractTarGzSafe(gzBuf, unpackDir, { maxFiles: 100, maxEntries: 200, maxTotalBytes: 10 * 1024 * 1024 });
+    for (const notice of stagedNotices) {
+        assert.ok(fs.existsSync(path.join(unpackDir, 'importers', notice)), `Unpacked importers add-on missing importers/${notice}`);
+    }
     const entryUrl = `${pathToFileURL(path.join(unpackDir, 'importers', 'index.mjs')).href}?verify=${Date.now()}`;
     const mod = await import(entryUrl);
     assert.equal(typeof mod.inspectUpload, 'function');
     assert.equal(typeof mod.buildCommitItem, 'function');
     assert.equal(typeof mod.convertStandaloneBook, 'function');
 
-    console.log(`PASS  optional importers add-on packed & verified (${tgzName}, ${sizeKB} KB, ${addonFiles.length} files, sha256=${sha256.slice(0, 16)}...)`);
+    console.log(`PASS  optional importers add-on packed & verified (${tgzName}, ${sizeKB} KB, ${addonFiles.length + stagedNotices.length} files, sha256=${sha256.slice(0, 16)}...)`);
     return { tgzName, tgzPath, sha256, sizeKB };
 }
 

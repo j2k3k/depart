@@ -1,0 +1,22 @@
+THIRD-PARTY TOKENIZER NOTICE
+============================
+
+The SentencePiece vocabulary files in this directory (`llama.model` and
+`gemma.model`) are unmodified upstream assets bundled solely for offline
+local prompt token sizing. They are EXCLUDED from Depart's MIT License
+and remain governed by their respective upstream terms included alongside
+this NOTICE file.
+
+1. server/tokenizers/llama.model
+   Llama 2 is licensed under the LLAMA 2 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.
+   Full license and Acceptable Use Policy: server/tokenizers/LLAMA2_LICENSE.txt
+
+2. server/tokenizers/gemma.model
+   Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms
+   Use of gemma.model remains subject to the use restrictions in Section 3.2 of
+   the Gemma Terms of Use and the Gemma Prohibited Use Policy.
+   Full Terms of Use and Prohibited Use Policy: server/tokenizers/GEMMA_TERMS.txt
+
+If you prefer to redistribute Depart without these files, delete `llama.model`
+and `gemma.model`; Depart automatically falls back to a byte-length estimate
+or your local LLM server's token counter.

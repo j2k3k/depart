@@ -1,64 +1,31 @@
 /**
- * Pure-JS Story Card / World Info scanner matching Depart's Story Card scan rules:
- *  - Book precedence & deduplication: chatLore -> personaLore -> character/global (respecting isolate)
- *  - Author-only depart_hidden stripping + narratorCard() projection (depart_fixed + depart_looks)
- *  - Primary & secondary keyword matching (plaintext, whole-word, case-sensitive, /regex/flags, selectiveLogic 0..3)
- *  - Depart stateless 10-turn matchEarlier() over surviving transcript history
- *  - Recursive scanning (preventRecursion / excludeRecursion / maxRecursionSteps)
- *  - Token budget + Depart's 8-card overflow skip-and-continue
- *  - Dynamic continuity note enrichment (enrichActiveCards, up to 40% of remaining WI budget)
- *  - Gemma 4 inlineLore anchoring (moving non-constant before-position Story Cards near the scene)
- *
- * Zero DOM dependencies, zero browser globals. Runs identically in Node and browsers.
+ * Pure isomorphic Story Card scanner and lorebook matching engine for Depart.
+ * Zero DOM APIs, zero Node globals, and zero external dependencies.
  */
 import { CARD_TYPES, narratorCard, enrichActiveCards } from './lib/cards.js';
-import { escapeRegex, compileSafeUserRegex } from './lib/text.js';
+import { compileSafeUserRegex, wordBoundaryRegex } from './lib/text.js';
 
-export const WI_POSITION = {
-    before: 0,
-    after: 1,
-    ANTop: 2,
-    ANBottom: 3,
-    atDepth: 4,
-    EMTop: 5,
-    EMBottom: 6,
-    outlet: 7,
-};
+// Slot codes defined by the lorebook JSON file format (positions 5-7 are accepted on import and ignored).
+export const WI_POSITION = Object.freeze({ before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4 });
 
-export const WI_LOGIC = {
-    AND_ANY: 0,
-    NOT_ALL: 1,
-    NOT_ANY: 2,
-    AND_ALL: 3,
-};
+// Secondary-key combination modes defined by the lorebook JSON file format.
+export const WI_LOGIC = Object.freeze({ AND_ANY: 0, NOT_ALL: 1, NOT_ANY: 2, AND_ALL: 3 });
 
-const DEFAULT_WI_DEPTH = 4;
+const DEFAULT_CARD_DEPTH = 4;
 const STICKY_CARD_TURNS = 10;
 const MAX_SCAN_DEPTH = 1000;
 const OVERFLOW_SKIP_LIMIT = 8;
-
 const INLINE_LORE_HEADING = '[Story Cards for the narrator. These are background facts. Characters know only what they have learned in the story.]';
 
-const SCAN_STATE = { NONE: 0, INITIAL: 1, RECURSION: 2 };
-
-function parseRegexFromString(input) {
-    if (typeof input !== 'string') return null;
-    const match = input.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
-    if (!match) return null;
-    const [, pattern, flags] = match;
-    return compileSafeUserRegex(pattern, flags, 400);
-}
-
+/** Replaces case-insensitive {{user}} and {{char}} macros literally (safe against $& / $$ sequences). */
 export function substituteMacros(text, { user = 'User', char = 'Narrator' } = {}) {
     if (typeof text !== 'string' || !text) return '';
-    return text
-        .replace(/\{\{user\}\}/gi, () => user)
-        .replace(/\{\{char\}\}/gi, () => char);
+    return text.replace(/\{\{user\}\}/gi, () => user).replace(/\{\{char\}\}/gi, () => char);
 }
 
 /**
- * Reconstructs the recent transcript window for Depart's stateless sticky card matching.
- * Matches index.js recentCardHistory().
+ * Builds the recent transcript window (newest first) used for Depart's stateless
+ * 10-turn Story Card lookback. Excludes the trailing passage on a swipe.
  */
 export function recentCardHistory(chat, generationType = 'normal') {
     const end = generationType === 'swipe' ? chat.length - 1 : chat.length;
@@ -73,78 +40,14 @@ export function recentCardHistory(chat, generationType = 'normal') {
     return rows;
 }
 
-function cardKey(entry) {
-    return `${entry?.world || ''}::${entry?.uid ?? ''}`;
-}
-
-function flattenBook(bookName, bookData) {
-    if (!bookData?.entries || typeof bookData.entries !== 'object') return [];
-    return Object.keys(bookData.entries)
-        .map(k => bookData.entries[k])
-        .filter(Boolean)
-        .map(({ uid, ...rest }) => {
-            const copy = structuredClone({ uid, world: bookName, ...rest });
-            if (Object.hasOwn(copy, 'depart_hidden')) delete copy.depart_hidden;
-            return copy;
-        });
-}
-
-function sortOrderDesc(a, b) {
-    return (b.order ?? 100) - (a.order ?? 100);
-}
-
-function matchKey(haystack, needle, entry, defaults) {
-    if (!needle) return false;
-    const regex = parseRegexFromString(needle);
-    if (regex) return regex.test(haystack);
-
-    const caseSensitive = entry.caseSensitive ?? defaults.caseSensitive;
-    const matchWholeWords = entry.matchWholeWords ?? defaults.matchWholeWords;
-    const h = caseSensitive ? haystack : haystack.toLowerCase();
-    const n = caseSensitive ? needle : needle.toLowerCase();
-
-    if (matchWholeWords) {
-        const words = n.split(/\s+/);
-        if (words.length > 1) return h.includes(n);
-        const re = new RegExp(`(?<![\\p{L}\\p{N}_])(${escapeRegex(n)})(?![\\p{L}\\p{N}_])`, 'u');
-        return re.test(h);
-    }
-    return h.includes(n);
-}
-
-function matchSecondary(haystack, entry, defaults, macros) {
-    const logic = entry.selectiveLogic ?? WI_LOGIC.AND_ANY;
-    let hasAny = false;
-    let hasAll = true;
-    for (const rawKey of entry.keysecondary) {
-        const sub = substituteMacros(rawKey, macros).trim();
-        const hit = !!sub && matchKey(haystack, sub, entry, defaults);
-        if (hit) hasAny = true;
-        else hasAll = false;
-        if (logic === WI_LOGIC.AND_ANY && hit) return true;
-        if (logic === WI_LOGIC.NOT_ALL && !hit) return true;
-    }
-    if (logic === WI_LOGIC.NOT_ANY && !hasAny) return true;
-    if (logic === WI_LOGIC.AND_ALL && hasAll) return true;
-    return false;
-}
-
 /**
- * Computes Gemma 4 inlineLore anchoring (matches index.js placeStoryCards()).
- * Returns `{ selected: Set, depth, heading, cardPosition }` without mutating caller state.
+ * Computes quantized inline-lore anchor placement for models that keep non-constant
+ * Story Cards near the active scene without churning prompt prefix caches.
  */
 function computeInlineLore({
-    activatedEntries,
-    coreContents,
-    historyLength,
-    messageCount,
-    chatBook,
-    previousCardPosition = null,
-    storyGeneration = 0,
-    isGemma4 = false,
-    inlineLore = undefined,
-    steadyWindow = true,
-    stableCards = true,
+    activatedEntries, coreContents, historyLength, messageCount, chatBook,
+    previousCardPosition = null, storyGeneration = 0, isGemma4 = false,
+    inlineLore = undefined, steadyWindow = true, stableCards = true,
 }) {
     const empty = { selected: new Set(), depth: 0, heading: '', cardPosition: previousCardPosition };
     const useInlineLore = inlineLore !== undefined ? !!inlineLore : !!isGemma4;
@@ -172,383 +75,309 @@ function computeInlineLore({
         && prev.first === first && historyLength >= prev.count && historyLength - prev.anchor <= 48;
     const anchor = reuse ? prev.anchor : initial;
     const cardPosition = { generation: storyGeneration, signature, first, count: historyLength, anchor };
+    return { selected, depth: historyLength - anchor, heading: INLINE_LORE_HEADING, cardPosition };
+}
+
+function cardKey(entry) {
+    return `${entry?.world || ''}::${entry?.uid ?? ''}`;
+}
+
+async function loadBookCards(bookName, seenBooks, loadBook, cardNotes) {
+    if (!bookName || seenBooks.has(bookName) || !loadBook) return [];
+    seenBooks.add(bookName);
+    const bookData = await loadBook(bookName);
+    if (!bookData?.entries || typeof bookData.entries !== 'object') return [];
+    const cards = [];
+    for (const raw of Object.values(bookData.entries)) {
+        if (!raw) continue;
+        const clone = structuredClone(raw);
+        clone.world = bookName;
+        if ('depart_hidden' in clone) delete clone.depart_hidden;
+        if (!clone.disable && clone.depart_context) cardNotes.set(cardKey(clone), String(clone.depart_context));
+        cards.push(narratorCard(clone));
+    }
+    return cards;
+}
+
+async function prepareCandidateCards(books, isolate) {
+    const src = books || {};
+    const loadBook = typeof src.loadBook === 'function' ? src.loadBook : null;
+    const chatBookName = src.chatBook || '';
+    const attachedNames = [
+        ...(Array.isArray(src.extraBooks) ? src.extraBooks : []),
+        ...(!isolate && Array.isArray(src.characterBooks) ? src.characterBooks : []),
+    ].filter(Boolean);
+
+    const seenBooks = new Set();
+    const cardNotes = new Map();
+    const chatCards = await loadBookCards(chatBookName, seenBooks, loadBook, cardNotes);
+    const attachedCards = [];
+    for (const name of attachedNames) attachedCards.push(...await loadBookCards(name, seenBooks, loadBook, cardNotes));
+
+    const byPriorityDesc = (a, b) => (b.order ?? 100) - (a.order ?? 100);
+    chatCards.sort(byPriorityDesc);
+    attachedCards.sort(byPriorityDesc);
+    return { chatBookName, candidates: [...chatCards, ...attachedCards], cardNotes };
+}
+
+function buildBaseMessages(coreChat, includeNames) {
+    const list = Array.isArray(coreChat) ? coreChat : [];
+    const start = Math.max(0, list.length - MAX_SCAN_DEPTH);
+    const messages = [];
+    for (let i = list.length - 1; i >= start; i--) {
+        const m = list[i];
+        const body = String(m?.mes || '').trim();
+        messages.push(includeNames && m?.name ? `${m.name}: ${body}` : body);
+    }
+    return messages;
+}
+
+function collectGlobalExtras(entry, globalScanData) {
+    if (!globalScanData) return [];
+    const extras = [];
+    if (entry.matchCharacterDescription && globalScanData.characterDescription) extras.push(String(globalScanData.characterDescription));
+    if (entry.matchCharacterPersonality && globalScanData.characterPersonality) extras.push(String(globalScanData.characterPersonality));
+    if (entry.matchScenario && globalScanData.scenario) extras.push(String(globalScanData.scenario));
+    return extras;
+}
+
+function compileKeyMatcher(rawKey, caseSensitive, matchWholeWords, macros) {
+    const needle = substituteMacros(String(rawKey ?? ''), macros).trim();
+    if (!needle) return null;
+
+    if (needle.startsWith('/')) {
+        const lastSlash = needle.lastIndexOf('/');
+        const pattern = lastSlash > 0 ? needle.slice(1, lastSlash) : '';
+        const flags = lastSlash > 0 ? needle.slice(lastSlash + 1) : '';
+        if (pattern && /^[gimsuy]*$/.test(flags)) {
+            const regex = compileSafeUserRegex(pattern, flags, 400);
+            if (!regex) return null;
+            const stateful = flags.includes('g') || flags.includes('y');
+            return (segments) => segments.some((seg) => {
+                if (!seg) return false;
+                if (stateful) regex.lastIndex = 0;
+                return regex.test(seg);
+            });
+        }
+    }
+
+    if (matchWholeWords && !/\s/.test(needle)) {
+        const regex = wordBoundaryRegex(needle, caseSensitive ? 'u' : 'iu', { boundary: '\\p{L}\\p{N}_' });
+        return (segments) => segments.some(seg => Boolean(seg) && regex.test(seg));
+    }
+    if (caseSensitive) return (segments) => segments.some(seg => Boolean(seg) && seg.includes(needle));
+    const needleLower = needle.toLowerCase();
+    return (segments) => segments.some(seg => Boolean(seg) && seg.toLowerCase().includes(needleLower));
+}
+
+function buildEntryMatchers(entry, defaults, macros) {
+    const caseSensitive = entry.caseSensitive ?? defaults.caseSensitive;
+    const matchWholeWords = entry.matchWholeWords ?? defaults.matchWholeWords;
+    const compile = raw => compileKeyMatcher(raw, caseSensitive, matchWholeWords, macros);
+    const hasSecondary = Boolean(entry.selective) && Array.isArray(entry.keysecondary) && entry.keysecondary.length > 0;
     return {
-        selected,
-        depth: historyLength - anchor,
-        heading: INLINE_LORE_HEADING,
-        cardPosition,
+        primary: Array.isArray(entry.key) ? entry.key.map(compile) : [],
+        secondary: hasSecondary ? entry.keysecondary.map(compile) : null,
+        logic: entry.selectiveLogic ?? WI_LOGIC.AND_ANY,
+    };
+}
+
+function matchesSecondary(secondaryMatchers, logic, segments) {
+    const hit = matcher => Boolean(matcher && matcher(segments));
+    switch (logic) {
+        case WI_LOGIC.AND_ANY: return secondaryMatchers.some(hit);
+        case WI_LOGIC.NOT_ALL: return !secondaryMatchers.every(hit);
+        case WI_LOGIC.NOT_ANY: return !secondaryMatchers.some(hit);
+        case WI_LOGIC.AND_ALL: return secondaryMatchers.every(hit);
+        default: return false;
+    }
+}
+
+function matchesSegments(matchers, segments) {
+    if (!matchers.primary.some(matcher => Boolean(matcher && matcher(segments)))) return false;
+    return !matchers.secondary || matchesSecondary(matchers.secondary, matchers.logic, segments);
+}
+
+function matchesLookback(matchers, priorHistory, depth) {
+    if (!priorHistory.length || depth <= 0 || depth >= priorHistory.length) return false;
+    if (!matchers.secondary) {
+        const older = priorHistory.slice(depth);
+        return matchers.primary.some(matcher => Boolean(matcher && matcher(older)));
+    }
+    for (let start = 1; start < priorHistory.length; start++) {
+        if (matchesSegments(matchers, priorHistory.slice(start, start + depth))) return true;
+    }
+    return false;
+}
+
+function partitionActivatedEntries(activatedList, inlinePlan, coreChatLength) {
+    const ordered = activatedList
+        .map((entry, index) => ({ entry, index }))
+        .sort((a, b) => (a.entry.order ?? 100) - (b.entry.order ?? 100) || (b.index - a.index));
+
+    const beforeEntries = [], afterEntries = [], ANTopEntries = [], ANBottomEntries = [], inlineEntries = [];
+    const depthBuckets = new Map();
+    const canRouteInline = Number.isInteger(inlinePlan.depth) && inlinePlan.depth > 0 && inlinePlan.depth < coreChatLength;
+
+    for (const { entry } of ordered) {
+        const content = entry.content || '';
+        if (!content) continue;
+        switch (entry.position ?? WI_POSITION.before) {
+            case WI_POSITION.before:
+                (canRouteInline && inlinePlan.selected.has(entry) ? inlineEntries : beforeEntries).push(content);
+                break;
+            case WI_POSITION.after: afterEntries.push(content); break;
+            case WI_POSITION.ANTop: ANTopEntries.push(content); break;
+            case WI_POSITION.ANBottom: ANBottomEntries.push(content); break;
+            case WI_POSITION.atDepth: {
+                const depth = entry.depth ?? DEFAULT_CARD_DEPTH;
+                const role = entry.role ?? 0;
+                const bucketKey = `${depth}:${role}`;
+                if (!depthBuckets.has(bucketKey)) depthBuckets.set(bucketKey, { depth, role, entries: [] });
+                depthBuckets.get(bucketKey).entries.push(content);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    return {
+        worldInfoBefore: beforeEntries.join('\n'),
+        worldInfoAfter: afterEntries.join('\n'),
+        ANTopEntries, ANBottomEntries,
+        WIDepthEntries: [...depthBuckets.values()],
+        inlineLore: { entries: inlineEntries, depth: inlinePlan.depth, heading: inlinePlan.heading },
     };
 }
 
 /**
- * Runs a full World Info / Story Card scan matching Depart's Story Card scan rules.
- *
- * @param {object} opts
- * @param {object[]} opts.chat Full chat messages array (oldest -> newest)
- * @param {object[]} opts.coreChat Non-system messages in active prompt window (oldest -> newest)
- * @param {number} opts.historyLength Total non-system messages in story (before steady-window splice)
- * @param {string} [opts.generationType='normal'] 'normal' | 'continue' | 'swipe' | 'regenerate' | 'quiet' | 'impersonate'
- * @param {number} opts.maxContext Context budget used for WI (excludes Gemma's +4096 buffer)
- * @param {object} [opts.books] `{ chatBook, extraBooks: [], characterBooks: [], loadBook: (name) => bookJson }`
- * @param {boolean} [opts.isolate=false] True for self-contained stories / isolated Tries
- * @param {object} [opts.wiSettings] `{ depth, budgetPercent, budgetCap, caseSensitive, matchWholeWords, recursive, maxRecursionSteps, includeNames }`
- * @param {object} [opts.macros] `{ user, char }`
- * @param {string[]} [opts.scanInjects] Extra extension prompt strings marked `scan: true` (e.g. Author's Note if allowWIScan)
- * @param {object} [opts.globalScanData] `{ characterDescription, characterPersonality, characterDepthPrompt, scenario, creatorNotes }`
- * @param {(text: string) => Promise<number>} opts.countTokens Async token counter
- * @param {boolean} [opts.steadyWindow=true]
- * @param {boolean} [opts.stableCards=true]
- * @param {boolean} [opts.isGemma4=false]
- * @param {object|null} [opts.previousCardPosition=null]
- * @param {number} [opts.storyGeneration=0]
- * @param {boolean} [opts.allowInlineLore=true]
+ * Scans story-local, attached, and character lorebooks against the active chat window,
+ * applies token budgeting and optional multi-pass recursion, enriches continuity notes,
+ * and partitions activated Story Cards into prompt injection buckets.
  */
 export async function scanStoryCards({
-    chat = [],
-    coreChat = [],
-    historyLength = coreChat.length,
-    generationType = 'normal',
-    maxContext = 20480,
-    books = {},
-    isolate = false,
-    wiSettings = {},
-    macros = { user: 'User', char: 'Narrator' },
-    scanInjects = [],
-    globalScanData = {},
-    countTokens,
-    steadyWindow = true,
-    stableCards = true,
-    isGemma4 = false,
-    inlineLore = undefined,
-    previousCardPosition = null,
-    storyGeneration = 0,
-    allowInlineLore = true,
-}) {
+    chat = [], coreChat = [], historyLength = coreChat.length, generationType = 'normal', maxContext = 20480,
+    books = {}, isolate = false, wiSettings = {}, macros = { user: 'User', char: 'Narrator' },
+    scanInjects = [], globalScanData = {},
+    countTokens = text => Math.ceil(String(text || '').length / 4),
+    steadyWindow = true, stableCards = true, isGemma4 = false, inlineLore = undefined,
+    previousCardPosition = null, storyGeneration = 0, allowInlineLore = true,
+} = {}) {
+    const cfg = wiSettings || {};
     const defaults = {
-        depth: wiSettings.depth ?? 2,
-        budgetPercent: wiSettings.budgetPercent ?? 25,
-        budgetCap: wiSettings.budgetCap ?? 0,
-        caseSensitive: wiSettings.caseSensitive ?? false,
-        matchWholeWords: wiSettings.matchWholeWords ?? true,
-        recursive: wiSettings.recursive ?? false,
-        maxRecursionSteps: wiSettings.maxRecursionSteps ?? 0,
-        includeNames: wiSettings.includeNames ?? false,
+        depth: cfg.depth ?? 2, budgetPercent: cfg.budgetPercent ?? 25, budgetCap: cfg.budgetCap ?? 0,
+        caseSensitive: cfg.caseSensitive ?? false, matchWholeWords: cfg.matchWholeWords ?? true,
+        recursive: cfg.recursive ?? false, maxRecursionSteps: cfg.maxRecursionSteps ?? 0,
+        includeNames: cfg.includeNames ?? false,
     };
-
-    const stats = { budget: 0, direct: 0, recursive: 0, sticky: 0, constant: 0, skipped: 0, notes: 0 };
-    const loadBook = books.loadBook || (() => null);
-    const chatBookName = books.chatBook || '';
-    const extraBookNames = (books.extraBooks || []).filter(Boolean);
-    const charBookNames = isolate ? [] : (books.characterBooks || []).filter(Boolean);
-
-    // Load books with deterministic deduplication precedence: story book -> attached extraBooks -> shared characterBooks.
-    const seenBooks = new Set();
-    const loadUnique = async (name) => {
-        if (!name || seenBooks.has(name)) return [];
-        seenBooks.add(name);
-        return flattenBook(name, await loadBook(name));
-    };
-    const chatLore = await loadUnique(chatBookName);
-    const attachedLore = [];
-    for (const name of [...extraBookNames, ...charBookNames]) {
-        attachedLore.push(...(await loadUnique(name)));
-    }
-
-    // Depart prepareStoryCards: capture depart_context notes and transform via narratorCard().
-    const cardNotes = new Map();
-    for (const list of [chatLore, attachedLore]) {
-        for (let i = 0; i < list.length; i++) {
-            const entry = list[i];
-            if (!entry) continue;
-            if (!entry.disable && entry.depart_context) cardNotes.set(cardKey(entry), String(entry.depart_context));
-            list[i] = narratorCard(entry);
-        }
-    }
-
-    const sortedEntries = [...chatLore.sort(sortOrderDesc), ...attachedLore.sort(sortOrderDesc)];
-
+    const safeMacros = macros || { user: 'User', char: 'Narrator' };
     let budget = Math.round(defaults.budgetPercent * maxContext / 100) || 1;
     if (defaults.budgetCap > 0 && budget > defaults.budgetCap) budget = defaults.budgetCap;
-    stats.budget = budget;
 
-    const emptyResult = {
-        worldInfoBefore: '',
-        worldInfoAfter: '',
-        ANTopEntries: [],
-        ANBottomEntries: [],
-        WIDepthEntries: [],
-        inlineLore: { entries: [], depth: 0, heading: '' },
-        cardPosition: previousCardPosition,
-        activatedEntries: [],
-        stats,
-    };
-    if (!sortedEntries.length) return emptyResult;
-
-    // Build reverse depth buffer matching WorldInfoBuffer (newest first, trimmed).
-    const chatForWI = coreChat.map(x => defaults.includeNames ? `${x.name}: ${x.mes}` : String(x.mes ?? '')).reverse();
-    const depthBuffer = [];
-    for (let d = 0; d < Math.min(MAX_SCAN_DEPTH, chatForWI.length); d++) {
-        if (chatForWI[d]) depthBuffer[d] = chatForWI[d].trim();
+    const stats = { budget, direct: 0, recursive: 0, sticky: 0, constant: 0, skipped: 0, notes: 0 };
+    const { chatBookName, candidates, cardNotes } = await prepareCandidateCards(books, isolate);
+    if (!candidates.length) {
+        return {
+            worldInfoBefore: '', worldInfoAfter: '', ANTopEntries: [], ANBottomEntries: [], WIDepthEntries: [],
+            inlineLore: { entries: [], depth: 0, heading: '' },
+            cardPosition: previousCardPosition, activatedEntries: [], stats,
+        };
     }
 
-    const priorHistory = (steadyWindow && !['quiet', 'impersonate'].includes(generationType))
-        ? recentCardHistory(chat, generationType)
-        : null;
-    const earlierCache = new Map();
-    const recurseBuffer = [];
-    const injectBuffer = scanInjects.filter(Boolean);
+    const baseMessages = buildBaseMessages(coreChat, defaults.includeNames);
+    const baseInjects = Array.isArray(scanInjects) ? scanInjects.filter(s => typeof s === 'string' && s.length > 0) : [];
+    const triggerType = ['normal', 'continue', 'regenerate', 'impersonate', 'swipe', 'quiet'].includes(generationType) ? generationType : 'normal';
+    const priorHistory = steadyWindow && generationType !== 'quiet' && generationType !== 'impersonate'
+        ? recentCardHistory(chat, generationType) : [];
 
-    function getBufferText(entry) {
-        let depth = entry.scanDepth ?? defaults.depth;
-        if (depth <= 0) return '';
-        if (depth > MAX_SCAN_DEPTH) depth = MAX_SCAN_DEPTH;
-        const MATCHER = '\x01';
-        const JOINER = '\n' + MATCHER;
-        let result = MATCHER + depthBuffer.slice(0, depth).join(JOINER);
-        if (entry.matchCharacterDescription && globalScanData.characterDescription) result += JOINER + globalScanData.characterDescription;
-        if (entry.matchCharacterPersonality && globalScanData.characterPersonality) result += JOINER + globalScanData.characterPersonality;
-        if (entry.matchCharacterDepthPrompt && globalScanData.characterDepthPrompt) result += JOINER + globalScanData.characterDepthPrompt;
-        if (entry.matchScenario && globalScanData.scenario) result += JOINER + globalScanData.scenario;
-        if (entry.matchCreatorNotes && globalScanData.creatorNotes) result += JOINER + globalScanData.creatorNotes;
-        if (injectBuffer.length) result += JOINER + injectBuffer.join(JOINER);
-        if (recurseBuffer.length) result += JOINER + recurseBuffer.join(JOINER);
-        return result;
-    }
+    const matcherCache = new WeakMap();
+    const getMatchers = (entry) => matcherCache.get(entry)
+        ?? matcherCache.set(entry, buildEntryMatchers(entry, defaults, safeMacros)).get(entry);
 
-    let scanState = SCAN_STATE.INITIAL;
-    let loopCount = 0;
-    let tokenBudgetOverflowed = false;
-    let budgetedText = '';
-    const allActivatedEntries = new Map();
-    const sortedIndex = new Map(sortedEntries.map((e, i) => [e, i]));
+    const activated = new Map(), budgetedTexts = [], recursiveTexts = [];
+    const budgetCheckThreshold = Math.floor(budget * 0.98);
+    let estimatedTokens = 0, overflowed = false, skippedCount = 0;
 
-    while (scanState) {
-        if (defaults.maxRecursionSteps && defaults.maxRecursionSteps <= loopCount) break;
-        loopCount++;
+    for (let pass = 0; ; pass++) {
+        if (defaults.maxRecursionSteps > 0 && pass >= defaults.maxRecursionSteps) break;
+        const passCandidates = [];
 
-        let nextScanState = SCAN_STATE.NONE;
-        const activatedNow = new Set();
-        const stickyHits = new Set();
+        for (const entry of candidates) {
+            const id = cardKey(entry);
+            if (activated.has(id) || entry.disable === true) continue;
+            if (Array.isArray(entry.triggers) && entry.triggers.length > 0 && !entry.triggers.includes(triggerType)) continue;
+            if (pass > 0 && defaults.recursive && entry.excludeRecursion) continue;
 
-        for (const entry of sortedEntries) {
-            const idKey = cardKey(entry);
-            if (allActivatedEntries.has(idKey)) continue;
-            if (entry.disable === true) continue;
-            if (Array.isArray(entry.triggers) && entry.triggers.length > 0) {
-                const trigger = ['normal', 'continue', 'regenerate', 'impersonate', 'swipe', 'quiet'].includes(generationType) ? generationType : 'normal';
-                if (!entry.triggers.includes(trigger)) continue;
-            }
-            if (scanState === SCAN_STATE.RECURSION && defaults.recursive && entry.excludeRecursion) continue;
-
+            let reason = '';
             if (entry.constant) {
-                activatedNow.add(entry);
-                continue;
-            }
-
-            if (!Array.isArray(entry.key) || !entry.key.length) continue;
-
-            const textToScan = getBufferText(entry);
-            const primaryHit = entry.key.find(k => {
-                const sub = substituteMacros(k, macros).trim();
-                return sub && matchKey(textToScan, sub, entry, defaults);
-            });
-
-            const hasSecondary = !!(entry.selective && Array.isArray(entry.keysecondary) && entry.keysecondary.length);
-
-            const matchEarlier = () => {
-                if (scanState !== SCAN_STATE.INITIAL || !priorHistory?.length) return false;
-                const depth = entry.scanDepth ?? defaults.depth;
-                if (depth <= 0 || depth >= priorHistory.length) return false;
-                const keys = entry.key.map(k => substituteMacros(k, macros).trim()).filter(Boolean);
-                if (!keys.length) return false;
-                if (!hasSecondary) {
-                    if (!earlierCache.has(depth)) earlierCache.set(depth, priorHistory.slice(depth).join('\n\x01'));
-                    return keys.some(k => matchKey(earlierCache.get(depth), k, entry, defaults));
+                reason = 'constant';
+            } else if (Array.isArray(entry.key) && entry.key.length > 0) {
+                const depth = Math.min(entry.scanDepth ?? defaults.depth, MAX_SCAN_DEPTH);
+                if (depth > 0) {
+                    const segments = [...baseMessages.slice(0, depth), ...collectGlobalExtras(entry, globalScanData), ...baseInjects, ...recursiveTexts];
+                    const matchers = getMatchers(entry);
+                    if (matchesSegments(matchers, segments)) reason = pass === 0 ? 'direct' : 'recursive';
+                    else if (pass === 0 && matchesLookback(matchers, priorHistory, depth)) reason = 'sticky';
                 }
-                for (let i = 1; i < priorHistory.length; i++) {
-                    const win = priorHistory.slice(i, i + depth).join('\n\x01');
-                    if (keys.some(k => matchKey(win, k, entry, defaults)) && matchSecondary(win, entry, defaults, macros)) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            if (!primaryHit) {
-                if (matchEarlier()) {
-                    activatedNow.add(entry);
-                    stickyHits.add(entry);
-                }
-                continue;
             }
-
-            if (!hasSecondary) {
-                activatedNow.add(entry);
-                continue;
-            }
-
-            if (!matchSecondary(textToScan, entry, defaults, macros)) {
-                if (matchEarlier()) {
-                    activatedNow.add(entry);
-                    stickyHits.add(entry);
-                }
-                continue;
-            }
-
-            activatedNow.add(entry);
+            if (reason) passCandidates.push({ entry, id, reason });
         }
 
-        const newEntries = [...activatedNow].sort((a, b) => (sortedIndex.get(a) ?? -1) - (sortedIndex.get(b) ?? -1));
-        let newBudgetedContent = '';
-        const baseTokens = budgetedText ? await countTokens(budgetedText) : 0;
-        let runningNewTokens = 0;
-        const skipped = new Set();
-
-        for (const entry of newEntries) {
-            if (tokenBudgetOverflowed && !entry.ignoreBudget) {
-                if (skipped.size >= OVERFLOW_SKIP_LIMIT) {
-                    skipped.add(entry);
+        const passRecursiveTexts = [];
+        for (const { entry, id, reason } of passCandidates) {
+            entry.content = substituteMacros(entry.content || '', safeMacros);
+            if (entry.ignoreBudget !== true) {
+                if (overflowed && skippedCount >= OVERFLOW_SKIP_LIMIT) {
+                    stats.skipped++;
                     continue;
                 }
+                const cost = await countTokens(`${entry.content}\n`);
+                const tentative = estimatedTokens + cost;
+                if (tentative >= budgetCheckThreshold) {
+                    const exact = await countTokens(`${[...budgetedTexts, entry.content].join('\n')}\n`);
+                    if (exact >= budget) {
+                        overflowed = true;
+                        skippedCount++;
+                        stats.skipped++;
+                        continue;
+                    }
+                    estimatedTokens = exact;
+                } else {
+                    estimatedTokens = tentative;
+                }
+                budgetedTexts.push(entry.content);
             }
-
-            entry.content = substituteMacros(entry.content || '', macros);
-            let overBudget = false;
-            let pieceTokens = 0;
-            const prevLen = newBudgetedContent.length;
-            if (!entry.ignoreBudget) {
-                const piece = `${entry.content}\n`;
-                pieceTokens = await countTokens(piece);
-                newBudgetedContent += piece;
-                const est = baseTokens + runningNewTokens + pieceTokens;
-                // Only re-verify exact concatenated count when near the budget threshold (eliminates O(N^2) tokenization!)
-                overBudget = est >= Math.floor(budget * 0.98)
-                    ? (baseTokens + await countTokens(newBudgetedContent) >= budget)
-                    : false;
-            }
-            if (overBudget) {
-                tokenBudgetOverflowed = true;
-                skipped.add(entry);
-                newBudgetedContent = newBudgetedContent.slice(0, prevLen);
-                continue;
-            }
-            runningNewTokens += pieceTokens;
-
-            const reason = entry.constant ? 'constant' : stickyHits.has(entry) ? 'sticky'
-                : scanState === SCAN_STATE.RECURSION ? 'recursive' : 'direct';
+            activated.set(id, entry);
             stats[reason]++;
-            allActivatedEntries.set(cardKey(entry), entry);
+            if (!entry.preventRecursion && entry.content) passRecursiveTexts.push(entry.content);
         }
 
-        if (newBudgetedContent) budgetedText += newBudgetedContent;
-        stats.skipped += skipped.size;
-        const successfulNew = newEntries.filter(e => !skipped.has(e));
-        const forRecursion = successfulNew.filter(e => !e.preventRecursion);
-
-        if (defaults.recursive && !tokenBudgetOverflowed && forRecursion.length) {
-            nextScanState = SCAN_STATE.RECURSION;
-        }
-
-        scanState = nextScanState;
-        if (scanState) {
-            const text = forRecursion.map(x => x.content).join('\n');
-            if (text) recurseBuffer.push(text);
-        }
+        if (defaults.recursive && !overflowed && passRecursiveTexts.length > 0) recursiveTexts.push(...passRecursiveTexts);
+        else break;
     }
 
-    // Dynamic Continuity Notes enrichment (matches index.js includeCardNotes()).
-    const activatedList = [...allActivatedEntries.values()];
+    const activatedList = [...activated.values()];
     const coreContents = new Map(activatedList.map(entry => [entry, entry.content || '']));
-    const matchedNotes = new Map();
-    for (const entry of activatedList) {
-        const text = cardNotes.get(cardKey(entry));
-        if (text) matchedNotes.set(entry, text);
-    }
-    if (matchedNotes.size) {
+    const matchedNotes = new Map(activatedList.flatMap(e => (cardNotes.has(cardKey(e)) ? [[e, cardNotes.get(cardKey(e))]] : [])));
+
+    if (matchedNotes.size > 0) {
         const end = generationType === 'swipe' ? chat.length - 1 : chat.length;
-        const scene = chat.slice(Math.max(0, end - 6), end)
-            .filter(m => m && !m.is_system)
-            .map(m => m.mes)
-            .join('\n');
+        const scene = chat.slice(Math.max(0, end - 6), Math.max(0, end))
+            .filter(m => m && !m.is_system).map(m => m.mes).join('\n');
         const noteCost = await enrichActiveCards({
-            entries: activatedList,
-            notes: matchedNotes,
-            scene,
-            budget,
-            count: countTokens,
-            current: () => true,
+            entries: activatedList, notes: matchedNotes, scene, budget, count: countTokens, current: () => true,
         });
         if (Number.isSafeInteger(noteCost)) stats.notes = noteCost;
     }
 
-    // Gemma 4 inlineLore placement override.
     const inlinePlan = allowInlineLore
         ? computeInlineLore({
-            activatedEntries: activatedList,
-            coreContents,
-            historyLength,
-            messageCount: coreChat.length,
-            chatBook: chatBookName,
-            previousCardPosition,
-            storyGeneration,
-            isGemma4,
-            inlineLore,
-            steadyWindow,
-            stableCards,
+            activatedEntries: activatedList, coreContents, historyLength, messageCount: coreChat.length,
+            chatBook: chatBookName, previousCardPosition, storyGeneration, isGemma4,
+            inlineLore, steadyWindow, stableCards,
         })
         : { selected: new Set(), depth: 0, heading: '', cardPosition: previousCardPosition };
 
-    // Build prompt buckets matching world-info.js:5386-5458 (sort desc by order, unshift -> ascending order in output).
-    const WIBeforeEntries = [];
-    const WIAfterEntries = [];
-    const ANTopEntries = [];
-    const ANBottomEntries = [];
-    const WIDepthEntries = [];
-    const inlineEntries = [];
-
-    activatedList.slice().sort(sortOrderDesc).forEach(entry => {
-        const content = entry.content || '';
-        if (!content) return;
-        const pos = entry.position ?? WI_POSITION.before;
-        switch (pos) {
-            case WI_POSITION.before:
-                if (inlinePlan.selected.has(entry) && Number.isInteger(inlinePlan.depth) && inlinePlan.depth > 0 && inlinePlan.depth < coreChat.length) {
-                    inlineEntries.unshift(content);
-                } else {
-                    WIBeforeEntries.unshift(content);
-                }
-                break;
-            case WI_POSITION.after:
-                WIAfterEntries.unshift(content);
-                break;
-            case WI_POSITION.ANTop:
-                ANTopEntries.unshift(content);
-                break;
-            case WI_POSITION.ANBottom:
-                ANBottomEntries.unshift(content);
-                break;
-            case WI_POSITION.atDepth: {
-                const depth = entry.depth ?? DEFAULT_WI_DEPTH;
-                const role = entry.role ?? 0;
-                const idx = WIDepthEntries.findIndex(e => e.depth === depth && e.role === role);
-                if (idx !== -1) WIDepthEntries[idx].entries.unshift(content);
-                else WIDepthEntries.push({ depth, entries: [content], role });
-                break;
-            }
-            default:
-                break;
-        }
-    });
-
-    return {
-        worldInfoBefore: WIBeforeEntries.length ? WIBeforeEntries.join('\n') : '',
-        worldInfoAfter: WIAfterEntries.length ? WIAfterEntries.join('\n') : '',
-        ANTopEntries,
-        ANBottomEntries,
-        WIDepthEntries,
-        inlineLore: { entries: inlineEntries, depth: inlinePlan.depth, heading: inlinePlan.heading },
-        cardPosition: inlinePlan.cardPosition,
-        activatedEntries: activatedList,
-        stats,
-    };
+    const partitioned = partitionActivatedEntries(activatedList, inlinePlan, coreChat.length);
+    return { ...partitioned, cardPosition: inlinePlan.cardPosition, activatedEntries: activatedList, stats };
 }

@@ -57,8 +57,7 @@ function isObservation(text) {
 
 export function sceneForTurn(messages, type, { beforeSend = false, submitted = '', steer = '', exchange = '' } = {}) {
     const retry = type === 'swipe' || type === 'regenerate';
-    // The host retains a swipe, but removes a regenerated answer after
-    // GENERATION_AFTER_COMMANDS and before the steady-window interceptor.
+    // On swipe (or pre-send regenerate), exclude the trailing narration passage being replaced.
     let end = messages.length;
     if ((type === 'swipe' || (type === 'regenerate' && beforeSend)) && classifyMessage(messages[end - 1]) === 'narration') end--;
     while (end && messages[end - 1]?.is_system) end--;
