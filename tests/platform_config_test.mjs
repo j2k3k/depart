@@ -1568,7 +1568,12 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
 
     const midWin = recommendModelsForMemory(24, { backend: 'koboldcpp', platform: 'win32', arch: 'x64' });
     assert.equal(midWin.tier, 'mid');
-    assert.equal(midWin.primary?.label, 'Qwen4-35B-A3B');
+    assert.equal(midWin.primary?.label, 'Qwen3-14B');
+    assert.equal(midWin.models.find(m => m.id === 'qwen4-35b-a3b')?.fits, false, 'a 35 GB file does not fit in 24 GB');
+    for (const gb of [32, 48, 128]) {
+        const rec = recommendModelsForMemory(gb, { backend: 'koboldcpp', platform: 'win32', arch: 'x64' });
+        assert.equal(rec.primary?.label, 'Glistening-Gem-31B-v2.2', `${gb} GB keeps the primary pick`);
+    }
     assert.equal(midWin.addons.painting[0]?.provider, 'sd-webui');
     assert.equal(midWin.addons.painting[0]?.recommended, true);
     assert.equal(midWin.addons.tts[0]?.backend, 'openai-tts');

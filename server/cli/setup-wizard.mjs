@@ -85,7 +85,7 @@ function printModelRecommendations(rec, presetId) {
         console.log(`  - ${m.label} (${m.quant}, ~${m.sizeGB} GB, ${m.badge})${tag}`);
     }
     if (rec.tier === 'compact') {
-        console.log('  (Systems with 24–32 GB+ RAM can also run Glistening-Gem-31B-v2.2, Qwen3.6-27B, or Qwen4-35B-A3B.)');
+        console.log('  (Systems with 32 GB+ RAM can also run Glistening-Gem-31B-v2.2 or Qwen3.6-27B, and 48 GB+ can run Qwen4-35B-A3B.)');
     }
 }
 

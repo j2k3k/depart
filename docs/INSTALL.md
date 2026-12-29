@@ -59,8 +59,8 @@ Pick a model by how much memory your computer has: unified memory on Apple Silic
 |---|---|---|---|
 | **32 GB+** | **Glistening-Gem-31B-v2.2** | `Q4_K_M` ≈ 18 GB | Gemma 4 31B fine-tune, the live-verified **primary pick** |
 | **32 GB+** | **Qwen3.6-27B** | `Q4_K_M` ≈ 16 GB / `Q6_K_XL` ≈ 24 GB | Live-verified; balanced prose and sharp dialogue |
-| **24–31 GB** | **Qwen4-35B-A3B** | `Q4_K_M` ≈ 21 GB | Live-verified MoE; fast generation with a native Depart profile |
-| 8–16 GB *(lighter)* | **Qwen3-14B** | `Q4_K_M` ≈ 9 GB | For 16 GB machines · Ollama `qwen3:14b` |
+| **48 GB+** | **Qwen4-35B-A3B** | `UD-Q4_K_M` ≈ 35 GB | Live-verified MoE; fast generation with a native Depart profile |
+| 16–31 GB *(lighter)* | **Qwen3-14B** | `Q4_K_M` ≈ 9 GB | For 16–31 GB machines · Ollama `qwen3:14b` |
 | 8–16 GB *(lighter)* | **Qwen3-8B** | `Q4_K_M` ≈ 5 GB | For 8–16 GB machines · Ollama `qwen3:8b` |
 | 8–16 GB *(lighter)* | **Llama-3.1-8B** | ≈ 5 GB | Widely available · Ollama `llama3.1:8b` |
 

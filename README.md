@@ -163,8 +163,8 @@ flowchart LR
 |---|---|---|---|
 | **32 GB+** | **Glistening-Gem-31B-v2.2** | `Q4_K_M`, ~18 GB | Gemma 4 31B fine-tune; live-verified **primary pick** (one-click download in installer) |
 | **32 GB+** | **Qwen3.6-27B** | `Q4_K_M`, ~16 GB | Live-verified; balanced prose and sharp dialogue |
-| **24-31 GB** | **Qwen4-35B-A3B** | `Q4_K_M`, ~21 GB | Live-verified fast MoE with native Depart support |
-| **16 GB** | **Qwen3-14B** | `Q4_K_M`, ~9 GB | Lighter tier / Ollama `qwen3:14b` |
+| **48 GB+** | **Qwen4-35B-A3B** | `UD-Q4_K_M`, ~35 GB | Live-verified fast MoE with native Depart support |
+| **16-31 GB** | **Qwen3-14B** | `Q4_K_M`, ~9 GB | Lighter tier / Ollama `qwen3:14b` |
 | **8-16 GB** | **Qwen3-8B** / **Llama-3.1-8B** | `Q4_K_M`, ~5 GB | Fast laptop quickstart / Ollama `qwen3:8b` or `llama3.1:8b` |
 
 ---

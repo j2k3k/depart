@@ -59,9 +59,9 @@ const STORY_MODELS = Object.freeze([
         id: 'qwen4-35b-a3b',
         label: 'Qwen4-35B-A3B',
         family: 'Qwen 4 MoE',
-        quant: 'Q4_K_M',
-        sizeGB: 21,
-        minMemoryGB: 24,
+        quant: 'UD-Q4_K_M',
+        sizeGB: 35,
+        minMemoryGB: 48,
         tier: 'verified',
         badge: 'Fast MoE',
         backends: Object.freeze(['koboldcpp', 'llama-server', 'lmstudio']),
@@ -194,14 +194,14 @@ function classifyMemory(mem) {
         return {
             tier: 'high',
             tierLabel: '32 GB+ (Full Story Tier)',
-            summary: 'Your system can comfortably run Depart\'s primary live-verified 27B–35B story models.',
+            summary: 'Your system can comfortably run Depart\'s primary live-verified 27B–31B story models.',
         };
     }
     if (mem >= 24) {
         return {
             tier: 'mid',
-            tierLabel: '24–31 GB (Fast MoE Tier)',
-            summary: 'Best fit is Qwen4-35B-A3B (fast MoE) or the lighter Qwen3-14B option.',
+            tierLabel: '24–31 GB (Lighter Tier)',
+            summary: 'Best fit is Qwen3-14B, with room to spare for a longer story window.',
         };
     }
     return {
@@ -240,10 +240,8 @@ export function recommendModelsForMemory(totalMemoryGB, { backend = 'koboldcpp',
     enriched.sort((a, b) => {
         if (a.supportsBackend !== b.supportsBackend) return a.supportsBackend ? -1 : 1;
         if (a.fits !== b.fits) return a.fits ? -1 : 1;
-        if (a.fits && b.fits) {
-            if (a.tier !== b.tier) return a.tier === 'verified' ? -1 : 1;
-            if (a.minMemoryGB !== b.minMemoryGB) return b.minMemoryGB - a.minMemoryGB;
-        }
+        if (a.fits && b.fits && a.tier !== b.tier) return a.tier === 'verified' ? -1 : 1;
+        // STORY_MODELS is listed in order of preference, so needing more memory never outranks the primary pick.
         return a._idx - b._idx;
     });
 
