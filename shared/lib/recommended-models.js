@@ -78,12 +78,12 @@ const STORY_MODELS = Object.freeze([
         sizeGB: 9,
         minMemoryGB: 16,
         tier: 'lighter',
-        badge: '16 GB Friendly',
+        badge: '16-31 GB Friendly',
         backends: Object.freeze(['koboldcpp', 'llama-server', 'lmstudio', 'ollama']),
         ollamaTag: 'qwen3:14b',
         hfRepo: 'unsloth/Qwen3-14B-GGUF',
         hfFile: 'Qwen3-14B-Q4_K_M.gguf',
-        summary: 'Lighter fallback option for 16 GB RAM/VRAM systems.',
+        summary: 'Lighter fallback option for 16-31 GB RAM/VRAM systems.',
     }),
     Object.freeze({
         id: 'qwen3-8b',
@@ -187,7 +187,7 @@ function classifyMemory(mem) {
         return {
             tier: 'unknown',
             tierLabel: 'Hardware Memory Unknown',
-            summary: 'Showing live-verified 32 GB+ story picks first alongside lighter 8–16 GB options.',
+            summary: 'Showing live-verified 32 GB+ story picks first alongside lighter 8-31 GB options.',
         };
     }
     if (mem >= 32) {

@@ -30,7 +30,7 @@ import { createPersistenceController } from '../web/js/persistence.js';
 import { createContinuityController } from '../web/js/continuity-ui.js';
 import { createExtrasController } from '../web/js/extras.js';
 import { readExpansion, parseMoves, sceneGuidance, sceneForTurn } from '../shared/lib/gameplay.js';
-import { findStoryNames, mentionSentences, recapText, parseMemoryOutput, forkMetadata, jumpPrefix } from '../shared/lib/memory.js';
+import { findStoryNames, mentionSentences, recapText, parseMemoryOutput, forkMetadata, jumpPrefix, MEMORY_REPLY_TOKENS } from '../shared/lib/memory.js';
 import { setFact, currentFacts, summaryAt, invalidateRange, readContinuity, writeManualSummary, refreshRecap } from '../shared/lib/continuity.js';
 import { readCardDraft } from '../shared/lib/cards.js';
 import { substituteMacros, scanStoryCards } from '../shared/story-cards.mjs';
@@ -1915,6 +1915,7 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
     assert.equal(completed, 1);
     assert.equal(helperPayloads.length, 1);
     assert.equal(helperPayloads[0].schema, 'continuity', 'catchUpMemories must forward schema: "continuity" for GBNF decoding');
+    assert.equal(helperPayloads[0].responseLength, MEMORY_REPLY_TOKENS, 'catchUpMemories must forward MEMORY_REPLY_TOKENS');
     assert.match(helperPayloads[0].prompt, /Return one JSON object only/, 'catchUpMemories must request JSON continuity format');
 
     // 3. bindViewport tracks #depDock height into --dep-dock-h so .dep-toasts clears #voicePlayer and open composer

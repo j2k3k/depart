@@ -84,7 +84,7 @@ function printModelRecommendations(rec, presetId) {
         const tag = presetId === 'ollama' && m.ollamaTag ? `  [ollama pull ${m.ollamaTag}]` : '';
         console.log(`  - ${m.label} (${m.quant}, ~${m.sizeGB} GB, ${m.badge})${tag}`);
     }
-    if (rec.tier === 'compact') {
+    if (rec.tier === 'compact' || rec.tier === 'mid') {
         console.log('  (Systems with 32 GB+ RAM can also run Glistening-Gem-31B-v2.2 or Qwen3.6-27B, and 48 GB+ can run Qwen4-35B-A3B.)');
     }
 }

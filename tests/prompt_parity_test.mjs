@@ -996,17 +996,21 @@ test('injectInChatPrompts: depth, role order, joining, Continue, lore and newest
     const joined = run([note('b', 1, 0, 'second '), note('a', 1, 0, '\n first', { dynamic: true })]);
     assert.deepEqual(joined.messages[2], { name: '', is_user: false, is_narrator: true, mes: 'first\nsecond ', is_dynamic: true });
 
-    assert.deepEqual(run([note('a', -1, 0, 'x'), note('b', 1.5, 0, 'x'), note('c', 1, 7, 'x'), note('d', 1, 0, '')]).indices, []);
+    assert.deepEqual(run([note('a', -1, 0, 'x'), note('b', 1.5, 0, 'x'), note('c', 1, 7, 'x'), note('d', 1, 0, ''), note('e', 1, 0, '   \n\t')]).indices, []);
+    assert.deepEqual(run([], { lore: { entries: ['L'], depth: -1, heading: 'H' } }).indices, [], 'negative inlineLore depth is ignored');
+    assert.deepEqual(run([], { lore: { entries: ['L'], depth: 1.5, heading: 'H' } }).indices, [], 'fractional inlineLore depth is ignored');
+    assert.deepEqual(run([], { lore: { entries: ['L', '', 'M'], depth: 0, heading: 'H' }, cont: true }).text, ['one', 'two', 'H\nL\nM', 'three'], 'Continue clamps depth-0 inlineLore before the last message and skips empty entries');
+    assert.deepEqual(mixed.messages[4], { name: 'Narrator', is_user: false, is_narrator: false, mes: 'A' });
     assert.deepEqual(run([note('a', 0, 0, 'S')], { cont: true, list: [] }).text, ['S']);
     assert.equal(chat.length, 3, 'the input chat is not modified');
 });
 
 test('Overused-phrase detection keeps real tics and ignores story nouns that only start like one', () => {
     const flagged = (line) => overusedPhrases([line, line, line]).map(x => x.text).join(' | ');
-    for (const word of ['human', 'humble', 'humid', 'grimoire', 'gazebo', 'gentleman', 'tightrope']) {
+    for (const word of ['human', 'humble', 'humid', 'grimoire', 'grime', 'grimy', 'gazebo', 'gentleman', 'tightrope']) {
         assert.equal(flagged(`The ${word}.`), '', word);
     }
-    for (const word of ['humming', 'trembling', 'softened', 'grimly', 'desperation', 'breathless', 'tightness', 'gentle', 'heavy', 'whispers', 'silence', 'piercing', 'frantically', 'grimaced', 'rigidity']) {
+    for (const word of ['humming', 'trembling', 'softened', 'grimly', 'grimmest', 'desperation', 'breathless', 'breathlessness', 'tightness', 'gentle', 'heavy', 'whispers', 'silence', 'piercing', 'frantically', 'grimaced', 'rigidity']) {
         assert.equal(flagged(`The ${word}.`), word, word);
     }
 });

@@ -55,8 +55,9 @@ const FRESH_TICS = ['trembl', 'shiver', 'whisper', 'palpabl', 'suffocat', 'hollo
 const freshFamily = (w) => w.replace(/(ingly|ing|edly|ed|ies|es|ly|s)$/, '').replace(/(.)\1$/, '$1');
 // The endings freshFamily leaves behind ("tremble", "soften", "grimness"). Without this check "hum" also
 // claims "human", and "grim" claims "grimoire".
-const TIC_ENDING = /^e?(?:|y|en|er|mer|est|nes|les|ion|ity|ing|al|ace?|tak)$/;
-const isTicFamily = (family) => FRESH_TICS.some(t => family.startsWith(t) && TIC_ENDING.test(family.slice(t.length)));
+const TIC_ENDING = /^e?(?:|y|en|er|mer|est|mest|nes|les|lessnes|ion|ity|ing|al|ace?|tak)$/;
+const isTicFamily = (family) => family !== 'grime' && family !== 'grimy'
+    && FRESH_TICS.some(t => family.startsWith(t) && TIC_ENDING.test(family.slice(t.length)));
 const freshNarration = (text) => String(text).replace(/"[^"]*"|“[^”]*”/g, ' ').toLowerCase();
 const freshWords = (text) => (freshNarration(text).match(/[a-z’']+/g) || []).map(w => w.replace(/’/g, "'"));
 

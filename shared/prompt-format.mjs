@@ -324,10 +324,10 @@ export function injectInChatPrompts(coreChat, injections, isContinue, inlineLore
     };
     const inserts = [];
 
-    if (inlineLore?.entries?.length) {
+    if (inlineLore?.entries?.length && Number.isInteger(inlineLore.depth) && inlineLore.depth >= 0) {
         const { heading, entries, depth } = inlineLore;
-        const mes = (heading ? [heading, ...entries] : entries).join('\n');
-        inserts.push({ depth, message: { ...speakers[ROLE.SYSTEM], mes } });
+        const mes = [heading, ...entries].filter(Boolean).join('\n');
+        if (mes) inserts.push({ depth, message: { ...speakers[ROLE.SYSTEM], mes } });
     }
 
     const notes = injections

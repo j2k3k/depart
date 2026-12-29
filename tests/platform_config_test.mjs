@@ -1573,6 +1573,7 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
     for (const gb of [32, 48, 128]) {
         const rec = recommendModelsForMemory(gb, { backend: 'koboldcpp', platform: 'win32', arch: 'x64' });
         assert.equal(rec.primary?.label, 'Glistening-Gem-31B-v2.2', `${gb} GB keeps the primary pick`);
+        assert.equal(rec.models.find(m => m.id === 'qwen4-35b-a3b')?.fits, gb >= 48, `qwen4-35b-a3b fits at ${gb} GB`);
     }
     assert.equal(midWin.addons.painting[0]?.provider, 'sd-webui');
     assert.equal(midWin.addons.painting[0]?.recommended, true);
