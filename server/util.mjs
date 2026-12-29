@@ -311,19 +311,32 @@ function makeCardTextChunk(keyword, obj) {
 }
 
 /**
+ * True iff `buf` starts with the 8-byte PNG signature.
+ */
+export function isPngBuffer(buf) {
+    return Buffer.isBuffer(buf) && buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG);
+}
+
+/**
+ * Reads all PNG `tEXt` chunks into a null-prototype map keyed by lowercase keyword.
+ */
+export function readPngTextChunks(pngBuffer) {
+    const chunks = parsePngChunks(pngBuffer);
+    const out = Object.create(null);
+    for (const chunk of chunks) {
+        const entry = parseTextKeyword(chunk);
+        if (!entry || !entry.keyword) continue;
+        out[entry.keyword] = entry.text;
+    }
+    return out;
+}
+
+/**
  * Reads a V3 (`ccv3`) or V2 (`chara`) character card JSON embedded in a PNG.
  */
 export function readPngCard(pngBuffer) {
-    const chunks = parsePngChunks(pngBuffer);
-    let ccv3 = null;
-    let chara = null;
-    for (const chunk of chunks) {
-        const entry = parseTextKeyword(chunk);
-        if (!entry) continue;
-        if (entry.keyword === 'ccv3') ccv3 = entry.text;
-        else if (entry.keyword === 'chara') chara = entry.text;
-    }
-    const raw = ccv3 || chara;
+    const texts = readPngTextChunks(pngBuffer);
+    const raw = texts.ccv3 || texts.chara;
     if (!raw) return null;
     const json = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
     const data = json.data || json;

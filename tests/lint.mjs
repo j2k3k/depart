@@ -71,7 +71,7 @@ function envGlobalsFor(relPath) {
         for (const g of SW_GLOBALS) out.add(g);
         return out;
     }
-    if (relPath === 'server/gate/client.js' || relPath.startsWith('server/gate/ui/') || relPath.startsWith('web/')) {
+    if (relPath === 'server/gate/client.js' || relPath.startsWith('server/gate/ui/') || relPath.startsWith('web/') || /^addons-src\/[^/]+\/ui\.js$/.test(relPath)) {
         for (const g of BROWSER_GLOBALS) out.add(g);
         return out;
     }
@@ -810,10 +810,14 @@ function checkDeadExports(files) {
         if (isProd && exps.length) exportsByRel.set(rel, exps);
     }
 
-    // Dynamic HTTP module entrypoints loaded via /__gate/client.js at runtime
+    // Dynamic HTTP / add-on module entrypoints loaded dynamically at runtime
     for (const name of ['startPage', 'gateStatus', 'lockScreen', 'registerOfflineWorker']) {
         recordImport(true, 'server/gate/client.js', name);
     }
+    for (const name of ['LIMITS', 'inspectUpload', 'buildCommitItem', 'convertStandaloneBook']) {
+        recordImport(true, 'addons-src/importers/index.mjs', name);
+    }
+    recordImport(true, 'addons-src/importers/ui.js', 'renderExternalPreviewView');
 
     for (const [rel, exps] of exportsByRel) {
         const used = importedByRel.get(rel);
@@ -917,6 +921,7 @@ const targets = [
     ...collectJs(path.join(ROOT, 'server')),
     ...collectJs(path.join(ROOT, 'shared')),
     ...collectJs(path.join(ROOT, 'web', 'js')),
+    ...collectJs(path.join(ROOT, 'addons-src')),
     ...collectJs(path.join(ROOT, 'tests')),
 ];
 

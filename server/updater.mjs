@@ -25,7 +25,7 @@ const TRUSTED_HOSTS = new Set(['api.github.com', 'github.com', 'codeload.github.
 const UPDATE_URL_POLICY = Object.freeze({ hosts: TRUSTED_HOSTS, label: 'update' });
 const CORE_REQUIRED_DIRS = ['bin', 'server', 'shared', 'web', 'scripts'];
 const PROTECTED_ROOT_NAMES = new Set([
-    'data', 'data.noindex', 'models', 'tts', '.depart-tts.noindex', 'backups',
+    'addons', 'data', 'data.noindex', 'models', 'tts', '.depart-tts.noindex', 'backups',
     'output', 'logs', 'dist', 'node_modules', '.git', '.runtime',
     'config.json', 'config.local.json', '.env', '.depart.pid.json', '.depart-install.json',
 ]);
@@ -99,7 +99,7 @@ export function assertTrustedUpdateUrl(rawUrl) {
     return assertTrustedHttpsUrl(rawUrl, UPDATE_URL_POLICY);
 }
 
-function assertRepoScopedUrl(rawUrl, owner, repo) {
+export function assertRepoScopedUrl(rawUrl, owner, repo) {
     const u = assertTrustedUpdateUrl(rawUrl);
     if (u.hostname.toLowerCase() === 'github.com') {
         const expectedPrefix = `/${owner}/${repo}/`.toLowerCase();
@@ -196,7 +196,7 @@ async function readBodyCapped(res, maxBytes) {
     return buf;
 }
 
-async function fetchTrusted(rawUrl, { fetchImpl = globalThis.fetch, headers = {}, maxBytes = 2 * 1024 * 1024, timeoutMs = 20_000, signal = null } = {}) {
+export async function fetchTrusted(rawUrl, { fetchImpl = globalThis.fetch, headers = {}, maxBytes = 2 * 1024 * 1024, timeoutMs = 20_000, signal = null } = {}) {
     if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
         throw new PublicUpdateError('Refusing update download while TLS verification is disabled (NODE_TLS_REJECT_UNAUTHORIZED=0).', 500);
     }
@@ -229,7 +229,7 @@ async function fetchTrusted(rawUrl, { fetchImpl = globalThis.fetch, headers = {}
     return { status: res.status, ok: true, headers: res.headers, buffer: buf };
 }
 
-async function fetchGitHubJson(url, opts) {
+export async function fetchGitHubJson(url, opts) {
     const res = await fetchTrusted(url, { ...opts, headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
     if (res.status === 404) return null;
     if (res.status === 403 && res.headers?.get?.('x-ratelimit-remaining') === '0') {

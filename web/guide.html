@@ -866,7 +866,7 @@
         <!-- ============================================================ -->
         <!-- CHAPTER 12: LIBRARY, NEW STORY, WORLD PACKS & IMPORTER       -->
         <!-- ============================================================ -->
-        <section id="library-packs" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="library" data-keywords="stories library fork tree search new story scenarios packs world rules voice archetypes subtypes traits vtl anchor narrator tone directors dramatic cues painter rules export import worldpack jsonl json png character card mood words trigger words add mood pose states regex custom expression slot redos">
+        <section id="library-packs" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="library" data-keywords="stories library fork tree search new story scenarios packs world rules voice archetypes subtypes traits vtl anchor narrator tone directors dramatic cues painter rules export import aidungeon ai dungeon novelai novel ai lorebook naidata koboldai kobold ai lite kaistory world_info story cards backup zip markdown scenario multiple choice placeholder worldpack jsonl json png character card mood words trigger words add mood pose states regex custom expression slot redos">
           <div class="dep-guide-chapter-head">
             <div>
               <span class="dep-guide-chapter-num">Chapter 12</span>
@@ -931,12 +931,36 @@
             </table>
           </div>
 
-          <h3>Native Importer (<code>Import</code>)</h3>
-          <ul>
-            <li><strong>Story transcripts (<code>.jsonl</code>):</strong> Imports Depart or SillyTavern-compatible JSONL chat logs into the selected character/narrator folder with automatic conflict-safe numbering so existing stories are never accidentally overwritten.</li>
-            <li><strong>Lorebooks (<code>.json</code>):</strong> Imports standard world-info JSON lorebooks as reusable <strong>Shared Lore Books</strong> you can attach to any story.</li>
-            <li><strong>Character cards (<code>.png</code>):</strong> Parses embedded V2 (<code>chara</code>) and V3 (<code>ccv3</code>) PNG character cards into playable character/narrator profiles under <code>characters/</code>.</li>
-          </ul>
+          <h3>Native Importer &amp; Optional External Importers Add-on (<code>Import</code>)</h3>
+          <p>Depart imports Depart/SillyTavern formats out of the box and keeps third-party platform parsers (AI Dungeon, NovelAI, KoboldAI / KoboldAI Lite) in an <strong>optional ~37 KB add-on</strong> downloaded on demand from GitHub Releases so the core install stays lean. Host admins can click <strong>Download Importers Add-on</strong> right inside <strong>Stories -&gt; Import</strong> (SHA-256 verified, zero restart needed), and click <strong>Update add-on</strong> or <strong>Remove add-on</strong> anytime. Installed add-ons survive Depart core updates in <code>addons/</code> and never write directly to disk — Depart core enforces all Try locks, conflict-safe naming, and atomic saves.</p>
+          <div class="dep-guide-table-wrap">
+            <table class="dep-guide-table is-3col">
+              <thead><tr><th>Source &amp; File Types</th><th>What Maps Where in Depart</th><th>Notes &amp; Safety</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><strong>Depart / SillyTavern</strong> (built-in)<br><code>.jsonl</code>, <code>.json</code>, <code>.png</code></td>
+                  <td><code>.jsonl</code> -&gt; Story transcript; World Info <code>.json</code> -&gt; Shared Lore Book; V2/V3 <code>.png</code> (<code>chara</code>/<code>ccv3</code>) -&gt; Character/Narrator profile.</td>
+                  <td>Never overwrites existing stories, books, or cards (auto-numbers duplicates). Disabled while inside a Try.</td>
+                </tr>
+                <tr>
+                  <td><strong>AI Dungeon</strong> (optional add-on)<br><code>.json</code>, <code>.zip</code>, <code>.md</code>, <code>.txt</code></td>
+                  <td>Adventures, Scenarios (with <code>${placeholders}</code> &amp; <strong>Multiple Choice</strong> branches), Story Cards / Legacy World Info, Plot Essentials, Author's Note, Story Summary, Export Text, and Export Backup <code>.zip</code> archives.</td>
+                  <td>Previewed before saving. Card <code>description</code> notes stay strictly hidden from AI; AI Instructions &amp; Memory Bank are opt-in under Advanced so Depart's Narrator Rules stay clean.</td>
+                </tr>
+                <tr>
+                  <td><strong>NovelAI</strong> (optional add-on)<br><code>.story</code>, <code>.scenario</code>, <code>.lorebook</code>, <code>naidata</code> <code>.png</code></td>
+                  <td>Editor V1 &amp; V2 stories (action/dialogue/instruction turns + chunked Storyteller prose), Scenarios (<code>placeholders[]</code>, <code>%{...}</code>, <code>${order#key[default]:desc}</code>), Memory -&gt; Plot Essentials, Author's Note, and Lorebooks (<code>/regex/</code> &amp; <code>A &amp; B</code> triggers).</td>
+                  <td>Disabled categories cascade cleanly to child cards (preserved with <code>disable: true</code> so nothing is lost). PNGs containing SillyTavern <code>chara</code>/<code>ccv3</code> redirect to Character Card import.</td>
+                </tr>
+                <tr>
+                  <td><strong>KoboldAI &amp; KoboldAI Lite</strong> (optional add-on)<br><code>.json</code>, <code>.kaistory</code>, <code>world_info</code></td>
+                  <td>Story, Adventure, Chat (including multi-speaker <code>||$||</code> group chats), and Instruct saves, United v2 <code>.kaistory</code> ZIPs, Lite scenarios, legacy sharefiles, and standalone <code>world_info</code> (with secondary/anti-key mapping &amp; <code>&lt;|&gt;</code> Author's Note expansion).</td>
+                  <td>Strips inline media/comment/<code>&lt;think&gt;</code> tags cleanly and preserves disabled World Info cards. In KoboldAI Lite, export individual stories via <strong>Save / Export Story (.json)</strong> rather than a compressed full browser backup.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="dep-muted dep-text-xs">When the Importers add-on is installed, the <strong>Import Story Cards</strong> card also auto-detects AI Dungeon Story Cards, NovelAI <code>.lorebook</code>, and KoboldAI standalone <code>world_info</code> alongside Depart/SillyTavern books.</p>
         </section>
 
         <!-- ============================================================ -->
@@ -1062,12 +1086,13 @@
               <tbody>
                 <tr><td><code>host</code>, <code>port</code>, <code>dataRoot</code>, <code>modelsDir</code>, <code>imageModelsDir</code>, <code>logFile</code></td><td>Core server bind (loopback only, default port <code>8000</code>), story/card data folder, <code>.gguf</code> models directory, image models directory, and detached log file path.</td></tr>
                 <tr><td><code>defaults.playerName</code></td><td>Default protagonist name pre-filled in new stories.</td></tr>
-                <tr><td><code>kcpp.*</code></td><td>Story AI engine config: <code>backend</code> (<code>koboldcpp</code> or <code>openai-compat</code>), <code>host</code>, <code>port</code> (default <code>5011</code>), <code>binary</code>, <code>defaultModel</code> / <code>model</code>, <code>protectTries</code> (KV privacy guard), <code>contextSize</code>, <code>gpuLayers</code>, <code>threads</code>, <code>batchSize</code>, <code>useMlock</code>, <code>minFreeGB</code>, <code>apiKey</code>.</td></tr>
+                <tr><td><code>kcpp.*</code></td><td>Story AI engine config: <code>backend</code> (<code>koboldcpp</code>, <code>openai-compat</code>, or <code>none</code> for Remote API Only), <code>host</code>, <code>port</code> (default <code>5011</code>), <code>binary</code>, <code>defaultModel</code> / <code>model</code>, <code>protectTries</code> (KV privacy guard), <code>contextSize</code>, <code>gpuLayers</code>, <code>threads</code>, <code>batchSize</code>, <code>useMlock</code>, <code>minFreeGB</code>, <code>apiKey</code>.</td></tr>
+                <tr><td><code>api.*</code></td><td>Optional Remote LLM API / Hybrid config (disabled by default): <code>enabled</code>, <code>provider</code>, <code>protocol</code> (<code>openai-chat</code> or <code>anthropic</code>), <code>baseUrl</code>, <code>apiKey</code> (host-only), <code>model</code>, <code>helperModel</code>, <code>maxContext</code>, <code>storyRoute</code>, <code>helperRoute</code>, <code>remoteTries</code> (<code>auto</code> / <code>allow</code> / <code>block</code>), <code>privateHosts</code> (config/env-only LAN allowlist).</td></tr>
                 <tr><td><code>tts.*</code></td><td>Read Aloud config: <code>backend</code> (<code>auto</code>, <code>mlx</code>, <code>openai-tts</code>, or <code>none</code>), <code>endpoint</code>, <code>model</code>, <code>defaultVoice</code>, <code>apiKey</code>, <code>voiceMap</code>, <code>root</code>, <code>python</code>, <code>presetsDir</code>, <code>storybookDir</code>, <code>accentsDir</code>, <code>appleModels</code> (<code>false</code> by default; optional macOS 26+ opt-in for Apple FoundationModels <code>voice-cast</code> / <code>voice-tone</code> helpers — when off, cross-platform local Story AI casting is used on every OS).</td></tr>
                 <tr><td><code>painter.*</code></td><td>Scene Painting config: <code>provider</code> (<code>auto</code>, <code>mflux</code>, <code>sd-webui</code>, <code>openai-images</code>, or <code>none</code>), <code>endpoint</code>, <code>apiKey</code>, <code>remoteModel</code>, <code>unloadLlm</code> (temporarily pauses KoboldCpp while painting on smaller GPUs), <code>python</code>, <code>model</code>, <code>imageModelsDir</code>, <code>minFreeGB</code>.</td></tr>
                 <tr><td><code>profiles.modelProfilesPath</code></td><td>Optional path to a custom model prompt/sampler profiles JSON file.</td></tr>
                 <tr><td><code>gate.*</code></td><td>Remote Gate config: <code>enabled</code>, <code>tailscaleServe</code>, <code>separateProcess</code>, <code>port</code> (default <code>8001</code>), <code>hosts</code> (allowed tailnet hostnames), <code>statePath</code>, <code>passwordMinLength</code>.</td></tr>
-                <tr><td><code>relay.*</code> &amp; <code>update.*</code></td><td><code>relay.kvBorrow</code>, <code>relay.tryIdleTtlMs</code>, <code>relay.tryReapIntervalMs</code>, <code>relay.disableTidy</code>; <code>update.autoCheck</code> (default <code>false</code>) and <code>update.repoUrl</code>.</td></tr>
+                <tr><td><code>relay.*</code> &amp; <code>update.*</code></td><td><code>relay.kvBorrow</code>, <code>relay.tryIdleTtlMs</code>, <code>relay.tryReapIntervalMs</code>, <code>relay.disableTidy</code>; <code>update.autoCheck</code> (default <code>false</code>) and <code>update.repoUrl</code> (official GitHub repository used for both in-app updates and optional add-on downloads).</td></tr>
               </tbody>
             </table>
           </div>

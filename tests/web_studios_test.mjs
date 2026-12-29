@@ -3617,3 +3617,5 @@ test('Guided + (Tweak) passage pictures: scene_tweak, prompt steering, Try/matur
     assert.equal(openedModals[2].mock.modeBtns.length, 0);
     assert.equal(openedModals[2].mock.rewriteEl, null, 'Mature slot must hide story AI rewrite toggle');
 });
+
+    // Verify Guided + Tweak test ends cleanly (External Importers add-on UI tested in tests/importers_addon_test.mjs)

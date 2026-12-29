@@ -526,10 +526,112 @@ export function createLibrary({
         refreshRuleSources();
     }
 
+    let extPending = null; // { payload, preview, uiMod }
+    let importersAddon = null; // { installed, version, formats, canManage }
+    let importersAddonLoading = false;
+    let importersAddonBusy = false;
+
+    async function refreshImportersAddonStatus() {
+        if (importersAddonLoading || typeof api.getImportersAddonStatus !== 'function') return;
+        importersAddonLoading = true;
+        try {
+            importersAddon = await api.getImportersAddonStatus();
+        } catch {
+            importersAddon = { installed: false, version: '', formats: [], canManage: false };
+        } finally {
+            importersAddonLoading = false;
+            if (store.state.ui.libraryOpen && store.state.ui.libraryView === 'import' && !extPending) {
+                mountedView = '';
+                render();
+            }
+        }
+    }
+
+    async function readExternalUploadPayload(file) {
+        const name = String(file?.name || 'upload.json');
+        let isBinary = /\.(?:zip|kaistory|png)$/i.test(name);
+        if (!isBinary && typeof file?.slice === 'function') {
+            try {
+                const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+                const isZipSig = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b
+                    && ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06));
+                const isPngSig = head.length >= 8 && head[0] === 137 && head[1] === 80 && head[2] === 78 && head[3] === 71
+                    && head[4] === 13 && head[5] === 10 && head[6] === 26 && head[7] === 10;
+                isBinary = isZipSig || isPngSig;
+            } catch { /* fallback to text */ }
+        }
+        if (isBinary) {
+            const buf = new Uint8Array(await file.arrayBuffer());
+            return { fileName: name, contentBase64: bytesToBase64(buf) };
+        }
+        return { fileName: name, text: await file.text() };
+    }
+
     function renderImportView() {
+        if (extPending?.preview && typeof extPending.uiMod?.renderExternalPreviewView === 'function') {
+            extPending.uiMod.renderExternalPreviewView({
+                bodyEl,
+                titleEl,
+                preview: extPending.preview,
+                characters: store.state.characters,
+                defaultPlayerName: store.activeSettings().userName || 'Traveler',
+                isTry: !!store.state.session.tryId,
+                toast,
+                html,
+                raw,
+                setHtml,
+                onBack: () => {
+                    extPending = null;
+                    mountedView = '';
+                    render();
+                },
+                onCommit: async ({ avatar_url, selections }) => {
+                    if (store.state.session.tryId || !extPending?.payload) return;
+                    const res = await api.commitExternalImport({
+                        ...extPending.payload,
+                        avatar_url,
+                        selections,
+                    });
+                    extPending = null;
+                    for (const b of res?.books || []) {
+                        if (b?.name && !store.state.availableBooks.includes(b.name)) {
+                            store.state.availableBooks = [...store.state.availableBooks, b.name].sort();
+                        }
+                    }
+                    const sCount = (res?.stories || []).length;
+                    const bCount = (res?.books || []).length;
+                    if (sCount === 1 && bCount === 0) {
+                        const st = res.stories[0];
+                        toast(`Imported "${st.title}" (${st.passages} passages${st.cards > 0 ? `, ${st.cards} cards` : ''})`, 'ok');
+                    } else if (bCount === 1 && sCount === 0) {
+                        const bk = res.books[0];
+                        toast(`Imported "${bk.name}" (${bk.entries} cards)`, 'ok');
+                    } else {
+                        const parts = [
+                            sCount ? `${sCount} stor${sCount === 1 ? 'y' : 'ies'}` : '',
+                            bCount ? `${bCount} card book${bCount === 1 ? '' : 's'}` : '',
+                        ].filter(Boolean).join(' and ');
+                        toast(`Imported ${parts || 'content'}`, 'ok');
+                    }
+                    store.state.ui.libraryView = 'list';
+                    mountedView = '';
+                    await refresh();
+                },
+            });
+            return;
+        }
+
+        if (!importersAddon && !importersAddonLoading) {
+            void refreshImportersAddonStatus();
+        }
+
         titleEl.textContent = 'Import into Depart';
         const isTry = !!store.state.session.tryId;
         const disabledAttr = isTry ? raw(' disabled') : '';
+        const addonDisabledAttr = (isTry || importersAddonBusy) ? raw(' disabled') : '';
+        const addonInstalled = Boolean(importersAddon?.installed);
+        const addonCanManage = Boolean(importersAddon?.canManage);
+        const addonVer = String(importersAddon?.version || '').trim();
         const charOptions = store.state.characters.length
             ? store.state.characters.map(c => html`<option value="${c.avatar}">${displayCharacterName(c.name || c.avatar)}</option>`)
             : html`<option value="Depart Narrator.png">Narrator</option>`;
@@ -537,16 +639,42 @@ export function createLibrary({
         setHtml(bodyEl, html`
             ${isTry && html`<div class="dep-card dep-card-try"><div class="dep-muted">Imports are disabled while an ephemeral Try is open. Keep or discard your Try first.</div></div>`}
             <div class="dep-card">
+                <div class="dep-card-row">
+                    <strong>Import from AI Dungeon, NovelAI, or KoboldAI${addonInstalled ? '' : ' (Optional Add-on)'}</strong>
+                    ${addonInstalled && addonVer && html`<span class="dep-muted dep-text-xs">v${addonVer}</span>`}
+                </div>
+                ${addonInstalled
+                    ? html`
+                        <div class="dep-muted">Imports AI Dungeon (.json, .zip, .md, .txt), NovelAI (.story, .scenario, .lorebook, naidata .png), and KoboldAI / KoboldAI Lite (.json, .kaistory, world_info) with a preview step before saving.</div>
+                        <input id="impExtFile" type="file" class="dep-input"${disabledAttr} />
+                        <div class="dep-row-wrap">
+                            <button id="btnDoImpExt" type="button" class="dep-btn dep-btn-primary dep-btn-sm"${addonDisabledAttr}>Inspect &amp; Import</button>
+                            ${addonCanManage && html`
+                                <button id="btnUpdateImpAddon" type="button" class="dep-chip"${addonDisabledAttr}>${importersAddonBusy ? 'Updating...' : 'Update add-on'}</button>
+                                <button id="btnRemoveImpAddon" type="button" class="dep-chip"${addonDisabledAttr}>Remove add-on</button>`}
+                        </div>`
+                    : html`
+                        <div class="dep-muted">
+                            ${importersAddonLoading && !importersAddon
+                                ? 'Checking installed add-ons...'
+                                : 'Not installed. Keeps Depart lightweight unless you are migrating stories, scenarios, or lorebooks from another platform. Downloads the official SHA-256-verified add-on (~30 KB) from GitHub with no restart required.'}
+                        </div>
+                        ${importersAddon && addonCanManage && html`
+                            <button id="btnInstallImpAddon" type="button" class="dep-btn dep-btn-primary dep-btn-sm"${addonDisabledAttr}>${importersAddonBusy ? 'Downloading...' : 'Download Importers Add-on'}</button>`}
+                        ${importersAddon && !addonCanManage && html`
+                            <div class="dep-muted dep-text-xs">Ask your host admin to download the optional Importers add-on.</div>`}`}
+            </div>
+            <div class="dep-card">
                 <strong>Import Story (.jsonl)</strong>
-                <div class="dep-muted">Imports an existing story directly to disk.</div>
+                <div class="dep-muted">Imports an existing Depart or SillyTavern JSONL story directly to disk.</div>
                 <select id="impStoryChar" class="dep-select"${disabledAttr}>${charOptions}</select>
                 <input id="impStoryFile" type="file" accept=".jsonl,application/json,text/plain" class="dep-input"${disabledAttr} />
                 <button id="btnDoImpStory" type="button" class="dep-btn dep-btn-primary dep-btn-sm"${disabledAttr}>Import story</button>
             </div>
             <div class="dep-card">
-                <strong>Import Story Cards (.json)</strong>
-                <div class="dep-muted">Imports a Story Cards book (including SillyTavern World Info JSON) into your worlds folder.</div>
-                <input id="impBookFile" type="file" accept=".json,application/json" class="dep-input"${disabledAttr} />
+                <strong>Import Story Cards (.json${addonInstalled ? ', .lorebook, world_info' : ''})</strong>
+                <div class="dep-muted">${addonInstalled ? 'Imports Depart, SillyTavern, AI Dungeon, NovelAI .lorebook, or KoboldAI World Info into your worlds folder.' : 'Imports a Depart or SillyTavern World Info Story Cards JSON file into your worlds folder.'}</div>
+                <input id="impBookFile" type="file" class="dep-input"${disabledAttr} />
                 <button id="btnDoImpBook" type="button" class="dep-btn dep-btn-primary dep-btn-sm"${disabledAttr}>Import Story Cards</button>
             </div>
             <div class="dep-card">
@@ -565,10 +693,14 @@ export function createLibrary({
         });
 
         let importBusy = false;
+        const btnImpExt = bodyEl.querySelector('#btnDoImpExt');
+        const btnInstallAddon = bodyEl.querySelector('#btnInstallImpAddon');
+        const btnUpdateAddon = bodyEl.querySelector('#btnUpdateImpAddon');
+        const btnRemoveAddon = bodyEl.querySelector('#btnRemoveImpAddon');
         const btnImpStory = bodyEl.querySelector('#btnDoImpStory');
         const btnImpBook = bodyEl.querySelector('#btnDoImpBook');
         const btnImpChar = bodyEl.querySelector('#btnDoImpChar');
-        const importBtns = [btnImpStory, btnImpBook, btnImpChar].filter(Boolean);
+        const importBtns = [btnImpExt, btnInstallAddon, btnUpdateAddon, btnRemoveAddon, btnImpStory, btnImpBook, btnImpChar].filter(Boolean);
 
         const runImport = async (fn) => {
             if (importBusy || store.state.session.tryId) return;
@@ -584,6 +716,70 @@ export function createLibrary({
                 }
             }
         };
+
+        const runInstallAddon = () => {
+            if (importersAddonBusy || store.state.session.tryId) return;
+            importersAddonBusy = true;
+            mountedView = '';
+            render();
+            void api.installImportersAddon()
+                .then((status) => {
+                    importersAddon = status;
+                    toast(`Importers add-on ready${status?.version ? ` (v${status.version})` : ''}`, 'ok');
+                })
+                .catch((err) => {
+                    toast(err?.message || 'Could not download Importers add-on', 'error');
+                })
+                .finally(() => {
+                    importersAddonBusy = false;
+                    mountedView = '';
+                    if (store.state.ui.libraryOpen && store.state.ui.libraryView === 'import') render();
+                });
+        };
+
+        btnInstallAddon?.addEventListener('click', runInstallAddon);
+        btnUpdateAddon?.addEventListener('click', runInstallAddon);
+        btnRemoveAddon?.addEventListener('click', () => {
+            if (importersAddonBusy || store.state.session.tryId) return;
+            importersAddonBusy = true;
+            mountedView = '';
+            render();
+            void api.removeImportersAddon()
+                .then((status) => {
+                    importersAddon = status;
+                    extPending = null;
+                    toast('Removed optional Importers add-on', 'ok');
+                })
+                .catch((err) => {
+                    toast(err?.message || 'Could not remove Importers add-on', 'error');
+                })
+                .finally(() => {
+                    importersAddonBusy = false;
+                    mountedView = '';
+                    if (store.state.ui.libraryOpen && store.state.ui.libraryView === 'import') render();
+                });
+        });
+
+        btnImpExt?.addEventListener('click', () => {
+            if (importBusy || store.state.session.tryId) return;
+            const file = bodyEl.querySelector('#impExtFile').files?.[0];
+            if (!file) return toast('Choose an AI Dungeon, NovelAI, or KoboldAI file first', 'error');
+            void runImport(async () => {
+                try {
+                    const payload = await readExternalUploadPayload(file);
+                    const uiUrl = `/api/addons/importers/ui.js?v=${encodeURIComponent(importersAddon?.version || String(Date.now()))}`;
+                    const [preview, uiMod] = await Promise.all([
+                        api.previewExternalImport(payload),
+                        import(uiUrl),
+                    ]);
+                    extPending = { payload, preview, uiMod };
+                    mountedView = '';
+                    render();
+                } catch (err) {
+                    toast(err?.message || 'Could not inspect import file', 'error');
+                }
+            });
+        });
 
         const bindFileImport = (btn, fileSel, missingMsg, onFile) => {
             btn.addEventListener('click', () => {
@@ -607,9 +803,9 @@ export function createLibrary({
             toast(`Imported ${res.file_name} (${res.count} passages)`, 'ok');
         });
 
-        bindFileImport(btnImpBook, '#impBookFile', 'Choose a .json Story Cards file first', async (file) => {
-            const data = JSON.parse(await file.text());
-            const res = await api.importBook({ name: file.name.replace(/\.json$/i, ''), data });
+        bindFileImport(btnImpBook, '#impBookFile', 'Choose a Story Cards or lorebook file first', async (file) => {
+            const rawText = await file.text();
+            const res = await api.importBook({ name: file.name.replace(/\.(?:json|lorebook)$/i, ''), data: rawText });
             if (res?.name && !store.state.availableBooks.includes(res.name)) {
                 store.state.availableBooks = [...store.state.availableBooks, res.name].sort();
             }
@@ -638,8 +834,9 @@ export function createLibrary({
             mountedView = 'new';
             renderNewView();
         } else if (view === 'import') {
-            if (mountedView === 'import' && bodyEl.querySelector('#impStoryFile')) return;
-            mountedView = 'import';
+            if (!extPending && mountedView === 'import' && bodyEl.querySelector('#impStoryFile')) return;
+            if (extPending && mountedView === 'import-ext' && bodyEl.querySelector('#btnExtCommit')) return;
+            mountedView = extPending ? 'import-ext' : 'import';
             renderImportView();
         } else {
             mountedView = 'list';
@@ -681,6 +878,9 @@ export function createLibrary({
     }
 
     function clearSession() {
+        extPending = null;
+        importersAddon = null;
+        importersAddonBusy = false;
         storiesCache = [];
         storiesLoadedOnce = false;
         loadingStories = false;
@@ -703,6 +903,7 @@ export function createLibrary({
     }
 
     function close() {
+        extPending = null;
         filterText = '';
         searchHits = null;
         clearTimeout(searchTimer);

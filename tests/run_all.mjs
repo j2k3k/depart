@@ -50,6 +50,8 @@ if (!e2eOnly) {
         'prompt_parity_test.mjs',
         'story_cards_test.mjs',
         'server_core_test.mjs',
+        'external_addons_test.mjs',
+        'importers_addon_test.mjs',
         'multi_account_auth_test.mjs',
         'server_world_rules_test.mjs',
         'server_voice_test.mjs',

@@ -250,13 +250,13 @@ done
 
 # 3. Remove Depart application files, dependencies, and bundled runtime
 echo "Removing Depart application files..."
-for d in bin docs examples scripts server shared tests web node_modules .runtime dist coverage output logs; do
+for d in addons bin docs examples scripts server shared tests web node_modules .runtime dist coverage output logs; do
   rm -rf -- "$APP_DIR/$d"
 done
 for f in package.json package-lock.json config.example.json README.md SECURITY.md LICENSE THIRD_PARTY_LICENSES.md .gitignore .depart.pid.json .depart-install.json Uninstall_Depart.bat Uninstall_Depart.command Uninstall_Depart.sh; do
   rm -f -- "$APP_DIR/$f"
 done
-for tmp_upd in "$APP_DIR"/.depart-update-tmp-*; do
+for tmp_upd in "$APP_DIR"/.depart-update-tmp-* "$APP_DIR"/.depart-addon-tmp-*; do
   if [ -e "$tmp_upd" ] || [ -L "$tmp_upd" ]; then rm -rf -- "$tmp_upd"; fi
 done
 

@@ -225,13 +225,21 @@ Then open **Story Tools -> AI -> Read aloud** and choose what to hear.
   - `"http://127.0.0.1:7860"` for Forge, Automatic1111, or SD.Next
   - `"painter": { "provider": "openai-images", "endpoint": "http://127.0.0.1:8080" }` for a local OpenAI Images API
 
-### World Packs (custom universes)
+### World Packs & Native Imports
 
 Build, import, or export `.worldpack.json` packs in **Story Tools -> Plot -> Character & Story Setup -> Edit rules & voices**. A pack bundles:
 
 - Voice Archetypes and narrator voices
 - Painter detail triggers
 - Starter Scenarios and Starter Story Cards
+
+You can also import existing content under **Stories -> Import**:
+- **Depart / SillyTavern (built-in):** `.jsonl` story transcripts, World Info `.json` lorebooks, and V2/V3 `.png` character cards.
+- **Optional External Importers Add-on (~30 KB, downloaded on demand from GitHub Releases):** Click **Download Importers Add-on** (host admin only, offline by default, SHA-256 verified, no restart required, removable anytime) to enable preview-first imports for:
+  - **AI Dungeon (`.json`, `.zip`, `.md`, `.txt`):** Story Cards, Legacy World Info, Adventures, Scenarios (`${placeholders}` & Multiple Choice branches), Export Text, and Export Backup `.zip` archives.
+  - **NovelAI (`.story`, `.scenario`, `.lorebook`, `naidata` `.png`):** Editor V1 & V2 stories, scenarios with placeholders, Memory & Author's Note, and Lorebooks (including disabled category cascading, `/regex/` triggers, and `A & B` keys).
+  - **KoboldAI & KoboldAI Lite (`.json`, `.kaistory`, `world_info`):** Story, Adventure, Chat (including multi-speaker `||$||` chats), and Instruct saves, United v2 `.kaistory` archives, Lite scenarios, legacy sharefiles, and standalone World Info. *(For KoboldAI Lite, export the individual story `.json` via Save / Export Story rather than a compressed full browser backup.)*
+All external imports preview before saving and never overwrite existing stories or books.
 
 ### Phone & Tablet Access (Tailscale + Depart Gate)
 
@@ -282,9 +290,9 @@ node bin/depart.mjs gate status                         # accounts, passkeys, an
 
 > **Tailscale Node Sharing & proxy safety:** To share Depart with someone on a separate Tailscale account, share your host machine via Tailscale Node Sharing and pass `--tailscale their@email`, or let their first sign-in pin automatically. Never put an untrusted reverse proxy in front of a `*.ts.net` Gate hostname. Gate trusts `Tailscale-User-Login` headers only when `gate.tailscaleServe` is enabled or the matched host ends in `.ts.net`.
 
-### In-App Updates (Offline by Default)
+### In-App Updates & Optional Add-Ons (Offline by Default)
 
-Depart makes **zero outbound network requests** on its own. To check for newer versions and read full patch notes before accepting an update, open **Story Tools -> AI -> Update Depart** (host admin only). If you'd like Depart to check GitHub automatically on boot / once a day, you can opt in with the **Check GitHub for updates automatically (daily)** toggle in the same panel (off by default; `update.autoCheck: false`). Updates refuse to run while an active Try or generation is in progress and never touch your stories, models, or `config.local.json`.
+Depart makes **zero outbound network requests** on its own. To check for newer versions and read full patch notes before accepting an update, open **Story Tools -> AI -> Update Depart** (host admin only). If you'd like Depart to check GitHub automatically on boot / once a day, you can opt in with the **Check GitHub for updates automatically (daily)** toggle in the same panel (off by default; `update.autoCheck: false`). Optional add-ons (such as **Stories -> Import -> Download Importers Add-on**) use the same admin-only, SHA-256-verified GitHub Releases path and live in `addons/` so core updates preserve them while never touching your stories, models, or `config.local.json`. Updates refuse to run while an active Try or generation is in progress.
 
 ### Encrypted Local Backups
 

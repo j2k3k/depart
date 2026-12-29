@@ -1,6 +1,6 @@
 /**
  * Stories (/api/chats/*), Characters (/api/characters/*), Settings (/api/settings/*),
- * Images (/api/images/delete), and Native Importer (/api/import/*).
+ * and Images (/api/images/upload, /api/images/delete).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -16,32 +16,14 @@ import {
     safeFileName, atomicWriteFileSync, readPngCard, writePngCard,
 } from '../util.mjs';
 import {
-    TRY_BOOK_RE, TRY_CHAT_RE, MEMORY_URL_RE,
+    TRY_CHAT_RE, MEMORY_URL_RE,
     assertSafeExistingPath, charFolder, storyFileName,
-    resolveChatPath, resolveBookPath, resolveCharPath,
+    resolveChatPath, resolveCharPath,
     readJsonlFile, serializeJsonl, containsTryMarker,
     isPlainObject, sendRouteError,
 } from '../story-files.mjs';
 import { TENANT_LIMITS, tenantContext } from '../relay/tenant.mjs';
 import { detectImageExtension } from '../relay/painter-http.mjs';
-
-const MAX_IMPORT_SUFFIX = 1000;
-
-function resolveUniqueImportTarget(baseName, resolveTarget, { overwrite = false, label = 'item' } = {}) {
-    let name = baseName;
-    let resolved = resolveTarget(name);
-    const fileOf = (r) => (typeof r === 'string' ? r : r.file);
-    if (!overwrite && fs.existsSync(fileOf(resolved))) {
-        for (let n = 2; fs.existsSync(fileOf(resolved)); n++) {
-            if (n > MAX_IMPORT_SUFFIX) {
-                throw Object.assign(new Error(`Too many duplicate ${label} names.`), { status: 409 });
-            }
-            name = `${baseName} (${n})`;
-            resolved = resolveTarget(name);
-        }
-    }
-    return { name, resolved };
-}
 
 function reqStoryRef(req) {
     const b = req.body || {};
@@ -646,114 +628,6 @@ export function registerChatsRoutes(router, {
             return res.json({ ok: true });
         } catch (err) {
             return sendRouteError(res, err, 'Could not delete image', 500);
-        }
-    });
-
-    /* -------------------------------------------------------------- */
-    /* Native Importer (/api/import/*)                                */
-    /* -------------------------------------------------------------- */
-    router.post('/import/story', (req, res) => {
-        try {
-            const dirs = req.user.directories;
-            const avatar = req.body?.avatar_url || 'Depart Narrator.png';
-            const rawText = String(req.body?.content || '');
-            if (!rawText.trim()) return res.status(400).json({ error: 'Empty story file' });
-            const parsed = [];
-            for (const line of rawText.split(/\r?\n/)) {
-                if (!line.trim()) continue;
-                const item = JSON.parse(line);
-                if (!isPlainObject(item)) {
-                    return res.status(400).json({ error: 'Each JSONL line must be a JSON object' });
-                }
-                parsed.push(item);
-            }
-            if (!parsed.length) return res.status(400).json({ error: 'No JSONL entries found' });
-            // Normalize external SillyTavern JSONL imports at the import boundary (`world_info` -> `book`).
-            const importMeta = parsed[0]?.chat_metadata;
-            if (importMeta && typeof importMeta === 'object' && typeof importMeta.world_info === 'string') {
-                if (!importMeta.book) importMeta.book = importMeta.world_info;
-                delete importMeta.world_info;
-            }
-
-            const baseName = storyFileName(req.body?.file_name || `Imported ${Date.now()}`);
-            const { name: targetName, resolved: filePath } = resolveUniqueImportTarget(
-                baseName,
-                n => resolveChatPath(dirs, avatar, n),
-                { overwrite: Boolean(req.body?.overwrite), label: 'story' },
-            );
-            const stamp = commitStoryLines(dirs, avatar, filePath, parsed, {
-                backup: false,
-                backfillParentIntegrity: true,
-            });
-            // Ensure the target character card exists so fresh installs immediately see the imported story in Library.
-            try {
-                const charName = charFolder(avatar) || 'Depart Narrator';
-                const { file: charPath } = resolveCharPath(dirs, `${charName}.png`);
-                if (!fs.existsSync(charPath)) {
-                    const png = writePngCard({ name: charName, description: 'Interactive fiction narrator.' });
-                    atomicWriteFileSync(charPath, png);
-                    charCardCache.delete(charPath);
-                }
-            } catch { /* non-fatal */ }
-            const userHandle = tenantContext(req).user;
-            publishEvent?.('story-saved', { action: 'import', ...(stamp && stamp !== 'missing' ? { stamp } : {}) }, { userHandle });
-            return res.json({ ok: true, file_name: `${targetName}.jsonl`, stamp, count: Math.max(0, parsed.length - 1) });
-        } catch (err) {
-            if (err instanceof StoryConflict) return res.status(409).json({ error: err.message });
-            return sendRouteError(res, err, 'Could not import story', 400);
-        }
-    });
-
-    router.post('/import/book', (req, res) => {
-        try {
-            const dirs = req.user.directories;
-            const rawData = typeof req.body?.data === 'string' ? JSON.parse(req.body.data) : req.body?.data;
-            if (!isPlainObject(rawData) || !isPlainObject(rawData.entries)) {
-                return res.status(400).json({ error: 'Invalid Story Cards JSON (expected { entries: { ... } })' });
-            }
-            if (containsTryMarker(rawData)) {
-                return res.status(409).json({ error: 'Refusing to import a book containing Try memory references.' });
-            }
-            const { safe: baseName } = resolveBookPath(dirs, req.body?.name || `Imported Book ${Date.now()}`);
-            if (TRY_BOOK_RE.test(baseName)) return res.status(409).json({ error: 'Invalid book name.' });
-            const { name: targetName, resolved: target } = resolveUniqueImportTarget(
-                baseName,
-                n => resolveBookPath(dirs, n),
-                { overwrite: Boolean(req.body?.overwrite), label: 'book' },
-            );
-            atomicWriteFileSync(target.file, JSON.stringify(rawData, null, 2));
-            storyCatalog.refreshBook(dirs, targetName);
-            const stamp = storyStamp(target.file);
-            const userHandle = tenantContext(req).user;
-            publishEvent?.('book-saved', { action: 'import', ...(stamp && stamp !== 'missing' ? { stamp } : {}) }, { userHandle });
-            return res.json({ ok: true, name: targetName, entries: Object.keys(rawData.entries).length, stamp });
-        } catch (err) {
-            return sendRouteError(res, err, 'Could not import Story Cards book', 400);
-        }
-    });
-
-    router.post('/import/character', (req, res) => {
-        try {
-            const dirs = req.user.directories;
-            const b64 = String(req.body?.pngBase64 || '').replace(/^data:image\/png;base64,/, '');
-            if (!b64) return res.status(400).json({ error: 'Missing pngBase64 payload' });
-            const buf = Buffer.from(b64, 'base64');
-            const card = readPngCard(buf);
-            if (!card || !card.name) return res.status(400).json({ error: 'PNG does not contain a valid V2/V3 character card' });
-            if (containsTryMarker(card)) {
-                return res.status(409).json({ error: 'Refusing to import a character card containing Try memory references.' });
-            }
-            const base = safeFileName(String(req.body?.file_name || card.name).replace(/\.png$/i, ''));
-            const { resolved: target } = resolveUniqueImportTarget(
-                base,
-                n => resolveCharPath(dirs, n),
-                { overwrite: Boolean(req.body?.overwrite), label: 'character' },
-            );
-            // Re-serialize PNG chunks cleanly through IEND to strip any trailing polyglot bytes.
-            atomicWriteFileSync(target.file, writePngCard(card, buf));
-            return res.json({ ok: true, avatar: target.avatar, name: card.name });
-        } catch (err) {
-            return sendRouteError(res, err, 'Could not import character card', 400);
         }
     });
 }

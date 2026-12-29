@@ -535,10 +535,15 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         pendingTurn: (avatar, chat, signal) =>
             jsonGet(`${RELAY}/pending?avatar=${encodeURIComponent(avatar)}&chat=${encodeURIComponent(chat)}`, signal, 8000).then(r => r.data),
 
-        // Native Importer & Per-Story World Rules
+        // Native Importer, Optional Importers Add-on & Per-Story World Rules
         importStory: (payload, signal) => jsonPost('/api/import/story', payload, diskTryHdrs(), signal).then(r => r.data),
         importBook: (payload, signal) => jsonPost('/api/import/book', payload, diskTryHdrs(), signal).then(r => r.data),
         importCharacter: (payload, signal) => jsonPost('/api/import/character', payload, diskTryHdrs(), signal).then(r => r.data),
+        getImportersAddonStatus: (signal) => jsonGet('/api/addons/importers/status', signal, 10_000).then(r => r.data),
+        installImportersAddon: (signal) => jsonPost('/api/addons/importers/install', {}, diskTryHdrs(), signal, 45_000).then(r => r.data),
+        removeImportersAddon: (signal) => jsonDelete('/api/addons/importers', signal, 15_000, diskTryHdrs()).then(r => r.data),
+        previewExternalImport: (payload, signal) => jsonPost('/api/import/external/preview', payload, diskTryHdrs(), signal).then(r => r.data),
+        commitExternalImport: (payload, signal) => jsonPost('/api/import/external/commit', payload, diskTryHdrs(), signal).then(r => r.data),
         listWorldRuleSources: (signal) => jsonGet('/api/depart/world-rules/sources', signal).then(r => r.data),
         importWorldRules: (payload, signal) => jsonPost('/api/depart/world-rules/import', payload, {}, signal).then(r => r.data),
         saveWorldRulesPack: (payload, signal) => jsonPost('/api/depart/world-rules/packs', payload, diskTryHdrs(), signal).then(r => r.data),

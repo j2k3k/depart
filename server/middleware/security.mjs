@@ -57,6 +57,7 @@ export function installSecurityMiddleware(app, {
     const jsonVoiceUpload = express.json({ limit: '1600kb', inflate: false });
     const jsonMedium = express.json({ limit: '1mb', inflate: true });
     const jsonMemory = express.json({ limit: '16mb', inflate: true });
+    const jsonImportExternal = express.json({ limit: '36mb', inflate: true });
     const jsonDefault = express.json({ limit: '50mb', inflate: true });
     const lowerRelayPrefix = String(relayPrefix || '/api/relay').toLowerCase();
 
@@ -250,11 +251,13 @@ export function installSecurityMiddleware(app, {
         { match: (p) => isAdminControlPath(p), guard: rejectSignedGate, parser: jsonTight },
         { match: (p) => p === '/api/setup' || p.startsWith('/api/setup/'), guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === '/api/update' || p.startsWith('/api/update/'), guard: requireAdmin, parser: jsonTight },
+        { match: (p) => p === '/api/addons' || p.startsWith('/api/addons/'), guard: null, parser: jsonTight },
         { match: (p) => p === `${lowerRelayPrefix}/routing` || p === `${lowerRelayPrefix}/remote-models`, guard: requireAdmin, parser: jsonTight },
         { match: (p) => p === `${lowerRelayPrefix}/voices/upload`, guard: null, parser: jsonVoiceUpload },
         { match: (p) => p === `${lowerRelayPrefix}/voices`, guard: null, parser: jsonVoice },
         { match: (p) => p === '/api/settings/save' || p === '/api/depart/world-rules/packs', guard: null, parser: jsonMedium },
         { match: (p) => p === '/api/images/upload', guard: null, parser: jsonMemory },
+        { match: (p) => p === '/api/import/external' || p.startsWith('/api/import/external/'), guard: null, parser: jsonImportExternal },
         { match: (p) => p === `${lowerRelayPrefix}/memory` || p.startsWith(`${lowerRelayPrefix}/memory/`), guard: null, parser: jsonMemory },
     ];
     app.use((req, res, next) => {

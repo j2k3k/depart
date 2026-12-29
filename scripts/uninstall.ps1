@@ -297,7 +297,7 @@ try {
 
     # 3. Remove Depart application files, dependencies, and bundled runtime (reparse-point safe)
     Write-Host 'Removing Depart application files...'
-    $appDirs = @('bin', 'docs', 'examples', 'scripts', 'server', 'shared', 'tests', 'web', 'node_modules', '.runtime', 'dist', 'coverage', 'output', 'logs')
+    $appDirs = @('addons', 'bin', 'docs', 'examples', 'scripts', 'server', 'shared', 'tests', 'web', 'node_modules', '.runtime', 'dist', 'coverage', 'output', 'logs')
     foreach ($d in $appDirs) {
         Remove-PathSafe (Join-Path $AppDir $d)
     }
@@ -305,7 +305,7 @@ try {
     foreach ($f in $appFiles) {
         Remove-PathSafe (Join-Path $AppDir $f)
     }
-    foreach ($tmpUpd in @(Get-ChildItem -LiteralPath $AppDir -Filter '.depart-update-tmp-*' -Force -ErrorAction SilentlyContinue)) {
+    foreach ($tmpUpd in @(Get-ChildItem -LiteralPath $AppDir -Filter '.depart-update-tmp-*' -Force -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $AppDir -Filter '.depart-addon-tmp-*' -Force -ErrorAction SilentlyContinue)) {
         Remove-PathSafe $tmpUpd.FullName
     }
 

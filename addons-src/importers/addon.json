@@ -1,0 +1,12 @@
+{
+  "id": "importers",
+  "name": "Depart External Importers",
+  "version": "0.1.9",
+  "entry": "index.mjs",
+  "uiEntry": "ui.js",
+  "formats": [
+    "AI Dungeon",
+    "NovelAI",
+    "KoboldAI / KoboldAI Lite"
+  ]
+}

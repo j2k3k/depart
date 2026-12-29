@@ -14,9 +14,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FORBIDDEN_PATH_RES, auditFiles } from './hygiene-rules.mjs';
 import { runNpmSync } from '../server/platform.mjs';
+import { extractTarGzSafe } from '../server/updater.mjs';
 import { RELAY_PREFIX } from '../shared/lib/constants.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -291,6 +292,54 @@ async function verifyReleaseTree(treeDir, { files, fakeHome, label, runTests = f
     return env;
 }
 
+async function buildAndVerifyImportersAddon({ workRoot, packDest }) {
+    const addonSrcDir = path.join(ROOT, 'addons-src', 'importers');
+    if (!fs.existsSync(addonSrcDir)) return null;
+
+    const addonFiles = walkFiles(addonSrcDir, { skipForbidden: true });
+    if (!addonFiles.length) return null;
+    const violations = auditFiles(addonSrcDir, addonFiles);
+    if (violations.length) {
+        throw new Error(`Importers add-on hygiene audit failed:\n  - ${violations.join('\n  - ')}`);
+    }
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(addonSrcDir, 'addon.json'), 'utf8'));
+    assert.equal(manifest.id, 'importers', 'addon.json id must be "importers"');
+    assert.equal(manifest.version, PKG.version, `addons-src/importers/addon.json version (${manifest.version}) must match package.json (${PKG.version})`);
+
+    const stageRoot = path.join(workRoot, 'addon-stage');
+    const stagePkg = path.join(stageRoot, 'importers');
+    fs.mkdirSync(stagePkg, { recursive: true });
+    for (const rel of addonFiles) {
+        const dst = path.join(stagePkg, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(addonSrcDir, rel), dst);
+    }
+
+    const tgzName = `depart-importers-${manifest.version}.tgz`;
+    const tgzPath = path.join(packDest, tgzName);
+    const tarCreate = spawnSync('tar', ['-czf', tgzPath, '-C', stageRoot, 'importers'], { encoding: 'utf8' });
+    if (tarCreate.status !== 0) {
+        throw new Error(`Failed to pack ${tgzName}:\n${tarCreate.stderr || tarCreate.stdout}`);
+    }
+
+    const gzBuf = fs.readFileSync(tgzPath);
+    const sha256 = crypto.createHash('sha256').update(gzBuf).digest('hex');
+    const sizeKB = (gzBuf.length / 1024).toFixed(1);
+
+    // Verify with Depart's exact runtime extractor (`extractTarGzSafe`) + standalone dynamic import!
+    const unpackDir = path.join(workRoot, 'addon-unpacked');
+    extractTarGzSafe(gzBuf, unpackDir, { maxFiles: 100, maxEntries: 200, maxTotalBytes: 10 * 1024 * 1024 });
+    const entryUrl = `${pathToFileURL(path.join(unpackDir, 'importers', 'index.mjs')).href}?verify=${Date.now()}`;
+    const mod = await import(entryUrl);
+    assert.equal(typeof mod.inspectUpload, 'function');
+    assert.equal(typeof mod.buildCommitItem, 'function');
+    assert.equal(typeof mod.convertStandaloneBook, 'function');
+
+    console.log(`PASS  optional importers add-on packed & verified (${tgzName}, ${sizeKB} KB, ${addonFiles.length} files, sha256=${sha256.slice(0, 16)}...)`);
+    return { tgzName, tgzPath, sha256, sizeKB };
+}
+
 async function main() {
     const t0 = performance.now();
     const files = collectReleaseFiles();
@@ -342,14 +391,24 @@ async function main() {
         await verifyReleaseTree(unpackedPkg, { files: unpackedFiles, fakeHome, label: 'Unpacked tarball' });
         console.log(`PASS  unpacked .tgz parity verified (${unpackedFiles.length} files, lint + playable smoke)`);
 
+        // 5c. Pack & verify optional External Importers add-on (`depart-importers-<ver>.tgz`, excluded from core bundle)
+        const addonArtifact = await buildAndVerifyImportersAddon({ workRoot, packDest });
+
         if (!VERIFY_ONLY) {
             const distFolder = path.join(ROOT, 'dist', RELEASE_NAME);
             copyTree(files, distFolder);
             fs.writeFileSync(`${tgzPath}.sha256`, `${sha256}  ${tgzName}\n`);
+            if (addonArtifact) {
+                fs.writeFileSync(`${addonArtifact.tgzPath}.sha256`, `${addonArtifact.sha256}  ${addonArtifact.tgzName}\n`);
+            }
             console.log(`\nRelease artifacts ready in dist/:`);
             console.log(`  Folder  : ${distFolder}`);
             console.log(`  Tarball : ${tgzPath} (${sizeMB} MB)`);
             console.log(`  SHA-256 : ${tgzPath}.sha256`);
+            if (addonArtifact) {
+                console.log(`  Add-on  : ${addonArtifact.tgzPath} (${addonArtifact.sizeKB} KB)`);
+                console.log(`  Add-on SHA-256 : ${addonArtifact.tgzPath}.sha256`);
+            }
         }
 
         // 6. Optional read-only git history advisory for clean first push (generic patterns only)

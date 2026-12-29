@@ -7,6 +7,7 @@ import express from 'express';
 import { createStorageState } from './story-files.mjs';
 import { createStoryCatalog } from './story-catalog.mjs';
 import { registerChatsRoutes } from './routes/chats-routes.mjs';
+import { registerImportRoutes } from './routes/import-routes.mjs';
 import { registerWorldsRoutes } from './routes/worlds-routes.mjs';
 import { registerPromptRoutes } from './routes/prompt-routes.mjs';
 
@@ -60,6 +61,10 @@ export function createStorageRouter({
     eventBus = null,
     defaultPlayerName = 'Traveler',
     tts = {},
+    requireAdmin = null,
+    projectRoot = '',
+    getConfig = null,
+    addonFetch = null,
 }) {
     const router = express.Router();
     const state = createStorageState();
@@ -73,6 +78,10 @@ export function createStorageRouter({
     const guardedRouter = createPolicyRouter(router);
 
     registerChatsRoutes(guardedRouter, { state, getRelay, storyEvents, catalog: storyCatalog, eventBus, defaultPlayerName });
+    registerImportRoutes(guardedRouter, {
+        state, storyEvents, catalog: storyCatalog, eventBus, defaultPlayerName,
+        requireAdmin, projectRoot, getConfig, addonFetch,
+    });
     registerWorldsRoutes(guardedRouter, { tts, catalog: storyCatalog, eventBus });
     registerPromptRoutes(guardedRouter, { tokenizer, getRelay });
 

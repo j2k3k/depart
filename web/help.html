@@ -180,10 +180,10 @@
             </div>
           </details>
 
-          <details class="dep-faq-item" data-cat="data" data-keywords="update github patch notes offline privacy outbound connections">
+          <details class="dep-faq-item" data-cat="data" data-keywords="update github patch notes offline privacy outbound connections addon download">
             <summary>Does Depart phone home or auto-update without asking?</summary>
             <div class="dep-faq-body">
-              <p>No. Depart is offline by default and makes zero outbound network requests unless you click <strong>Update Depart</strong> in <strong>Story Tools -&gt; AI</strong>, turn on optional daily update checks, or explicitly click a download button in Guided Setup. Every update shows full patch notes before you accept it.</p>
+              <p>No. Depart is offline by default and makes zero outbound network requests unless a host admin clicks <strong>Update Depart</strong> in <strong>Story Tools -&gt; AI</strong>, clicks <strong>Download Importers Add-on</strong> in <strong>Stories -&gt; Import</strong>, turns on optional daily update checks, clicks a download button in Guided Setup, or explicitly enables a Remote LLM API. Every update shows full patch notes before you accept it, and official downloads are SHA-256 verified.</p>
             </div>
           </details>
 
@@ -192,6 +192,13 @@
             <div class="dep-faq-body">
               <p>Yes — Depart stays <strong>100% offline by default</strong>, and offers an optional <strong>Remote API</strong> mode in <a class="dep-inline-link" href="#setup" data-jump-step="story">Guided Setup Step 1</a> supporting both <strong>OpenAI Chat Completions</strong> (OpenRouter, OpenAI, Gemini, DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Custom HTTPS) and native <strong>Anthropic Messages</strong> (Claude). Choose <strong>Remote API Only</strong> to play without installing KoboldCpp or any local model, or <strong>Hybrid</strong> to keep a local model alongside a remote API and toggle Story turns or background Helpers (memory, Story Cards, speaker casting) mid-story from <strong>Story Tools -&gt; AI</strong>. You can also pair a separate cheaper <em>Helper Model</em>, and speculative pre-read/prediction are automatically disabled on remote routes to avoid surprise token costs.</p>
               <p><strong>Privacy &amp; Self-Hosted LAN/Tailscale:</strong> Your API key stays strictly on your host (<code>0600</code> <code>config.local.json</code> or <code>DEPART_API_KEY</code>) and is never sent to the browser. Whenever story turns or Tries route to an external provider, Depart displays an <code>API</code> badge and a Try-mode warning banner (in Hybrid mode, Tries stay strictly local by default). To connect a self-hosted server on your LAN or Tailscale (e.g. Ollama/vLLM on a second PC), add its exact <code>host:port</code> to <code>"privateHosts": ["192.168.1.50:11434"]</code> under <code>"api"</code> in <code>config.local.json</code> (config/env-only for SSRF protection).</p>
+            </div>
+          </details>
+
+          <details class="dep-faq-item" data-cat="data" data-keywords="ai dungeon aidungeon novelai novel ai koboldai kobold ai lite kaistory lorebook naidata world_info addon add-on import migrate story cards adventure scenario backup zip markdown sillytavern">
+            <summary>Can I import stories or Story Cards from AI Dungeon, NovelAI, KoboldAI Lite, or SillyTavern?</summary>
+            <div class="dep-faq-body">
+              <p>Yes. Depart natively imports Depart/SillyTavern <code>.jsonl</code> transcripts, World Info <code>.json</code> Story Cards, and V2/V3 <code>.png</code> character cards under <strong>Stories -&gt; Import</strong>. For <strong>AI Dungeon</strong>, <strong>NovelAI</strong>, and <strong>KoboldAI / KoboldAI Lite</strong>, Depart ships an optional ~30 KB <strong>Importers Add-on</strong> so the core install stays lightweight: click <strong>Download Importers Add-on</strong> in <strong>Stories -&gt; Import</strong> (host admin only, offline by default, SHA-256 verified from GitHub Releases, no restart needed, and removable anytime once you finish migrating). Once installed, it supports AI Dungeon (Story Cards, Adventures, Scenarios with <code>${placeholder}</code> prompts &amp; Multiple Choice branches, Export Text, Backup <code>.zip</code>), NovelAI (<code>.story</code> Editor V1 &amp; V2, <code>.scenario</code>, <code>.lorebook</code>, <code>naidata</code> <code>.png</code>), and KoboldAI / KoboldAI Lite (Story, Adventure, Chat, and Instruct <code>.json</code> saves, United v2 <code>.kaistory</code> ZIPs, Lite scenarios, and standalone <code>world_info</code> — export individual stories via Save / Export Story rather than a full browser backup). Existing stories and books are never overwritten.</p>
             </div>
           </details>
 
@@ -528,7 +535,7 @@ shasum -a 256 pip.wav          # or: sha256sum pip.wav
           <li><strong>Verifies the target folder first:</strong> checks for a genuine Depart install (<code>package.json</code> with <code>"name": "depart"</code> and <code>bin/depart.mjs</code>) and refuses to touch drive roots, your home folder, or unrelated directories. Copies itself to a temp file and leaves the folder before deleting so file handles release cleanly.</li>
           <li><strong>Stops running processes safely:</strong> runs <code>depart stop --force</code> and stops any KoboldCpp process running from inside that Depart folder.</li>
           <li><strong>Removes shortcuts for this install only:</strong> deletes the Desktop / app-menu launcher (<code>Depart.lnk</code>, <code>Depart.app</code>, or <code>Depart.desktop</code>) only if it points to that exact Depart folder.</li>
-          <li><strong>Removes app files &amp; bundled runtime:</strong> deletes Depart's app folders (<code>bin/</code>, <code>server/</code>, <code>shared/</code>, <code>web/</code>, <code>scripts/</code>, <code>docs/</code>, <code>examples/</code>, <code>tests/</code>), <code>node_modules/</code>, portable Node.js (<code>.runtime/</code>), temporary update folders, runtime metadata, and the root <code>Uninstall_Depart.*</code> launcher.</li>
+          <li><strong>Removes app files, optional add-ons &amp; bundled runtime:</strong> deletes Depart's app folders (<code>addons/</code>, <code>bin/</code>, <code>server/</code>, <code>shared/</code>, <code>web/</code>, <code>scripts/</code>, <code>docs/</code>, <code>examples/</code>, <code>tests/</code>), <code>node_modules/</code>, portable Node.js (<code>.runtime/</code>), temporary update/add-on folders, runtime metadata, and the root <code>Uninstall_Depart.*</code> launcher.</li>
           <li><strong>Protects your stories &amp; models by default:</strong>
             <ul>
               <li><strong>Kept by default:</strong> your downloaded <code>.gguf</code> / image models (<code>models/</code>, <code>tts/</code>, <code>.depart-tts.noindex/</code>) and your stories, Story Cards, and backups (<code>data/</code>, <code>data.noindex/</code>, <code>backups/</code>).</li>

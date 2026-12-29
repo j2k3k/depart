@@ -47,6 +47,7 @@ const RUNTIME_OPTION_KEYS = new Set([
     'disableRelay', 'buildRelay', 'setupProbeTargets', 'setupFetch',
     'setupRemoteLookup', 'setupRemoteTransport', 'launchKoboldImpl',
     'updateProjectRoot', 'updateFetch', 'updateAutoCheckDelayMs', 'updateAutoCheckCadenceMs',
+    'addonsProjectRoot', 'addonFetch',
     'onGateCrash',
 ]);
 
@@ -351,6 +352,10 @@ export async function createDepartServer(config = {}) {
         eventBus,
         defaultPlayerName: (handle) => (handle === userHandle ? resolved.defaults.playerName : 'Traveler'),
         tts: resolved.tts,
+        requireAdmin,
+        projectRoot: config.addonsProjectRoot || config.updateProjectRoot || resolved.projectRoot || PROJECT_ROOT,
+        getConfig: () => resolved,
+        addonFetch: config.addonFetch || config.updateFetch || null,
     });
     app.use('/api', storageRouter);
 

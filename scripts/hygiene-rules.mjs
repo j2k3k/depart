@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const FORBIDDEN_PATH_RES = [
-    /^(?:data|data\.noindex|backups|output|logs|models|tts|\.depart-tts\.noindex|\.runtime|dist)\//i,
+    /^(?:addons|addons-src|data|data\.noindex|backups|output|logs|models|tts|\.depart-tts\.noindex|\.runtime|dist)\//i,
     /(?:^|\/)node_modules\//i,
     /(?:^|\/)__pycache__\//,
     /\.pyc$/i,
@@ -16,7 +16,7 @@ export const FORBIDDEN_PATH_RES = [
     /\.kcpp-/i,
     /\.depart\.pid\.json$/i,
     /(?:^|\/)\.depart-install\.json$/i,
-    /(?:^|\/)\.depart-update-tmp-/i,
+    /(?:^|\/)\.depart-(?:update|addon)-tmp-/i,
     /^Uninstall_Depart\.(?:bat|command|sh)$/i,
     /(?:^|\/)state.*\.json$/i,
     /\.jsonl$/i,
