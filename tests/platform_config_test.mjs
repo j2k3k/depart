@@ -4,6 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1837,15 +1838,19 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
         onProgress: () => {},
         fetchImpl: async (u) => {
             if (u.startsWith('https://huggingface.co/')) {
-                return new Response(null, { status: 302, headers: { location: 'https://cas-bridge.xethub.hf.co/blob/test.gguf' } });
+                return new Response(null, {
+                    status: 302,
+                    headers: { location: 'https://cas-bridge.xethub.hf.co/blob/test.gguf', 'x-linked-etag': `"${fakeGgufSha}"` },
+                });
             }
             return new Response(fakeGguf, {
                 status: 200,
-                headers: { 'content-length': String(fakeGguf.length), 'x-linked-etag': `"${fakeGgufSha}"` },
+                headers: { 'content-length': String(fakeGguf.length) },
             });
         },
     });
     assert.equal(dlOk.filename, 'test.gguf');
+    assert.equal(dlOk.verified, true);
     assert.equal(fs.existsSync(path.join(dlTmp, 'test.gguf')), true);
     assert.equal(fs.existsSync(path.join(dlTmp, 'test.gguf.part')), false);
     assert.equal(verifyMagicBytes(path.join(dlTmp, 'test.gguf'), 'gguf').ok, true);
@@ -2844,7 +2849,11 @@ exit 0
         if (s.includes('api.github.com/repos/LostRuins/koboldcpp/releases/latest')) {
             return new Response(JSON.stringify({
                 tag_name: 'v1.99',
-                assets: [{ name: assetName, browser_download_url: `https://github.com/LostRuins/koboldcpp/releases/download/v1.99/${assetName}` }],
+                assets: [{
+                    name: assetName,
+                    browser_download_url: `https://github.com/LostRuins/koboldcpp/releases/download/v1.99/${assetName}`,
+                    digest: `sha256:${createHash('sha256').update(fakeBin).digest('hex')}`,
+                }],
             }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         if (s.includes(`/${assetName}`)) {
@@ -3018,4 +3027,97 @@ test('recovery classification & POST /api/setup/start-engine: offline vs auth vs
         await new Promise(r => setTimeout(r, 100));
     }
     assert.equal(st?.engineLaunch?.state, 'ready', `engineLaunch must become ready, got ${JSON.stringify(st?.engineLaunch)}`);
+});
+
+test('AI downloads are checked against the checksum the publisher provides', async (t) => {
+    const { downloadKoboldCpp } = await import('../server/cli/download-ai.mjs');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-dl-sha-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sha = buf => createHash('sha256').update(buf).digest('hex');
+    const onProgress = () => {};
+
+    // KoboldCpp: GitHub's asset digest is required, well formed, and must match.
+    const exe = Buffer.concat([Buffer.from([0x4d, 0x5a, 0x90, 0x00]), Buffer.alloc(2048, 0x11)]);
+    const kobold = (digest) => downloadKoboldCpp({
+        modelsDir: dir, platform: 'win32', arch: 'x64', hasNvidia: false, onProgress,
+        fetchImpl: async url => (String(url).includes('api.github.com')
+            ? new Response(JSON.stringify({
+                tag_name: 'v1',
+                assets: [{ name: 'koboldcpp-nocuda.exe', browser_download_url: 'https://github.com/LostRuins/koboldcpp/releases/download/v1/koboldcpp-nocuda.exe', digest }],
+            }))
+            : new Response(exe, { status: 200 })),
+    });
+    const exePath = path.join(dir, 'koboldcpp-nocuda.exe');
+    for (const digest of [undefined, null, '', sha(exe), 'sha256:', 'sha256:abc', `sha256:${'g'.repeat(64)}`, `sha512:${sha(exe)}`, `sha256:${sha(exe)}00`]) {
+        await assert.rejects(() => kobold(digest), /no published SHA-256/, String(digest));
+    }
+    await assert.rejects(() => kobold(`sha256:${'0'.repeat(64)}`), /Checksum mismatch/);
+    assert.equal(fs.existsSync(exePath), false, 'an unverified program is never left in place');
+    const engine = await kobold(`sha256:${sha(exe)}`);
+    assert.equal(engine.ok, true);
+    assert.equal(engine.verified, true);
+    assert.deepEqual(fs.readFileSync(exePath), exe);
+
+    // Hugging Face: only the checksum on huggingface.co's own redirect counts.
+    const gguf = Buffer.concat([Buffer.from('GGUF', 'ascii'), Buffer.alloc(2048, 0x2a)]);
+    const swapped = Buffer.concat([Buffer.from('GGUF', 'ascii'), Buffer.alloc(2048, 0x66)]);
+    const model = (filename, { etag = sha(gguf), body = gguf, cdnEtag = '', cdn = null, report = onProgress } = {}) => downloadToModelsDir({
+        url: `https://huggingface.co/a/b/resolve/main/${filename}`,
+        modelsDir: dir, filename, scope: 'huggingface', kind: 'gguf', resume: true, onProgress: report,
+        fetchImpl: async (url, init) => {
+            const range = init.headers?.Range || '';
+            if (String(url).startsWith('https://huggingface.co/')) {
+                return new Response(null, { status: 302, headers: { location: 'https://us.aws.cdn.hf.co/blob', ...(etag ? { 'x-linked-etag': `"${etag}"` } : {}) } });
+            }
+            if (cdn) return cdn(range);
+            const start = Number(/bytes=(\d+)-/.exec(range)?.[1] || 0);
+            return new Response(body.subarray(start), { status: start ? 206 : 200, headers: cdnEtag ? { 'x-linked-etag': `"${cdnEtag}"` } : {} });
+        },
+    });
+    const part = name => path.join(dir, `${name}.part`);
+    await assert.rejects(() => model('bad.gguf', { etag: '0'.repeat(64) }), /Checksum mismatch/);
+    assert.equal((await model('good.gguf')).verified, true);
+    await assert.rejects(() => model('swapped.gguf', { body: swapped, cdnEtag: sha(swapped) }), /Checksum mismatch/, 'a CDN cannot vouch for a file it swapped');
+    assert.equal((await model('cdn-lies.gguf', { cdnEtag: sha(swapped) })).verified, true, 'a wrong CDN checksum is ignored');
+    assert.equal((await model('no-digest.gguf', { etag: '', cdnEtag: sha(swapped) })).verified, false, 'no published checksum still downloads, marked unverified');
+
+    // A resumed download checks the bytes from the earlier session too, and says so.
+    const seen = [];
+    fs.writeFileSync(part('part.gguf'), gguf.subarray(0, 1000));
+    const resumed = await model('part.gguf', { report: p => seen.push(p) });
+    assert.deepEqual([resumed.resumed, resumed.verified], [true, true]);
+    assert.equal(seen.at(-1).verifying, true);
+    fs.writeFileSync(part('corrupt.gguf'), Buffer.concat([Buffer.from('GGUF', 'ascii'), Buffer.alloc(996, 0x00)]));
+    await assert.rejects(() => model('corrupt.gguf'), /Checksum mismatch/);
+    assert.equal(fs.existsSync(part('corrupt.gguf')), false, 'a bad partial file is removed, so the next try starts clean');
+
+    // HTTP 416: the partial file is stale, so start again from byte 0 and release the refused response.
+    let released = false;
+    const ranges = [];
+    fs.writeFileSync(part('stale.gguf'), Buffer.alloc(4000, 0x01));
+    const restarted = await model('stale.gguf', {
+        cdn: (range) => {
+            ranges.push(range);
+            return range
+                ? new Response(new ReadableStream({ cancel() { released = true; } }), { status: 416 })
+                : new Response(gguf, { status: 200 });
+        },
+    });
+    assert.deepEqual(ranges, ['bytes=4000-', '']);
+    assert.equal(released, true);
+    assert.deepEqual([restarted.resumed, restarted.verified], [false, true]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'stale.gguf')), gguf);
+
+    // HTTP 200 to a Range request: the server sent the whole file, so replace the partial one.
+    fs.writeFileSync(part('whole.gguf'), gguf.subarray(0, 1000));
+    const whole = await model('whole.gguf', { cdn: () => new Response(gguf, { status: 200 }) });
+    assert.deepEqual([whole.resumed, whole.verified], [false, true]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'whole.gguf')), gguf);
+});
+
+test('Setup shows when a resumed download is being checked rather than downloaded', async () => {
+    const { renderDownloadBanner } = await import('../web/js/help-views.js');
+    const running = { state: 'running', label: 'Qwen3-8B', received: 10, total: 10, pct: 100 };
+    assert.match(String(renderDownloadBanner(running)), /Downloading Qwen3-8B/);
+    assert.match(String(renderDownloadBanner({ ...running, verifying: true })), /Checking Qwen3-8B/);
 });
