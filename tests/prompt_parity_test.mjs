@@ -17,6 +17,7 @@ import {
     LENGTHS,
     QUICK_EXCHANGE,
     BRIEF_REPLY,
+    BRIEF_WEIGHT,
     REPLY_TOKENS,
     BANK_HEADING,
     SAMPLER_PRESETS,
@@ -25,7 +26,7 @@ import {
     STORY_BUFFER,
 } from '../shared/prompt-builder.mjs';
 import { WI_POSITION } from '../shared/story-cards.mjs';
-import { injectInChatPrompts } from '../shared/prompt-format.mjs';
+import { buildDepartPromptBlocks, injectInChatPrompts } from '../shared/prompt-format.mjs';
 import { overusedPhrases } from '../shared/lib/text.js';
 import { MEMORY_REPLY_TOKENS, parseMemoryOutput, readContinuity } from '../shared/lib/memory.js';
 
@@ -1027,4 +1028,23 @@ test('Memory replies have room for a full block, because a cut-off reply loses t
     assert.ok(readContinuity(block, evidence, parseMemoryOutput).text.startsWith('Mara confronted'));
     assert.equal(readContinuity(block.slice(0, -20), evidence, parseMemoryOutput).text, '');
     assert.ok(block.length / 3 < MEMORY_REPLY_TOKENS, 'must fit even at a pessimistic 3 characters per token');
+});
+
+test('Short spoken lines: serious ones may get a fuller reply, and brevity is always the closing clause', () => {
+    const finalFor = (mes, opts = {}) => buildDepartPromptBlocks({
+        chat: [{ is_user: false, mes: 'Mara sets the glass down.' }, { is_user: true, mes }],
+        generationType: 'normal',
+        ...opts,
+    }).finalInstruction;
+    for (const qwen4 of [false, true]) {
+        for (const mes of ['> You say "Did you kill him?"', '> You say flirtatiously, "Nice hat."']) {
+            const text = finalFor(mes, { qwen4 });
+            assert.ok(text.endsWith(`${BRIEF_WEIGHT}]`), `qwen4=${qwen4} ${mes}`);
+            assert.match(text, /with any speech in direct quotes/);
+        }
+    }
+    assert.ok(BRIEF_WEIGHT.endsWith('one or two brief sentences.'));
+    for (const length of ['short', 'medium', 'long']) {
+        assert.equal(finalFor('> You say "Did you kill him?"', { settings: { length } }).includes(BRIEF_WEIGHT), false, `${length} is unchanged`);
+    }
 });

@@ -1998,7 +1998,7 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
     assert.equal(flirtyOnly.turn.isSay, true);
     assert.equal(flirtyOnly.turn.talk, false);
     assert.equal(flirtyOnly.turn.tone, 'flirty');
-    assert.match(flirtyOnly.finalInstruction, /Only the listener’s reply.*flirtatiously/i);
+    assert.match(flirtyOnly.finalInstruction, /Give the listener’s reply.*flirtatiously/i);
 
     const scowlExchange = buildDepartPromptBlocks({
         chat: [
