@@ -1,7 +1,7 @@
 {
   "id": "importers",
   "name": "Depart External Importers",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "entry": "index.mjs",
   "uiEntry": "ui.js",
   "formats": [
