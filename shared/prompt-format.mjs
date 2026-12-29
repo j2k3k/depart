@@ -13,7 +13,7 @@ import { sceneForTurn, sceneGuidance } from './lib/gameplay.js';
 import { substituteMacros } from './story-cards.mjs';
 import {
     BANK_HEADING, FRESH_WORDING, LENGTHS, DEFAULT_RULES, LENGTH_WORDS,
-    STYLE_GUARD, QUICK_EXCHANGE, BRIEF_REPLY, EXCHANGE_VIBES, SAY_TONES, ROLE,
+    STYLE_GUARD, QUICK_EXCHANGE, BRIEF_REPLY, BRIEF_WEIGHT, EXCHANGE_VIBES, SAY_TONES, ROLE,
 } from './prompt-presets.mjs';
 
 const STORY_SECTIONS = [
@@ -120,11 +120,11 @@ export function buildTurnReminder(turn, {
     }
     if (shape === 'brief') {
         if (qwen4 && turn.isSay) {
-            if (turn.guide) return `[Narrator: Only the listener’s reply. One short quoted line. ${turn.guide}]`;
-            return '[Narrator: The player just said that. Give only the other person’s reply in direct quotes. Respond naturally without repeating the player’s words. One short line.]';
+            if (turn.guide) return `[Narrator: Give the listener’s reply, with any speech in direct quotes. ${turn.guide} ${BRIEF_WEIGHT}]`;
+            return `[Narrator: The player just said that. Give the other person’s reply, with any speech in direct quotes. Respond naturally without repeating the player’s words. ${BRIEF_WEIGHT}]`;
         }
-        if (turn.guide) return `[Narrator: Give only the listener’s immediate answer in their own idiom. One or two sentences of direct speech. ${turn.guide} No recap, new plot beat or player actions.]`;
-        return `[Narrator: ${BRIEF_REPLY} Second person, present tense, full sentences; do not invent new actions or choices for the player beyond what they prompted.]`;
+        if (turn.guide) return `[Narrator: Give only the listener’s immediate reply in their own idiom, with any speech in direct quotes. ${turn.guide} No recap, new plot beat or player actions. ${BRIEF_WEIGHT}]`;
+        return `[Narrator: Second person, present tense, full sentences; do not invent new actions or choices for the player beyond what they prompted. ${BRIEF_REPLY}]`;
     }
     if (turn.isSay) {
         return `[Narrator: Second person, present tense. ${room} The player has already spoken. Let the listener answer in their own words and show the physical reaction and atmosphere around them. Leave the player's thoughts, dialogue, actions and decisions unwritten. ${turn.guide || STYLE_GUARD}]`;

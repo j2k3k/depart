@@ -43,7 +43,9 @@ export const LENGTH_HINTS = Object.freeze({
 
 export const STYLE_GUARD = 'Write in varied, flowing sentences. Let the words and actions speak for themselves.';
 export const QUICK_EXCHANGE = 'Match the scale of this turn. Let a quick exchange be quick. Stop when the player has something to respond to.';
-export const BRIEF_REPLY = 'Give the listener’s immediate reply in one or two sentences of direct speech. Respond to the specific question or remark in their own idiom. Keep ordinary banter casual. No new plot beat or recap.';
+/** A short line can still carry weight. Brevity comes last because local models follow the final clause most closely. */
+export const BRIEF_WEIGHT = 'If the player accused, confessed, declared love, threatened or broke bad news, the listener may take a brief beat before a fuller reply (one short paragraph); anything lighter gets one or two brief sentences.';
+export const BRIEF_REPLY = `Give the listener’s immediate reply, with any speech in direct quotes. Respond to the specific question or remark in their own idiom. No new plot beat or recap. ${BRIEF_WEIGHT}`;
 
 export const EXCHANGE_VIBES = Object.freeze([
     Object.freeze({ key: 'natural', label: 'Natural',   guide: '' }),
