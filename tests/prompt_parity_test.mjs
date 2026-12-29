@@ -26,6 +26,7 @@ import {
 } from '../shared/prompt-builder.mjs';
 import { WI_POSITION } from '../shared/story-cards.mjs';
 import { injectInChatPrompts } from '../shared/prompt-format.mjs';
+import { overusedPhrases } from '../shared/lib/text.js';
 
 const tok = createTokenizer();
 const countTokens = text => tok.count(text, { kind: 'llama' });
@@ -504,7 +505,6 @@ test('Wave 2 Pillar 6 regressions (budgetTurnEntries, escapeControlTokens, Mistr
     assert.ok(jumped.includes('Second passage text.'), 'jumpPrefix must keep retained passages');
 
     // 3. sceneForTurn returns beforeIndex excluding outgoing swiped/regenerated reply
-    const { overusedPhrases } = await import('../shared/lib/text.js');
     const swipeChat = [
         { is_user: false, mes: 'The brass lantern hums softly.' },
         { is_user: true, mes: '> You step inside.' },
@@ -968,6 +968,7 @@ test('Cast & Portrait Studio: constants, mood word compiler JS+Python ReDoS pari
     );
     assert.equal(protoAliasCheck[0].matchedPose, undefined, 'ctxMap must not read Object.prototype.toString/constructor');
 });
+
 test('injectInChatPrompts: depth, role order, joining, Continue, lore and newest-first indices', () => {
     const chat = ['one', 'two', 'three'].map((mes, i) => ({ name: 'N', is_user: i % 2 === 1, mes }));
     const run = (notes, { cont = false, lore = null, list = chat } = {}) => {
@@ -997,4 +998,14 @@ test('injectInChatPrompts: depth, role order, joining, Continue, lore and newest
     assert.deepEqual(run([note('a', -1, 0, 'x'), note('b', 1.5, 0, 'x'), note('c', 1, 7, 'x'), note('d', 1, 0, '')]).indices, []);
     assert.deepEqual(run([note('a', 0, 0, 'S')], { cont: true, list: [] }).text, ['S']);
     assert.equal(chat.length, 3, 'the input chat is not modified');
+});
+
+test('Overused-phrase detection keeps real tics and ignores story nouns that only start like one', () => {
+    const flagged = (line) => overusedPhrases([line, line, line]).map(x => x.text).join(' | ');
+    for (const word of ['human', 'humble', 'humid', 'grimoire', 'gazebo', 'gentleman', 'tightrope']) {
+        assert.equal(flagged(`The ${word}.`), '', word);
+    }
+    for (const word of ['humming', 'trembling', 'softened', 'grimly', 'desperation', 'breathless', 'tightness', 'gentle', 'heavy', 'whispers', 'silence', 'piercing', 'frantically', 'grimaced', 'rigidity']) {
+        assert.equal(flagged(`The ${word}.`), word, word);
+    }
 });

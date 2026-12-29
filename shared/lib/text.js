@@ -53,6 +53,10 @@ const NAME_STOPWORDS_LOWER = new Set([...NAME_STOPWORDS, ...FRESH_STOP].map(w =>
 // Prose tics that are worth a reminder on their own (as word families) when they keep coming up
 const FRESH_TICS = ['trembl', 'shiver', 'whisper', 'palpabl', 'suffocat', 'hollow', 'testament', 'flicker', 'etch', 'ragged', 'frantic', 'desperat', 'shatter', 'pierc', 'jolt', 'tight', 'clench', 'knuckl', 'flinch', 'brittle', 'heavy', 'hum', 'echo', 'linger', 'tension', 'silence', 'breath', 'gaze', 'chirp', 'purr', 'stiffen', 'rigid', 'primal', 'visceral', 'weary', 'gentl', 'soft', 'grim', 'stark'];
 const freshFamily = (w) => w.replace(/(ingly|ing|edly|ed|ies|es|ly|s)$/, '').replace(/(.)\1$/, '$1');
+// The endings freshFamily leaves behind ("tremble", "soften", "grimness"). Without this check "hum" also
+// claims "human", and "grim" claims "grimoire".
+const TIC_ENDING = /^e?(?:|y|en|er|mer|est|nes|les|ion|ity|ing|al|ace?|tak)$/;
+const isTicFamily = (family) => FRESH_TICS.some(t => family.startsWith(t) && TIC_ENDING.test(family.slice(t.length)));
 const freshNarration = (text) => String(text).replace(/"[^"]*"|“[^”]*”/g, ' ').toLowerCase();
 const freshWords = (text) => (freshNarration(text).match(/[a-z’']+/g) || []).map(w => w.replace(/’/g, "'"));
 
@@ -531,7 +535,7 @@ export function overusedPhrases(passages, { names = [], max = 6, minPassages = 3
         for (const w of toks) {
             if (FRESH_STOP.has(w) || isName(w) || w.length < 4) continue;
             const f = freshFamily(w);
-            if (FRESH_TICS.some(t => f.startsWith(t))) seenTic.add(f);
+            if (isTicFamily(f)) seenTic.add(f);
         }
         for (const g of seen) phraseHits.set(g, (phraseHits.get(g) || 0) + 1);
         for (const f of seenTic) ticHits.set(f, (ticHits.get(f) || 0) + 1);
