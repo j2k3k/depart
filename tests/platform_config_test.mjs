@@ -1640,10 +1640,15 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
     ]);
     assert.deepEqual(hygieneViolations, [], 'All installer and help files must pass release hygiene audit');
 
-    // README layout guard: Quick Start before Features, no "built by [Cantos AI]" on first line
+    // README layout guard: adaptive dark/light banners, top #quick-start nav, Quick Start before Reference, strict ASCII, no "built by [Cantos AI]" on first lines
     const readmeFirstLines = readmeDoc.split(/\r?\n/).slice(0, 6).join('\n');
     assert.doesNotMatch(readmeFirstLines, /built by \[Cantos AI\]/i);
-    assert.ok(readmeDoc.indexOf('## Quick Start') > 0 && readmeDoc.indexOf('## Quick Start') < readmeDoc.indexOf('## Features'), 'README Quick Start must appear before Features');
+    assert.match(readmeDoc, /docs\/assets\/banner-dark\.svg/);
+    assert.match(readmeDoc, /docs\/assets\/banner-light\.svg/);
+    assert.ok(readmeDoc.includes('href="#quick-start"'), 'README top quick nav must link to #quick-start');
+    assert.ok(readmeDoc.indexOf('## Features') > 0, 'README must include ## Features');
+    assert.ok(readmeDoc.indexOf('## Quick Start') > 0 && readmeDoc.indexOf('## Quick Start') < readmeDoc.indexOf('## Reference & Advanced Setup'), 'README Quick Start must appear before Reference & Advanced Setup');
+    assert.doesNotMatch(readmeDoc, /[^\x09\x0a\x0d\x20-\x7e]/, 'README must remain strictly ASCII-only');
 
     // Setup wizard must default model downloads to Skip (never force a multi-GB model download)
     const wizardSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'server', 'cli', 'setup-wizard.mjs'), 'utf8');

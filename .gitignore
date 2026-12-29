@@ -13,6 +13,8 @@ __pycache__/
 .depart.pid.json
 .depart-install.json
 .depart-update-tmp-*
+.depart-addon-tmp-*
+/addons/
 /Uninstall_Depart.bat
 /Uninstall_Depart.command
 /Uninstall_Depart.sh
