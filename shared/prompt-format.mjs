@@ -309,55 +309,57 @@ export function resolveSteadyWindow({
     return { pin, updatedPin, updatedPromptSummary };
 }
 
+/**
+ * Places notes and inline lore into the chat. Depth N means "before the last N chat messages".
+ * Inputs are left untouched.
+ *
+ * Returns the combined messages (oldest first) and the position of each inserted one,
+ * counted from the newest message, in the order a token budget should consume them.
+ */
 export function injectInChatPrompts(coreChat, injections, isContinue, inlineLore, { user, char }) {
-    const messages = coreChat.slice().reverse();
-    const injectedMessages = [];
-    let totalInserted = 0;
+    const speakers = {
+        [ROLE.SYSTEM]: { name: '', is_user: false, is_narrator: true },
+        [ROLE.USER]: { name: user, is_user: true, is_narrator: false },
+        [ROLE.ASSISTANT]: { name: char, is_user: false, is_narrator: false },
+    };
+    const inserts = [];
 
-    const loreDepth = inlineLore?.entries?.length ? inlineLore.depth : -1;
-    const maxDepth = Math.max(
-        loreDepth,
-        ...injections.map(x => Number.isInteger(x.depth) ? x.depth : 0),
-        0,
-    );
+    if (inlineLore?.entries?.length) {
+        const { heading, entries, depth } = inlineLore;
+        const mes = (heading ? [heading, ...entries] : entries).join('\n');
+        inserts.push({ depth, message: { ...speakers[ROLE.SYSTEM], mes } });
+    }
 
-    const names = { [ROLE.SYSTEM]: '', [ROLE.USER]: user, [ROLE.ASSISTANT]: char };
-    for (let d = 0; d <= maxDepth; d++) {
-        const roleMessages = [];
-        for (const role of [ROLE.SYSTEM, ROLE.USER, ROLE.ASSISTANT]) {
-            const matched = injections
-                .filter(x => x.depth === d && x.role === role && x.value)
-                .sort((a, b) => a.key.localeCompare(b.key));
-            const matches = matched
-                .map(x => x.value)
-                .join('\n')
-                .trimStart();
-            if (matches) {
-                roleMessages.push({
-                    name: names[role],
-                    is_user: role === ROLE.USER,
-                    is_narrator: role === ROLE.SYSTEM,
-                    mes: matches,
-                    ...(matched.some(x => x.dynamic) ? { is_dynamic: true } : {}),
-                });
-            }
-        }
+    const notes = injections
+        .filter(note => note.value && Number.isInteger(note.depth) && note.depth >= 0)
+        .sort((a, b) => a.key.localeCompare(b.key));
 
-        if (d === loreDepth) {
-            const mes = [inlineLore.heading, ...inlineLore.entries].filter(Boolean).join('\n');
-            roleMessages.push({ name: '', is_user: false, is_narrator: true, mes });
-        }
-
-        if (roleMessages.length) {
-            const depth = isContinue && d === 0 ? 1 : d;
-            const injectIdx = Math.min(depth + totalInserted, messages.length);
-            messages.splice(injectIdx, 0, ...roleMessages);
-            totalInserted += roleMessages.length;
-            injectedMessages.push(...roleMessages);
+    for (const role of [ROLE.ASSISTANT, ROLE.USER, ROLE.SYSTEM]) {
+        const spoken = notes.filter(note => note.role === role);
+        for (const depth of new Set(spoken.map(note => note.depth))) {
+            const group = spoken.filter(note => note.depth === depth);
+            const mes = group.map(note => note.value).join('\n').trimStart();
+            if (!mes) continue;
+            const message = { ...speakers[role], mes };
+            if (group.some(note => note.dynamic)) message.is_dynamic = true;
+            inserts.push({ depth, message });
         }
     }
 
-    const injectedIndices = injectedMessages.map(msg => messages.indexOf(msg));
-    messages.reverse();
+    // Deepest first is chat order; the stable sort keeps lore, assistant, user, system within a depth.
+    inserts.sort((a, b) => b.depth - a.depth);
+
+    const messages = [];
+    const positions = [];
+    let copied = 0;
+    for (const { depth, message } of inserts) {
+        // When continuing, nothing may follow the last chat message.
+        const slot = coreChat.length - Math.max(depth, isContinue ? 1 : 0);
+        while (copied < slot) messages.push(coreChat[copied++]);
+        positions.push(messages.push(message) - 1);
+    }
+    messages.push(...coreChat.slice(copied));
+
+    const injectedIndices = positions.map(position => messages.length - 1 - position).reverse();
     return { messages, injectedIndices };
 }

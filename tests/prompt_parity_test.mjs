@@ -25,6 +25,7 @@ import {
     STORY_BUFFER,
 } from '../shared/prompt-builder.mjs';
 import { WI_POSITION } from '../shared/story-cards.mjs';
+import { injectInChatPrompts } from '../shared/prompt-format.mjs';
 
 const tok = createTokenizer();
 const countTokens = text => tok.count(text, { kind: 'llama' });
@@ -966,4 +967,34 @@ test('Cast & Portrait Studio: constants, mood word compiler JS+Python ReDoS pari
         [{ id: 'native', altRefKey: 'ref_custom', matchPattern: '\\bnative\\b' }],
     );
     assert.equal(protoAliasCheck[0].matchedPose, undefined, 'ctxMap must not read Object.prototype.toString/constructor');
+});
+test('injectInChatPrompts: depth, role order, joining, Continue, lore and newest-first indices', () => {
+    const chat = ['one', 'two', 'three'].map((mes, i) => ({ name: 'N', is_user: i % 2 === 1, mes }));
+    const run = (notes, { cont = false, lore = null, list = chat } = {}) => {
+        const out = injectInChatPrompts(list, notes, cont, lore, { user: 'Ben', char: 'Narrator' });
+        return { text: out.messages.map(m => m.mes), indices: out.injectedIndices, messages: out.messages };
+    };
+    const note = (key, depth, role, value, extra = {}) => ({ key, depth, role, value, ...extra });
+
+    assert.deepEqual(run([note('a', 0, 0, 'S')]).text, ['one', 'two', 'three', 'S']);
+    assert.deepEqual(run([note('a', 1, 0, 'S')]).text, ['one', 'two', 'S', 'three']);
+    assert.deepEqual(run([note('a', 99, 0, 'S')]).text, ['S', 'one', 'two', 'three']);
+    assert.deepEqual(run([note('a', 0, 0, 'S'), note('b', 1, 0, 'T')], { cont: true }).text, ['one', 'two', 'T', 'S', 'three'], 'Continue keeps the last message last');
+
+    // Same depth: lore, assistant, user, system. Indices run by depth, newest first.
+    const mixed = run(
+        [note('s', 1, 0, 'S'), note('u', 1, 1, 'U'), note('c', 1, 2, 'A'), note('z', 2, 0, 'Z')],
+        { lore: { entries: ['L1', 'L2'], depth: 1, heading: 'H' } },
+    );
+    assert.deepEqual(mixed.text, ['one', 'Z', 'two', 'H\nL1\nL2', 'A', 'U', 'S', 'three']);
+    assert.deepEqual(mixed.indices, [1, 2, 3, 4, 6]);
+    assert.deepEqual(mixed.messages[5], { name: 'Ben', is_user: true, is_narrator: false, mes: 'U' });
+
+    // Same depth and role: sorted by key, newline-joined, leading space trimmed, dynamic if any part was.
+    const joined = run([note('b', 1, 0, 'second '), note('a', 1, 0, '\n first', { dynamic: true })]);
+    assert.deepEqual(joined.messages[2], { name: '', is_user: false, is_narrator: true, mes: 'first\nsecond ', is_dynamic: true });
+
+    assert.deepEqual(run([note('a', -1, 0, 'x'), note('b', 1.5, 0, 'x'), note('c', 1, 7, 'x'), note('d', 1, 0, '')]).indices, []);
+    assert.deepEqual(run([note('a', 0, 0, 'S')], { cont: true, list: [] }).text, ['S']);
+    assert.equal(chat.length, 3, 'the input chat is not modified');
 });
