@@ -2,7 +2,7 @@
  * Sentence Tokens Composer:
  *   Typing box: [ > You say flirtatiously, "Is that an invitation? ]
  *   Footer row: [ × ] [ Say ▾ ] [ Flirty ▾ ] [ ↔ Banter ▾ ]     [ Go ]
- *   Picker row: [ ← ] [ Do · Say · Cue · See | Ideas · Later · Try ]
+ *   Picker row: [ ← ] [ Do · Say · Cue · See | Ideas · Later ]
  *
  * - Zero popovers, 0px added height above the iOS keyboard, never collides with the header.
  * - Tapping any token swaps the 34px footer in place into a horizontal picker strip.
@@ -76,7 +76,6 @@ export function createComposer({
     onExtend,
     onCompareVersions,
     onStop,
-    onStartTry,
     onRequestIdeas,
     onRequestExpand,
     onTimeSkip,
@@ -326,7 +325,7 @@ export function createComposer({
     );
     const syncStripOverflow = () => { syncOverflowEl(els.stripBody); syncOverflowEl(footerLeftEl); };
 
-    function renderStrip(mode, hasDraft, inTry, seePreview) {
+    function renderStrip(mode, hasDraft, seePreview) {
         const stripOpen = !!activeStrip;
         if (els.composerFooter) els.composerFooter.hidden = stripOpen;
         if (els.composerStrip) {
@@ -368,7 +367,7 @@ export function createComposer({
                 slots: (seePreview?.slots || []).map(s => `${s.key}:${s.label}`),
             })
             : '';
-        const sig = `${activeStrip}|${mode}|${tone}|${vibe}|${moreTones ? 1 : 0}|${canExpand ? 1 : 0}|${inTry ? 1 : 0}|${ideasInFlight ? 1 : 0}|${ideasSig}|${castSig}`;
+        const sig = `${activeStrip}|${mode}|${tone}|${vibe}|${moreTones ? 1 : 0}|${canExpand ? 1 : 0}|${ideasInFlight ? 1 : 0}|${ideasSig}|${castSig}`;
         if (lastStripSig === sig) return;
         const prevKind = lastStripSig.split('|', 1)[0];
         lastStripSig = sig;
@@ -378,8 +377,7 @@ export function createComposer({
                 ${MODES.map(([k, label]) => html`<button type="button" class="dep-strip-chip dep-mode-pill ${mode === k ? 'is-active' : ''}" data-mode="${k}" aria-pressed="${mode === k ? 'true' : 'false'}">${label}</button>`)}
                 <span class="dep-strip-sep" aria-hidden="true"></span>
                 <button type="button" class="dep-strip-chip" data-strip-act="ideas"${ideasInFlight ? raw(' disabled') : ''}>${canExpand ? 'Expand' : 'Ideas'}</button>
-                <button type="button" class="dep-strip-chip" data-strip-act="later">Later</button>
-                ${!inTry && html`<button type="button" class="dep-strip-chip dep-chip-try" data-strip-act="try" title="Branch into a Try with this draft">Try</button>`}`);
+                <button type="button" class="dep-strip-chip" data-strip-act="later">Later</button>`);
         } else if (activeStrip === 'tone') {
             const list = moreTones ? SAY_TONES : CORE_TONES;
             const chip = (val, label) => html`<button type="button" class="dep-strip-chip ${tone === val ? 'is-active' : ''}" data-tone="${val}" aria-pressed="${tone === val ? 'true' : 'false'}">${label}</button>`;
@@ -457,7 +455,7 @@ export function createComposer({
                 activeCastKey = '';
                 activeStrip = cast.length ? 'cast' : '';
                 lastStripSig = '';
-                renderStrip(mode, hasDraft, inTry, seePreview);
+                renderStrip(mode, hasDraft, seePreview);
                 return;
             }
             const ovKey = memberOverrideKey(member);
@@ -627,7 +625,7 @@ export function createComposer({
             }
         }
 
-        renderStrip(mode, hasDraft, !!session.tryId, seePreview);
+        renderStrip(mode, hasDraft, seePreview);
         syncStripOverflow();
         globalThis.requestAnimationFrame?.(syncStripOverflow);
 
@@ -997,12 +995,6 @@ export function createComposer({
         if (stripAct === 'later') {
             activeStrip = 'later';
             render();
-            return;
-        }
-        if (stripAct === 'try') {
-            activeStrip = '';
-            render();
-            onStartTry?.(els.input.value);
             return;
         }
         if (stripAct === 'ideas') {

@@ -2060,6 +2060,7 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
     assert.equal(cEls.composerStrip.hidden, false);
     assert.equal(cEls.composerFooter.hidden, true);
     assert.match(cEls.stripBody.innerHTML, /data-mode="say"/);
+    assert.doesNotMatch(cEls.stripBody.innerHTML, /data-strip-act="try"/, 'Mode strip omits crowded Try chip');
     clickStripBtn({ mode: 'say' });
     assert.equal(cStore.activeSettings().mode, 'say');
     assert.equal(cEls.composerStrip.hidden, true);

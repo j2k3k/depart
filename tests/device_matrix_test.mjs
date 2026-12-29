@@ -247,7 +247,8 @@ async function auditAppViewport(driver, profile, { shotPrefix = '' } = {}) {
         document.getElementById('btnModeTrigger').click();
         const stripRect = document.getElementById('composerStrip').getBoundingClientRect();
         const tryChipEl = document.querySelector('#composerStripBody [data-strip-act="try"]');
-        const tryChipRect = tryChipEl ? tryChipEl.getBoundingClientRect() : null;
+        const laterChipEl = document.querySelector('#composerStripBody [data-strip-act="later"]');
+        const laterChipRect = laterChipEl ? laterChipEl.getBoundingClientRect() : null;
         const dockStrip = document.getElementById('depDock').getBoundingClientRect();
         document.querySelector('#composerStripBody [data-mode="say"]').click();
         document.getElementById('btnToneToken').click();
@@ -280,7 +281,8 @@ async function auditAppViewport(driver, profile, { shotPrefix = '' } = {}) {
             taH: ta.height,
             sendRight: Math.max(send.right, sendAfter.right),
             stripRect: { top: stripRect.top, left: stripRect.left, right: stripRect.right, bottom: stripRect.bottom },
-            tryChipRight: tryChipRect ? tryChipRect.right : null,
+            hasTryChip: Boolean(tryChipEl),
+            laterChipRight: laterChipRect ? laterChipRect.right : null,
             leadText, toneLabel, vibeLabel, cueExactText, cueLead, cueTrail,
         };
     });
@@ -293,10 +295,11 @@ async function auditAppViewport(driver, profile, { shotPrefix = '' } = {}) {
         compCheck.stripRect.left >= -1 && compCheck.stripRect.right <= width + 1 && compCheck.stripRect.top >= 44,
         `${name}: #composerStrip clipped or collided with header (${JSON.stringify(compCheck.stripRect)} in ${width}x${compH})`,
     );
-    if (width >= 390 && compCheck.tryChipRight !== null) {
+    assert.equal(compCheck.hasTryChip, false, `${name}: Mode strip should not render Try chip`);
+    if (width >= 390 && compCheck.laterChipRight !== null) {
         assert.ok(
-            compCheck.tryChipRight <= compCheck.stripRect.right + 1,
-            `${name}: P3-7 Try chip in Mode strip clipped offscreen (${compCheck.tryChipRight} > ${compCheck.stripRect.right} in ${width}px)`,
+            compCheck.laterChipRight <= compCheck.stripRect.right + 1,
+            `${name}: Later chip in Mode strip clipped offscreen (${compCheck.laterChipRight} > ${compCheck.stripRect.right} in ${width}px)`,
         );
     }
     assert.equal(compCheck.leadText, '> You say flirtatiously, "');

@@ -270,7 +270,6 @@ const composer = createComposer({
     onExtend: () => turnRunner.runGeneration({ type: 'normal', extend: true }),
     onCompareVersions: passageActions.openLatestVersions,
     onStop: turnRunner.stopGeneration,
-    onStartTry: (draft) => sessionFlow.startTry({ carryDraft: draft }),
     onTimeSkip: (label) => {
         const chosen = label || prompt('Time skip (e.g. "Two days later"):')?.trim();
         if (chosen) turnRunner.submitPlayerTurn({ mode: 'direct', text: `Skip ahead to ${chosen}.` });

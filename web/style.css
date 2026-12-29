@@ -1757,10 +1757,6 @@ body.dep-has-toast .dep-latest-btn {
 }
 @media (max-width: 460px) {
   .dep-header-actions { gap: 6px; }
-  .dep-composer-strip[data-strip="mode"] { gap: 4px; }
-  .dep-composer-strip[data-strip="mode"] .dep-strip-scroll { gap: 3px; padding-right: 2px; }
-  .dep-composer-strip[data-strip="mode"] .dep-strip-chip { padding: 0 7px; font-size: 11.5px; }
-  .dep-composer-strip[data-strip="mode"] .dep-strip-sep { margin: 0 1px; }
 }
 .dep-strip-scroll::-webkit-scrollbar {
   display: none;
@@ -1793,11 +1789,6 @@ body.dep-has-toast .dep-latest-btn {
   border-color: var(--dep-accent-line);
   background-color: transparent;
 }
-.dep-strip-chip.dep-chip-try {
-  color: var(--dep-try);
-  background-color: var(--dep-try-bg);
-  border-color: var(--dep-try-edge);
-}
 .dep-strip-chip:disabled {
   opacity: 0.4;
   pointer-events: none;
@@ -1808,6 +1799,33 @@ body.dep-has-toast .dep-latest-btn {
   height: 18px;
   background: var(--dep-border-faint);
   margin: 0 2px;
+}
+.dep-composer-strip[data-strip="mode"] {
+  gap: 8px;
+}
+.dep-composer-strip[data-strip="mode"] .dep-strip-scroll {
+  gap: 8px;
+  padding-right: 0;
+}
+.dep-composer-strip[data-strip="mode"] .dep-strip-chip {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.dep-composer-strip[data-strip="mode"] .dep-strip-sep {
+  margin: 0 4px;
+}
+@media (max-width: 540px) {
+  .dep-composer-strip[data-strip="mode"] { gap: 7px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-scroll { gap: 5px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-chip { flex: 1 0 auto; padding: 0 8px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-sep { margin: 0 2px; }
+}
+@media (max-width: 380px) {
+  .dep-composer-strip[data-strip="mode"] { gap: 5px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-scroll { gap: 4px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-chip { padding: 0 7px; font-size: 12.5px; }
+  .dep-composer-strip[data-strip="mode"] .dep-strip-sep { margin: 0 1px; }
 }
 .dep-strip-status {
   font-size: 12.5px;
