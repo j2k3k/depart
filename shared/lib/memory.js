@@ -12,6 +12,8 @@ const TITLE_DOT_RE = new RegExp(`\\b(${TITLE_ABBREV_SRC}|Mt)\\.`, 'g');
 
 export const MEMORY_CHUNK = 10;
 export const MEMORY_LAG = 4;
+// A ceiling, not a target. A reply cut off here is unreadable JSON, and the whole memory is lost.
+export const MEMORY_REPLY_TOKENS = 800;
 const BANK_MAX_ITEMS = 5;
 export const BANK_MAX_WORDS = 450;
 export const STEADY_KEEP = 0.8;

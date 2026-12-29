@@ -27,6 +27,7 @@ import {
     cardNames,
     planMemoryChunks,
     pendingRanges,
+    MEMORY_REPLY_TOKENS,
     parseMemoryOutput,
     memoryInstructions,
     readContinuity,
@@ -302,7 +303,7 @@ export function createContinuityController({
                 const raw = await runFaithfulHelper({
                     systemPrompt: 'You are a meticulous story continuity archivist. Summarize only what actually happened in the passages.',
                     prompt: `${evidence}\n\n${instructions}`,
-                    responseLength: 380,
+                    responseLength: MEMORY_REPLY_TOKENS,
                     background,
                     schema: 'continuity',
                 });

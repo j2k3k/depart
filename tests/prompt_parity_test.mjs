@@ -27,6 +27,7 @@ import {
 import { WI_POSITION } from '../shared/story-cards.mjs';
 import { injectInChatPrompts } from '../shared/prompt-format.mjs';
 import { overusedPhrases } from '../shared/lib/text.js';
+import { MEMORY_REPLY_TOKENS, parseMemoryOutput, readContinuity } from '../shared/lib/memory.js';
 
 const tok = createTokenizer();
 const countTokens = text => tok.count(text, { kind: 'llama' });
@@ -1008,4 +1009,18 @@ test('Overused-phrase detection keeps real tics and ignores story nouns that onl
     for (const word of ['humming', 'trembling', 'softened', 'grimly', 'desperation', 'breathless', 'tightness', 'gentle', 'heavy', 'whispers', 'silence', 'piercing', 'frantically', 'grimaced', 'rigidity']) {
         assert.equal(flagged(`The ${word}.`), word, word);
     }
+});
+
+test('Memory replies have room for a full block, because a cut-off reply loses the whole memory', () => {
+    const block = JSON.stringify({
+        title: 'Fire at the Night Ferry',
+        memory: 'Mara confronted Tomas on the night ferry after finding the ledger, and he admitted selling the harbor route to Captain Oren. A lantern fell and burned her left forearm before the traveler smothered the flames. Tomas handed over the brass key and begged them to keep the sale from her brother Ilya.',
+        keys: ['Mara', 'Tomas', 'Captain Oren', 'brass key', 'ledger', 'night ferry'],
+        arc: 'The betrayal of the harbor route came out, leaving Mara hurt and the traveler holding a secret from Ilya.',
+        changes: Array.from({ length: 8 }, () => ({ subject: 'Captain Oren', field: 'belief', topic: 'brass key', value: 'thinks Tomas still carries the brass key, because Tomas told him so' })),
+    });
+    const evidence = 'You, Mara, Tomas, Captain Oren and Ilya. The brass key and the ledger on the night ferry.';
+    assert.ok(readContinuity(block, evidence, parseMemoryOutput).text.startsWith('Mara confronted'));
+    assert.equal(readContinuity(block.slice(0, -20), evidence, parseMemoryOutput).text, '');
+    assert.ok(block.length / 3 < MEMORY_REPLY_TOKENS, 'must fit even at a pessimistic 3 characters per token');
 });
