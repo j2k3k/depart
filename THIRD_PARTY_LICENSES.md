@@ -1,6 +1,6 @@
 # Third-Party Licenses & Notices
 
-Depart's original source code is licensed under the MIT License (see [LICENSE](LICENSE)).
+Depart's original source code and assets are licensed under the MIT License (see [LICENSE](LICENSE)).
 The following bundled assets and third-party dependencies remain subject to their respective upstream terms.
 
 ## Bundled Tokenizer Files (`server/tokenizers/`)
