@@ -526,6 +526,16 @@ def _person_species_matches(text, trigger, refs):
     return matches
 
 
+def _species_note_re(trigger):
+    """Matches standalone definitional species hint sentences (e.g. 'the <species> is/has a...') without matching action sentences."""
+    return re.compile(
+        r"^(?:(?:the|every|each|an?)\s+)?"
+        + re.escape(str(trigger).strip())
+        + r"s?\s+(?:(?:is|has)\s+an?\b|(?:are|have)\s+(?:tiny|small|little|large|short|tall|slender|round|plump|fluffy|furry|winged|magical|creatures?|beings?|animals?|pets?|sprites?|companions?)\b|looks?\s+like\b)",
+        re.I,
+    )
+
+
 def _character_contexts(prompt, names, rules=(), profile=None):
     """Extracts each named character's own clauses from the scene body so poseStates match per character."""
     clean_names = sorted({str(n).strip() for n in names if str(n or "").strip()}, key=len, reverse=True)
@@ -541,12 +551,7 @@ def _character_contexts(prompt, names, rules=(), profile=None):
         if r.get("trigger") and not r.get("ref_only")
         and str(r["trigger"]).strip().lower() != str(r.get("name") or "").strip().lower()
     ] + [
-        re.compile(
-            r"^(?:(?:the|every|each|an?)\s+)?"
-            + re.escape(str(r["trigger"]).strip())
-            + r"s?\s+(?:is\s+an?\b|are\s+(?:tiny|small|little|large|short|tall|slender|round|plump|fluffy|furry|winged|magical|creatures?|beings?|animals?|pets?|sprites?|companions?)\b|looks?\s+like\b)",
-            re.I,
-        )
+        _species_note_re(r["trigger"])
         for r in rules
         if r.get("trigger") and r.get("ref_only")
     ]
@@ -812,33 +817,26 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
             continue
         is_pic, members = pictured_members(r)
         if r.get("ref_only") and is_pic:
-            # Visual reference already shows this species: drop redundant definitional species note sentences
-            # (e.g. "the <species> is a tiny, kitten-sized ... tail ...") without touching narrative action sentences.
-            trig_re = re.compile(
-                r"^(?:(?:the|every|each|an?)\s+)?"
-                + re.escape(str(r["trigger"]))
-                + r"s?\s+(?:is\s+an?\b|are\s+(?:tiny|small|little|large|short|tall|slender|round|plump|fluffy|furry|winged|magical|creatures?|beings?|animals?|pets?|sprites?|companions?)\b|looks?\s+like\b)",
-                re.I,
-            )
-            text = _strip_hint_sentence(text, trig_re)
+            # Visual reference already shows this species: drop redundant definitional species notes
+            # without touching narrative action sentences, and bind cleanly by species noun (reserving `plain` for no-ref scenes).
+            text = _strip_hint_sentence(text, _species_note_re(r["trigger"]))
             if members:
                 trig_word = str(r["trigger"]).strip()
                 who_raw = str(r.get("who") or "").strip()
                 plural = re.sub(r"^the\s+", "", who_raw, flags=re.I) if who_raw else f"{trig_word}s"
-                kind_desc = str(r.get("plain") or f"{trig_word} creature").strip()
                 mention_count = len(re.findall(r"\b" + re.escape(trig_word) + r"s?\b", text, re.I))
                 # Fold the species reference into the member's single ref line so that reference image
-                # is NEVER double-weighted over other characters, and unpictured members inherit `plain` traits too.
+                # is NEVER double-weighted over other characters.
                 if len(members) == 1 and mention_count >= 2:
                     m_idx, m_ref = members[0]
                     species_ref_lines[m_idx] = (
-                        f"{m_ref['name']} and the other {plural} look like the {kind_desc} in {_img_tag(m_idx)}, "
+                        f"{m_ref['name']} and the other {plural} look like the {trig_word} in {_img_tag(m_idx)}, "
                         f"with each one's colouring from this description."
                     )
                 else:
                     for m_idx, m_ref in members:
                         species_ref_lines[m_idx] = (
-                            f"{m_ref['name']} looks exactly like the {kind_desc} in {_img_tag(m_idx)}: {DEFAULT_SAME_FEATURES}."
+                            f"{m_ref['name']} looks exactly like the {trig_word} in {_img_tag(m_idx)}: {DEFAULT_SAME_FEATURES}."
                         )
         elif r.get("plain") and not is_pic:
             word = re.escape(str(r["trigger"]))
@@ -856,14 +854,6 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
 
     noun = prof["subject_noun"]
     same_default = prof["same_features"]
-    noun_token = re.escape(noun.split("-")[-1])
-    for r in refs:
-        name, what = str(r.get("name") or ""), str(r.get("is") or "")
-        first = re.search(r"\b" + re.escape(name) + r"\b(?!['’]s\b)", text) if name and what else None
-        if first and not re.search(r"\b" + noun_token + r"\b", text[first.end():first.end() + 80].split(".")[0], re.I):
-            rest = text[first.end():]
-            text = text[:first.end()] + (f", {what}" if rest.startswith(",") else f", {what},") + rest
-
     lines = [text + "."]
     chars = [r for r in refs if not r.get("ref_only") and not r.get("person")]
     lowered = text.lower()
@@ -1329,7 +1319,14 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
             ref_cap = min(max_refs, 3) if edit_mode in ("tweak", "scene_tweak") else (1 if edit_mode else max_refs)
             active_refs = (item.get("_refs") or [])[:ref_cap] if supports_refs else []
             prompt = (
-                klein_prompt(item["prompt"], active_refs, rules, profile, ref_tag_style=ref_tag_style, edit_mode=edit_mode or None)
+                klein_prompt(
+                    item["prompt"],
+                    active_refs,
+                    rules,
+                    profile,
+                    ref_tag_style=ref_tag_style,
+                    edit_mode=edit_mode or None,
+                )
                 if active_refs
                 else str(item.get("_paint") or item["prompt"])
             )

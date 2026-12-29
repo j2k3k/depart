@@ -1590,7 +1590,7 @@ print(json.dumps({
     "klein_dedup_names": [r.get("name") or r.get("trigger") for r in k_refs],
     "klein_clean_tail": ("Pipkin the sprite" not in k_prompt) and ("kitten-sized" not in k_prompt) and ("every hearth-sprite looks like" not in k_prompt) and (".." not in k_prompt),
     "klein_keeps_narrative": "The puffling curls up by Alex's boots." in k_prompt,
-    "klein_species_link": "Milo and the other pufflings look like the pug-faced, long-haired guinea pig in image 4" in k_prompt,
+    "klein_species_link": ("Milo and the other pufflings look like the puffling in image 4" in k_prompt) and ("pug-faced, long-haired guinea pig" not in k_prompt),
     "klein_single_img4": k_prompt.count("image 4") == 1,
     "qwen_angle_tags": ("<image1>" in k_prompt_qwen) and ("<image4>" in k_prompt_qwen) and (k_prompt_qwen.count("<image4>") == 1),
     "refs_omit_redundant_species": [r.get("name") or r.get("trigger") for r in k_refs_no_dup_species],
@@ -1623,7 +1623,7 @@ print(json.dumps({
     assert.deepEqual(result.klein_dedup_names, ['Alex', 'Pipkin', 'puffling'], 'klein_refs must deduplicate Story Card ref and align image order with prompt reading order');
     assert.equal(result.klein_clean_tail, true, 'klein_prompt must strip redundant Z-Image LoRA caption, generic lookalike & definitional species note sentences cleanly');
     assert.equal(result.klein_keeps_narrative, true, 'klein_prompt must preserve narrative action sentences starting with species nouns');
-    assert.equal(result.klein_species_link, true, 'klein_prompt must fold unpictured species members into the pictured creature member ref line with plain traits');
+    assert.equal(result.klein_species_link, true, 'klein_prompt must fold unpictured species members into the pictured creature member ref line without leaking no-ref plain text');
     assert.equal(result.klein_single_img4, true, 'klein_prompt must mention each reference image number only once so no subject overpowers adjacent characters');
     assert.equal(result.qwen_angle_tags, true, 'Qwen-Image 2.1 angle refTagStyle must emit single-mention <image1>..<imageN> tags');
     assert.deepEqual(result.refs_omit_redundant_species, ['Alex', 'Milo'], 'klein_refs must omit generic ref_only species image when a named member portrait already pictures that species');

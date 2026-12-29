@@ -2020,6 +2020,53 @@ prep_scene = mod.prepare_item({
 }, rules, True, prof, max_refs=6)
 assert len(prep_scene['_refs']) == 3 and prep_scene['_refs'][0]['name'] == 'Scene'
 
+# 4K. Ref-backed prompts keep bindings concise (no no-ref 'plain' leakage, no mid-sentence 'is' splice, unified 'is/has' species note stripping)
+rules_species = [
+    {
+        'name': 'Mira', 'trigger': 'mira_tok', 'ref': mira_ref, 'ref_always': True,
+        'is': 'LONG_LEGACY_MID_SENTENCE_BLURB',
+        'same': 'the same photorealistic navigator face and build',
+    },
+    {
+        'trigger': 'puffle',
+        'ref': sys.argv[2],
+        'ref_only': True,
+        'who': 'the puffles',
+        'plain': 'VERBOSE_NO_REF_FALLBACK_DESCRIPTION',
+    },
+]
+p_ref_clean = mod.klein_prompt(
+    'A sunlit room where Mira holds Pip, a golden puffle, beside Nora. the puffle has a tiny round body. [ref: Pip = user/images/s/pip.jpg] [ref: Nora = user/images/s/nora.jpg]',
+    [rules_species[0], {'name': 'Pip', 'person': True}, {'name': 'Nora', 'person': True}],
+    rules_species,
+    prof,
+    ref_tag_style='angle',
+)
+assert 'the puffle has a tiny round body' not in p_ref_clean, p_ref_clean
+assert 'VERBOSE_NO_REF_FALLBACK_DESCRIPTION' not in p_ref_clean, 'no-ref plain fallback must not leak into ref-backed prompts'
+assert 'LONG_LEGACY_MID_SENTENCE_BLURB' not in p_ref_clean, 'legacy inline is-splice must not corrupt ref-backed scene sentences'
+assert 'Pip looks exactly like the puffle in <image2>:' in p_ref_clean, p_ref_clean
+assert 'Nora looks exactly like the one in <image3>:' in p_ref_clean, p_ref_clean
+
+# Unpictured species still expands 'plain' fallback cleanly in no-ref scenes
+p_noref = mod.klein_prompt(
+    'A sunlit room where Nora watches a puffle on the rug. [ref: Nora = user/images/s/nora.jpg]',
+    [{'name': 'Nora', 'person': True}],
+    rules_species,
+    prof,
+    ref_tag_style='angle',
+)
+assert 'VERBOSE_NO_REF_FALLBACK_DESCRIPTION' in p_noref, p_noref
+
+# Unified _species_note_re also strips 'has a' definitional species notes from _character_contexts so static notes never trigger moods
+ctx_species = mod._character_contexts(
+    'Pip sits calmly. the puffle has a panicked look when startled.',
+    ['Pip'],
+    rules_species,
+    prof,
+)
+assert 'panicked' not in ctx_species.get('pip', ''), ctx_species
+
 print('PY_OK')
 `,
         path.join(rootDir, 'server', 'relay', 'painter.py'),
