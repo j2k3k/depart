@@ -53,7 +53,7 @@ Every install places an uninstaller directly inside your Depart folder. It stops
 
 ## 2. Choose a Story Model
 
-Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. **Setup Local AI** in the browser and `depart setup` show the same picks, matched to the hardware they detect.
+Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. **Setup Local AI** in the browser and `depart setup` show the same picks, matched to the hardware they detect. Depart automatically detects native prompt formats from GGUF metadata for **Gemma 4** (including official Gemma 4 models and fine-tunes), **Qwen 3 / 3.6 / 4**, **Llama 3 / 4**, **Mistral**, and **ChatML** models.
 
 | Memory | Model | Size (GGUF) | Notes |
 |---|---|---|---|

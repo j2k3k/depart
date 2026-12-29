@@ -157,11 +157,11 @@ flowchart LR
 
 ## Story Models
 
-**KoboldCpp** is recommended and live-verified across macOS, Windows, and Linux (unlocking in-app model hot-switching, KV-slot borrowing, painter unload/reload, and Try Guard). Loopback **Ollama**, **LM Studio**, and **`llama-server`** are also supported (beta). Prefer not to host a local LLM? Switch Step 1 of Guided Setup (`/help?step=story&mode=api#setup`) to **Remote API Only** or **Hybrid**.
+**KoboldCpp** is recommended and live-verified across macOS, Windows, and Linux (unlocking in-app model hot-switching, KV-slot borrowing, painter unload/reload, and Try Guard). Loopback **Ollama**, **LM Studio**, and **`llama-server`** are also supported (beta). Native prompt formats are auto-detected from GGUF chat templates for **Gemma 4** (base models and fine-tunes), **Qwen 3 / 3.6 / 4**, **Llama 3 / 4**, **Mistral**, and **ChatML** models. Prefer not to host a local LLM? Switch Step 1 of Guided Setup (`/help?step=story&mode=api#setup`) to **Remote API Only** or **Hybrid**.
 
 | System Memory | Recommended Model | Format / Size | Notes |
 |---|---|---|---|
-| **32 GB+** | **Glistening-Gem-31B-v2.2** | `Q4_K_M`, ~18 GB | Live-verified **primary pick** (one-click download in installer) |
+| **32 GB+** | **Glistening-Gem-31B-v2.2** | `Q4_K_M`, ~18 GB | Gemma 4 31B fine-tune; live-verified **primary pick** (one-click download in installer) |
 | **32 GB+** | **Qwen3.6-27B** | `Q4_K_M`, ~16 GB | Live-verified; balanced prose and sharp dialogue |
 | **24-31 GB** | **Qwen4-35B-A3B** | `Q4_K_M`, ~21 GB | Live-verified fast MoE with native Depart support |
 | **16 GB** | **Qwen3-14B** | `Q4_K_M`, ~9 GB | Lighter tier / Ollama `qwen3:14b` |

@@ -104,10 +104,10 @@
             </div>
           </details>
 
-          <details class="dep-faq-item" data-cat="models" data-keywords="ram vram gpu model pick size gguf glistening qwen llama">
+          <details class="dep-faq-item" data-cat="models" data-keywords="ram vram gpu model pick size gguf glistening gemma gemma4 qwen llama mistral">
             <summary>Which story model should I pick for my computer?</summary>
             <div class="dep-faq-body">
-              <p>Match the model to your total memory (unified memory on Apple Silicon, or GPU VRAM + system RAM on Windows/Linux): <strong>32 GB+</strong> runs <code>Glistening-Gem-31B-v2.2</code> or <code>Qwen3.6-27B</code>; <strong>24–31 GB</strong> runs <code>Qwen4-35B-A3B</code>; <strong>8–16 GB</strong> runs <code>Qwen3-14B</code>, <code>Qwen3-8B</code>, or <code>Llama-3.1-8B</code>.</p>
+              <p>Depart automatically supports <strong>Gemma 4</strong> (base models and fine-tunes), <strong>Qwen 3 / 3.6 / 4</strong>, <strong>Llama 3 / 4</strong>, <strong>Mistral</strong>, and <strong>ChatML</strong> <code>.gguf</code> models via live chat-template detection. Match the model size to your total memory (unified memory on Apple Silicon, or GPU VRAM + system RAM on Windows/Linux): <strong>32 GB+</strong> runs <code>Glistening-Gem-31B-v2.2</code> (Gemma 4 31B) or <code>Qwen3.6-27B</code>; <strong>24–31 GB</strong> runs <code>Qwen4-35B-A3B</code>; <strong>8–16 GB</strong> runs <code>Qwen3-14B</code>, <code>Qwen3-8B</code>, or <code>Llama-3.1-8B</code>.</p>
               <p><button type="button" class="dep-link-btn" data-jump-step="story">See models matched to your hardware in Step 1 -&gt;</button></p>
             </div>
           </details>
@@ -250,7 +250,7 @@ node bin/depart.mjs doctor            # check setup and optional add-ons</code><
       <!-- ============================================================ -->
       <section class="dep-card dep-about-card dep-help-card" id="models" aria-labelledby="h-models">
         <h2 id="h-models">Story models</h2>
-        <p>Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. <strong>Setup Local AI</strong> shows the same picks, matched to the hardware it detects.</p>
+        <p>Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. <strong>Setup Local AI</strong> shows the same picks, matched to the hardware it detects. Native prompt formats are auto-detected from <code>.gguf</code> chat templates for <strong>Gemma 4</strong> (official models and fine-tunes), <strong>Qwen 3 / 3.6 / 4</strong>, <strong>Llama 3 / 4</strong>, <strong>Mistral</strong>, and <strong>ChatML</strong> models.</p>
 
         <h3>32 GB+: live-verified full story tier</h3>
         <ul>
