@@ -6,7 +6,7 @@
  *   - Auto-scans local loopback AI servers first for one-keystroke confirmation.
  *   - Offers to download the OS/GPU-matched KoboldCpp binary and a RAM-matched SFW starter
  *     `.gguf` story model automatically into `modelsDir` (or run `ollama pull` for Ollama).
- *   - Atomic `0o600` config persistence via `server/setup.mjs` (never breaks existing sections).
+ *   - Atomic `0o600` config persistence via `server/setup-config.mjs` (never breaks existing sections).
  *   - 100% CI / non-TTY safe (`--yes` or non-TTY stdin exits cleanly without hanging or downloading).
  */
 import fs from 'node:fs';
@@ -16,11 +16,8 @@ import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { DEFAULT_PORTS, resolveConfig, resolveConfigPath } from '../config.mjs';
 import { findKoboldBinary, resolveUserPath, safeMkdirSync } from '../platform.mjs';
-import {
-    detectLocalBackends,
-    validateSetupInput,
-    writeSetupConfig,
-} from '../setup.mjs';
+import { detectLocalBackends } from '../setup-probe.mjs';
+import { validateSetupInput, writeSetupConfig } from '../setup-config.mjs';
 import {
     LOCAL_LLM_PRESETS,
     LOCAL_LLM_PRESET_HINTS,

@@ -36,7 +36,7 @@ import { hasAnyImageModel } from '../server/relay/image_models.mjs';
 import { createDepartServer } from '../server/app.mjs';
 import { createEncryptedBackup, restoreEncryptedBackup, verifyEncryptedBackup } from '../server/backup.mjs';
 import { downloadKoboldCpp, downloadRecommendedModel, downloadToModelsDir } from '../server/cli/download-ai.mjs';
-import { previewLocalTtsVoice } from '../server/setup.mjs';
+import { previewLocalTtsVoice } from '../server/setup-probe.mjs';
 import { isAllowedLoopbackBrowserUrl } from '../server/cli/runtime.mjs';
 import { startTestServer } from './lib/fixtures.mjs';
 
@@ -1094,7 +1094,8 @@ test('backup regression: DPBK03 rejects growing source files, rejects duplicate 
 });
 
 test('First-run setup & cross-OS onboarding: loopback-only probing, atomic config preservation, fail-closed Try guard, and live relay hot-reload', async (t) => {
-    const { probeLocalEndpoint, writeSetupConfig, validateSetupInput } = await import('../server/setup.mjs');
+    const { probeLocalEndpoint } = await import('../server/setup-probe.mjs');
+    const { writeSetupConfig, validateSetupInput } = await import('../server/setup-config.mjs');
 
     // 1. Strict loopback-only enforcement on probe & validate
     const nonLoopProbe = await probeLocalEndpoint({ backend: 'openai-compat', host: '192.168.1.25', port: 11434 });
@@ -1294,7 +1295,7 @@ test('First-run setup & cross-OS onboarding: loopback-only probing, atomic confi
     const fakeSecretFile = path.join(tmp, 'not-a-kcpp-secret');
     fs.writeFileSync(fakeSecretFile, 'SSH_PRIVATE_KEY_CANARY');
     fs.symlinkSync(fakeSecretFile, path.join(symModelsDir, '.kcpp-password'));
-    const { resolveProbeApiKey } = await import('../server/setup.mjs');
+    const { resolveProbeApiKey } = await import('../server/setup-probe.mjs');
     assert.equal(resolveProbeApiKey({ backend: 'koboldcpp', host: '127.0.0.1', port: kcppProtPort, modelsDir: symModelsDir }), '', 'symlinked .kcpp-password must be rejected');
 
     // 8. Setup security regressions:
@@ -1629,7 +1630,8 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
         'server/cli/setup-wizard.mjs',
         'server/cli/download-ai.mjs',
         'server/cli/diagnostics.mjs',
-        'server/setup.mjs',
+        'server/setup-probe.mjs',
+        'server/setup-config.mjs',
         'web/help.html',
         'web/guide.html',
         'web/guide.css',
@@ -2300,9 +2302,11 @@ test('Graphical Setup & Add-on API: loopback probes, zero-restart TTS/painter ho
     const {
         validateAddonSetupInput,
         buildPatchedAddonConfig,
+    } = await import('../server/setup-config.mjs');
+    const {
         probeLocalTtsEndpoint,
         probeLocalPainterEndpoint,
-    } = await import('../server/setup.mjs');
+    } = await import('../server/setup-probe.mjs');
 
     // 1. Strict loopback-only validation for TTS & Painter add-ons
     assert.equal(validateAddonSetupInput({ kind: 'tts', backend: 'openai-tts', endpoint: 'http://127.0.0.1:8880', model: 'kokoro', defaultVoice: 'af_heart' }).ok, true);

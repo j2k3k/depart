@@ -3,7 +3,7 @@
  *
  * Pure isomorphic ES module (zero Node or browser DOM globals) shared across:
  *   - CLI setup wizard & diagnostics (`server/cli/setup-wizard.mjs`, `server/cli/diagnostics.mjs`)
- *   - Server setup API (`server/setup.mjs`)
+ *   - Server setup API (`server/setup-probe.mjs`)
  *   - In-browser Local AI Setup Wizard (`web/js/setup-ui.js`)
  *
  * Strictly SFW tested models only.

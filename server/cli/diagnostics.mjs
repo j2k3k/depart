@@ -24,7 +24,7 @@ import {
     probeLocalTtsEndpoint,
     resolvePainterProbeOptions,
     resolveProbeApiKey,
-} from '../setup.mjs';
+} from '../setup-probe.mjs';
 import { formatHostForUrl } from '../../shared/lib/loopback.js';
 import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
 import { PROJECT_ROOT, loadCliConfig, parseCommandArgs } from './prompts.mjs';

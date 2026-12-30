@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
 import { buildStarterConfig } from '../config.mjs';
-import { isRelayBusy } from '../setup.mjs';
+import { isRelayBusy } from '../setup-probe.mjs';
 import {
     DEFAULT_UPDATE_REPO_URL,
     PublicUpdateError,

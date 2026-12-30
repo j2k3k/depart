@@ -2,7 +2,7 @@
  * Single isomorphic source of truth for strict loopback URL validation,
  * loopback endpoint comparison, IPv6 host bracketing, and painter GPU unload policy.
  *
- * Shared by server (`platform.mjs`, `boundary.mjs`, `config.mjs`, `setup.mjs`, `relay/index.mjs`)
+ * Shared by server (`platform.mjs`, `boundary.mjs`, `config.mjs`, `setup-probe.mjs`, `setup-config.mjs`, `relay/index.mjs`)
  * and browser (`web/js/help.js`). Zero Node-specific dependencies.
  */
 

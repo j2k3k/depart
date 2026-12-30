@@ -14,7 +14,7 @@ import { Readable } from 'node:stream';
 import express from 'express';
 import { resolveConfig } from '../server/config.mjs';
 import { defaultPainterUnloadLlm } from '../shared/lib/loopback.js';
-import { validateRemoteApiInput, computeApiTransition } from '../server/setup.mjs';
+import { validateRemoteApiInput, computeApiTransition } from '../server/setup-config.mjs';
 import { registerSetupRoutes } from '../server/routes/setup-routes.mjs';
 import { createDepartServer } from '../server/app.mjs';
 import { buildSignedGateHeaders } from '../server/gate/identity.mjs';
@@ -932,7 +932,7 @@ test('setup transitions: validateRemoteApiInput enabled=false & sameTarget branc
     assert.equal(validateRemoteApiInput({ enabled: true, helperRoute: 'bogus' }).ok, false);
     assert.equal(validateRemoteApiInput({ enabled: true, remoteTries: 'bogus' }).ok, false);
 
-    // 2. enabled: false branch returns clean disabled config (setup.mjs:1200-1221)
+    // 2. enabled: false branch returns clean disabled config (setup-config.mjs)
     const disabled = validateRemoteApiInput({
         enabled: false,
         provider: 'anthropic',
@@ -960,7 +960,7 @@ test('setup transitions: validateRemoteApiInput enabled=false & sameTarget branc
     assert.equal(disabled.value.disableLocal, false);
     assert.equal(disabled.value.playerName, 'Rowan');
 
-    // 3. sameTarget branches in validateRemoteApiInput (setup.mjs:1234-1237)
+    // 3. sameTarget branches in validateRemoteApiInput (setup-config.mjs)
     const savedAnthropicCfg = {
         api: {
             enabled: true,
@@ -1021,7 +1021,7 @@ test('setup transitions: validateRemoteApiInput enabled=false & sameTarget branc
     assert.equal(prevDisabledNoKey.ok, false, 'prevEnabled=false breaks sameTarget even with matching baseUrl and protocol');
     assert.equal(prevDisabledNoKey.code, 'api_key_required');
 
-    // 4. computeApiTransition sameTarget and sameAsStartup matrix (setup.mjs:1274-1279)
+    // 4. computeApiTransition sameTarget and sameAsStartup matrix (setup-config.mjs)
     const startupApi = { baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic' };
 
     const trSame = computeApiTransition({

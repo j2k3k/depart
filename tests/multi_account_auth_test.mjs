@@ -704,7 +704,7 @@ test('Multi-account end-to-end: signed boundary, RBAC, isolation, SSE partition,
 test('Security audit regressions (Gate Auth, Crypto, Pairing, Proxy, Boundary & CLI)', async (t) => {
     const { isValidPasswordInput } = await import('../server/gate/password.mjs');
     const { parseAuthData } = await import('../server/gate/webauthn.mjs');
-    const { formatHostForUrl } = await import('../server/setup.mjs');
+    const { formatHostForUrl } = await import('../shared/lib/loopback.js');
 
     // L2: parsePasswordHash enforces true 128*r*(N+p+2) memory bound & invalid params never leak semaphore
     assert.equal(

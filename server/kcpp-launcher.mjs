@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { safeMkdirSync, spawnWithLogFile } from './platform.mjs';
 import { readOrCreateSecretFile } from './util.mjs';
-import { probeLocalEndpoint } from './setup.mjs';
+import { probeLocalEndpoint } from './setup-probe.mjs';
 import { discoverModels } from './relay/models.mjs';
 import { loadModelProfiles } from './relay/model-profiles.mjs';
 

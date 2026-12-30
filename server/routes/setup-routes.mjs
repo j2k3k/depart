@@ -13,10 +13,16 @@ import {
     buildPatchedAddonConfig,
     buildPatchedApiConfig,
     buildPatchedSetupConfig,
-    checkOptionalModulesReady,
     computeAddonTransition,
     computeApiTransition,
     computeSetupTransition,
+    stripCtrl,
+    validateAddonSetupInput,
+    validateRemoteApiInput,
+    validateSetupInput,
+} from '../setup-config.mjs';
+import {
+    checkOptionalModulesReady,
     detectLocalBackends,
     isRelayBusy,
     previewLocalTtsVoice,
@@ -29,11 +35,7 @@ import {
     serializeCurrentSetup,
     serializePainterStatus,
     serializeTtsStatus,
-    stripCtrl,
-    validateAddonSetupInput,
-    validateRemoteApiInput,
-    validateSetupInput,
-} from '../setup.mjs';
+} from '../setup-probe.mjs';
 import { createRemoteEngine } from '../relay/remote-api.mjs';
 import { REMOTE_ROUTES, REMOTE_TRIES_MODES } from '../../shared/lib/remote-providers.js';
 import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
