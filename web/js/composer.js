@@ -12,12 +12,11 @@
  * - Without a mode selected (or after tapping the active mode OFF), Go runs Continue in 1 tap.
  */
 import { formatInput, sayLeadFor } from '../../shared/lib/text.js';
-import { orderExpressionSlots, shortMoodLabel } from '../../shared/lib/pictures.js';
 import { html, raw, setHtml } from './html.js';
-import { normalizeImageUrl } from './painter.js';
 import { DESKTOP_DOCK_BP } from './shortcuts.js';
 import { isAppLocked } from './gate-ui.js';
 import { EXCHANGE_VIBES, SAY_TONES } from '../../shared/prompt-presets.mjs';
+import { createSeeCastController } from './composer-see-cast.js';
 
 const MODES = [
     ['do', 'Do'],
@@ -47,19 +46,6 @@ const LATER_CHOICES = [
     'A week later',
 ];
 
-const REFS_OFF_COPY = {
-    try: 'Portraits off in a Try',
-    nsfw: 'Portraits off with NSFW on',
-    model: 'Portraits off for this picture model',
-};
-
-function renderAvatarXs(url, name) {
-    const clean = normalizeImageUrl(url);
-    if (clean) return html`<img class="dep-avatar-xs" src="${clean}" alt="" />`;
-    const initial = String(name || '?').trim().charAt(0).toUpperCase() || '?';
-    return html`<span class="dep-avatar-xs" aria-hidden="true">${initial}</span>`;
-}
-
 export function createComposer({
     els,
     store,
@@ -87,71 +73,34 @@ export function createComposer({
     let lastActiveMode = 'do';
     let lastRenderedMode = '';
     let lastStripSig = '';
-    let lastCastTokenSig = '';
     let lastLeadText = '';
     let draftSaveTimer = 0;
-    let seeDebounceTimer = 0;
-    let seeOverrides = { excluded: new Set(), moods: {} };
-    let activeCastKey = '';
-    let lastSeePreview = undefined;
     let lastSessionGen = store.state.session.generation;
     let resizeRaf = 0;
     let lastHeight = 52;
     let lastTextLen = 0;
     let renderedHasDraft = false;
     const isTurnBusy = () => Boolean(store.state.generating.active || store.state.generating.submitting);
-    const hasSeeOverrides = () => seeOverrides.excluded.size > 0 || Object.keys(seeOverrides.moods).length > 0;
     const leadWidthCache = new Map();
     globalThis.document?.fonts?.ready?.then?.(() => { leadWidthCache.clear(); });
 
-    function cancelSeeDebounce() {
-        if (!seeDebounceTimer) return;
-        clearTimeout(seeDebounceTimer);
-        seeDebounceTimer = 0;
-    }
+    const seeCast = createSeeCastController({
+        btnSeeCast: els.btnSeeCast,
+        onPreviewSeeShot,
+        onRefresh: () => {
+            if (store.state.composerOpen && currentMode() === 'see') render();
+        },
+    });
 
-    function resetSeePreview() {
-        cancelSeeDebounce();
-        seeOverrides = { excluded: new Set(), moods: {} };
-        activeCastKey = '';
+    function resetSeeCast() {
+        seeCast.reset();
         if (activeStrip === 'cast' || activeStrip === 'cast-mood') activeStrip = '';
-        lastSeePreview = undefined;
     }
 
     store.subscribe?.(['session'], () => {
         lastSessionGen = store.state.session.generation;
-        resetSeePreview();
+        resetSeeCast();
     });
-
-    function computeSeePreview(mature) {
-        if (typeof onPreviewSeeShot !== 'function') {
-            lastSeePreview = null;
-            return null;
-        }
-        const rawPreview = onPreviewSeeShot({
-            seeText: els.input?.value || '',
-            mature: !!mature,
-            overrides: { excluded: new Set(seeOverrides.excluded), moods: { ...seeOverrides.moods } },
-        });
-        lastSeePreview = (rawPreview && rawPreview.available !== false && Array.isArray(rawPreview.cast)) ? rawPreview : null;
-        return lastSeePreview;
-    }
-
-    function memberAvatarUrl(m) {
-        if (!m || m.excluded || seeOverrides.excluded.has(m.key)) return '';
-        return m.avatarUrl || m.displayPortraitUrl || m.resolvedUrl || m.portraitUrl || '';
-    }
-
-    function memberAutoSlot(m, slotsByKey) {
-        if (!m) return null;
-        const key = m.autoPoseKey || '';
-        if (!key) return null;
-        return slotsByKey.get(key) || (m.autoPoseLabel ? { key, label: m.autoPoseLabel } : null);
-    }
-
-    function memberOverrideKey(m) {
-        return (m && Object.hasOwn(seeOverrides.moods, m.key)) ? seeOverrides.moods[m.key] : '';
-    }
 
     function measureLeadWidth(leadEl, lead) {
         const s = store.activeSettings();
@@ -349,20 +298,7 @@ export function createComposer({
         const ideasSig = activeStrip === 'ideas'
             ? (ideaItems === null ? 'loading' : ideaItems.map(i => `${i.mode}:${i.text}`).join('|'))
             : '';
-        const castSig = (activeStrip === 'cast' || activeStrip === 'cast-mood')
-            ? JSON.stringify({
-                activeCastKey,
-                offReason: seePreview?.refCaps?.offReason || '',
-                maxRefs: seePreview?.refCaps?.maxRefs || 0,
-                overridden: hasSeeOverrides(),
-                cast: (seePreview?.cast || []).map(m => [
-                    m.key, m.name, !!m.excluded, memberAvatarUrl(m), !!m.refUsed, m.reason || '',
-                    m.autoPoseKey || '',
-                    memberOverrideKey(m),
-                ]),
-                slots: (seePreview?.slots || []).map(s => `${s.key}:${s.label}`),
-            })
-            : '';
+        const castSig = seeCast.buildStripSig(activeStrip, seePreview);
         const sig = `${activeStrip}|${mode}|${tone}|${vibe}|${moreTones ? 1 : 0}|${canExpand ? 1 : 0}|${ideasInFlight ? 1 : 0}|${ideasSig}|${castSig}`;
         if (lastStripSig === sig) return;
         const prevKind = lastStripSig.split('|', 1)[0];
@@ -399,72 +335,14 @@ export function createComposer({
                 setHtml(els.stripBody, html`
                     ${ideaItems.map(idea => html`<button type="button" class="dep-strip-chip" data-idea="${idea.text}" data-idea-mode="${idea.mode || 'do'}">${idea.text}</button>`)}`);
             }
-        } else if (activeStrip === 'cast') {
-            const cast = seePreview?.cast || [];
-            const slots = orderExpressionSlots(seePreview?.slots);
-            const slotsByKey = new Map(slots.map(s => [s.key, s]));
-            const offReason = seePreview?.refCaps?.offReason || '';
-            const maxRefs = Number(seePreview?.refCaps?.maxRefs) || 0;
-            const statusText = REFS_OFF_COPY[offReason] || '';
-            setHtml(els.stripBody, html`
-                ${statusText && html`<span class="dep-muted dep-strip-status">${statusText}</span>`}
-                ${cast.map((m) => {
-                    const excluded = Boolean(m.excluded || seeOverrides.excluded.has(m.key));
-                    const ovKey = memberOverrideKey(m);
-                    const autoSlot = memberAutoSlot(m, slotsByKey);
-                    const ovLabel = ovKey === 'neutral'
-                        ? 'Neutral'
-                        : (ovKey ? shortMoodLabel(slotsByKey.get(ovKey)?.label || ovKey) : '');
-                    const isOverridden = Boolean(ovKey);
-                    const isCap = !excluded && !offReason && !m.refUsed && m.reason === 'cap';
-                    const usesLora = !excluded && !offReason
-                        && ((m.refUsed && Boolean(m.loraRule?.hasRef))
-                            || (!m.refUsed && m.reason === 'lora' && (Number(seePreview?.refCount) || 0) === 0));
-                    let suffix = 'Auto';
-                    let title = '';
-                    if (excluded) {
-                        suffix = 'Out';
-                        title = `Tap to include ${m.name} again`;
-                    } else if (offReason || (!m.refUsed && !usesLora)) {
-                        suffix = ovLabel ? `${ovLabel} · text only` : 'text only';
-                        if (isCap && maxRefs > 0) title = `Only ${maxRefs} portrait references fit in one picture`;
-                    } else if (usesLora) {
-                        suffix = ovLabel ? `${ovLabel} · LoRA` : (autoSlot ? `${shortMoodLabel(autoSlot.label)} · LoRA` : 'LoRA');
-                    } else if (ovLabel) {
-                        suffix = ovLabel;
-                    } else if (autoSlot) {
-                        suffix = shortMoodLabel(autoSlot.label);
-                    }
-                    return html`<button type="button" class="dep-strip-chip ${isOverridden ? 'is-active' : ''}" style="gap:5px;" data-cast-key="${m.key}"${title ? html` title="${title}"` : ''}>
-                        ${renderAvatarXs(memberAvatarUrl(m), m.name)}
-                        <span>${excluded ? html`<s>${m.name}</s>` : m.name} <span class="${isOverridden ? '' : 'dep-muted'}">&middot; ${suffix}</span></span>
-                    </button>`;
-                })}
-                <a class="dep-strip-chip" style="text-decoration:none;" href="/guide#see-cast-preview" target="_blank" rel="noopener" aria-label="Learn about Cast and moods preview" title="About Cast &amp; moods">?</a>
-                ${hasSeeOverrides() && html`<span class="dep-strip-sep" aria-hidden="true"></span><button type="button" class="dep-strip-chip" data-strip-act="cast-reset">Reset</button>`}`);
-        } else if (activeStrip === 'cast-mood') {
-            const cast = seePreview?.cast || [];
-            const member = cast.find(m => m.key === activeCastKey);
-            const slots = orderExpressionSlots(seePreview?.slots);
-            const slotsByKey = new Map(slots.map(s => [s.key, s]));
-            if (!member) {
-                activeCastKey = '';
-                activeStrip = cast.length ? 'cast' : '';
+        } else if (activeStrip === 'cast' || activeStrip === 'cast-mood') {
+            const res = seeCast.renderStrip(activeStrip, els.stripBody, seePreview);
+            if (res?.fallbackStrip !== undefined) {
+                activeStrip = res.fallbackStrip;
                 lastStripSig = '';
                 renderStrip(mode, hasDraft, seePreview);
                 return;
             }
-            const ovKey = memberOverrideKey(member);
-            const autoSlot = memberAutoSlot(member, slotsByKey);
-            const autoLabel = autoSlot ? `Auto (${shortMoodLabel(autoSlot.label)})` : 'Auto';
-            const chip = (val, label) => html`<button type="button" class="dep-strip-chip ${ovKey === val ? 'is-active' : ''}" data-cast-mood="${val}" aria-pressed="${ovKey === val ? 'true' : 'false'}">${label}</button>`;
-            setHtml(els.stripBody, html`
-                <button type="button" class="dep-strip-chip" data-strip-act="cast-back">${member.name}</button>
-                ${chip('', autoLabel)}
-                ${chip('neutral', 'Neutral')}
-                ${slots.map(sl => chip(sl.key, sl.label))}
-                <span class="dep-strip-sep" aria-hidden="true"></span>
-                <button type="button" class="dep-strip-chip" data-strip-act="cast-leave-out">Leave out</button>`);
         }
 
         if (prevKind !== activeStrip) {
@@ -528,19 +406,16 @@ export function createComposer({
         // Sanitize tone/exchange keys against canonical registries & one-shot See overrides
         if (session.generation !== lastSessionGen) {
             lastSessionGen = session.generation;
-            resetSeePreview();
+            resetSeeCast();
         } else if (lastRenderedMode === 'see' && mode !== 'see') {
-            resetSeePreview();
+            resetSeeCast();
         }
         lastRenderedMode = mode;
 
         if (store.state.sayTone && !TONE_LABELS.has(store.state.sayTone)) store.state.sayTone = '';
         if (store.state.sayExchange && !VIBE_LABELS.has(store.state.sayExchange)) store.state.sayExchange = '';
         if (mode !== 'say' && (activeStrip === 'tone' || activeStrip === 'vibe')) activeStrip = '';
-        if (mode !== 'see' && (activeStrip === 'cast' || activeStrip === 'cast-mood')) {
-            activeStrip = '';
-            activeCastKey = '';
-        }
+        if (mode !== 'see' && (activeStrip === 'cast' || activeStrip === 'cast-mood')) activeStrip = '';
 
         // Sentence-token footer controls
         if (els.modeTrigger) els.modeTrigger.classList.toggle('is-continue', mode === '');
@@ -585,36 +460,14 @@ export function createComposer({
             els.btnSeeNsfw.setAttribute('aria-pressed', String(!!s.seeNsfw));
         }
 
-        const seePreview = (mode === 'see' && composerOpen)
-            ? ((seeDebounceTimer && lastSeePreview !== undefined) ? lastSeePreview : computeSeePreview(s.seeNsfw))
-            : null;
-        if (els.btnSeeCast) {
-            const cast = seePreview?.cast || [];
-            const showCast = mode === 'see' && Boolean(seePreview) && cast.length > 0;
-            els.btnSeeCast.hidden = !showCast;
-            if (!showCast) {
-                lastCastTokenSig = '';
-                if (activeStrip === 'cast' || activeStrip === 'cast-mood') {
-                    activeStrip = '';
-                    activeCastKey = '';
-                }
-            } else {
-                const activeCast = cast.filter(m => !m.excluded && !seeOverrides.excluded.has(m.key));
-                const picks = (activeCast.length ? activeCast : cast).slice(0, 2);
-                const overridden = hasSeeOverrides();
-                els.btnSeeCast.classList.toggle('is-on', overridden);
-                els.btnSeeCast.classList.toggle('is-dim', !overridden);
-                const tokSig = `${activeCast.length}|${overridden ? 1 : 0}|${picks.map(m => `${m.name}:${memberAvatarUrl(m)}`).join('|')}`;
-                if (tokSig !== lastCastTokenSig) {
-                    lastCastTokenSig = tokSig;
-                    setHtml(els.btnSeeCast, html`
-                        ${picks.map(m => renderAvatarXs(memberAvatarUrl(m), m.name))}
-                        <span>Cast ${activeCast.length}</span>
-                        ${overridden && html`<span class="dep-draft-dot" aria-hidden="true"></span>`}
-                        <span class="dep-caret" aria-hidden="true">&#9662;</span>`);
-                }
-            }
-        }
+        const { preview: seePreview, closeStrip } = seeCast.sync({
+            mode,
+            text: els.input?.value || '',
+            mature: !!s.seeNsfw,
+            open: composerOpen,
+            activeStrip,
+        });
+        if (closeStrip) activeStrip = '';
 
         renderStrip(mode, hasDraft, seePreview);
         syncStripOverflow();
@@ -652,7 +505,7 @@ export function createComposer({
     function clearInput() {
         clearTimeout(draftSaveTimer);
         draftSaveTimer = 0;
-        resetSeePreview();
+        resetSeeCast();
         els.input.value = '';
         activeStrip = '';
         lastLeadText = '';
@@ -661,10 +514,9 @@ export function createComposer({
 
     function close() {
         flushDraftSave();
-        cancelSeeDebounce();
+        seeCast.cancelDebounce();
         store.state.composerOpen = false;
         activeStrip = '';
-        activeCastKey = '';
         els.input.blur();
         render();
         viewport?.sync();
@@ -692,12 +544,10 @@ export function createComposer({
         const exchange = (mode === 'say' && store.activeSettings().rulesEnabled !== false)
             ? (store.state.sayExchange || '')
             : '';
-        const overrides = mode === 'see' && hasSeeOverrides()
-            ? { excluded: new Set(seeOverrides.excluded), moods: { ...seeOverrides.moods } }
-            : null;
+        const overrides = mode === 'see' ? seeCast.getOverrides() : null;
         // Tone & See cast overrides are one-shot; Exchange vibe stays sticky until set Off
         if (mode === 'say') store.state.sayTone = '';
-        if (mode === 'see') resetSeePreview();
+        if (mode === 'see') resetSeeCast();
         clearTimeout(draftSaveTimer);
         draftSaveTimer = 0;
         activeStrip = '';
@@ -845,30 +695,17 @@ export function createComposer({
         els.input.focus();
     });
     els.btnSeeNsfw?.addEventListener('click', () => {
-        cancelSeeDebounce();
+        seeCast.cancelDebounce();
         store.updateSetting('seeNsfw', !store.activeSettings().seeNsfw);
         onPersistSettings?.();
         render();
     });
     els.btnSeeCast?.addEventListener('click', () => {
-        cancelSeeDebounce();
-        if (activeStrip === 'cast' || activeStrip === 'cast-mood') {
-            activeStrip = '';
-            activeCastKey = '';
-        } else {
-            activeCastKey = '';
-            activeStrip = 'cast';
-        }
+        activeStrip = seeCast.toggleToken(activeStrip);
         render();
     });
     els.btnStripBack?.addEventListener('click', () => {
-        if (activeStrip === 'cast-mood') {
-            activeCastKey = '';
-            activeStrip = 'cast';
-        } else {
-            activeStrip = '';
-            activeCastKey = '';
-        }
+        activeStrip = seeCast.handleBack(activeStrip);
         render();
     });
 
@@ -876,54 +713,13 @@ export function createComposer({
     els.stripBody?.addEventListener('click', (e) => {
         const btn = e.target?.closest?.('button');
         if (!btn) return;
-        const { mode: clickedMode, tone, vibe, later, idea, ideaMode, stripAct, castKey, castMood } = btn.dataset;
-
-        if (castKey !== undefined) {
-            if (seeOverrides.excluded.has(castKey)) {
-                seeOverrides.excluded.delete(castKey);
-                activeCastKey = '';
-                activeStrip = 'cast';
-            } else {
-                activeCastKey = castKey;
-                activeStrip = 'cast-mood';
-            }
+        const castClick = seeCast.handleStripClick(btn.dataset);
+        if (castClick.handled) {
+            activeStrip = castClick.nextStrip;
             render();
             return;
         }
-        if (castMood !== undefined) {
-            if (activeCastKey) {
-                if (!castMood) delete seeOverrides.moods[activeCastKey];
-                else seeOverrides.moods[activeCastKey] = castMood;
-                seeOverrides.excluded.delete(activeCastKey);
-            }
-            activeCastKey = '';
-            activeStrip = 'cast';
-            render();
-            return;
-        }
-        if (stripAct === 'cast-back') {
-            activeCastKey = '';
-            activeStrip = 'cast';
-            render();
-            return;
-        }
-        if (stripAct === 'cast-leave-out') {
-            if (activeCastKey) {
-                seeOverrides.excluded.add(activeCastKey);
-                delete seeOverrides.moods[activeCastKey];
-            }
-            activeCastKey = '';
-            activeStrip = 'cast';
-            render();
-            return;
-        }
-        if (stripAct === 'cast-reset') {
-            seeOverrides = { excluded: new Set(), moods: {} };
-            activeCastKey = '';
-            activeStrip = 'cast';
-            render();
-            return;
-        }
+        const { mode: clickedMode, tone, vibe, later, idea, ideaMode, stripAct } = btn.dataset;
 
         if (clickedMode !== undefined) {
             const cur = currentMode();
@@ -992,7 +788,6 @@ export function createComposer({
     globalThis.document?.addEventListener('pointerdown', (e) => {
         if (activeStrip && !e.target.closest?.('#composerStrip, #composerFooter')) {
             activeStrip = '';
-            activeCastKey = '';
             render();
         }
         if (retryMenuOpen && !e.target.closest?.('#retryGroup')) {
@@ -1013,7 +808,6 @@ export function createComposer({
         let needsFullRender = false;
         if (activeStrip) {
             activeStrip = '';
-            activeCastKey = '';
             needsFullRender = true;
         }
         if (hasDraft && currentMode() === '') {
@@ -1021,13 +815,7 @@ export function createComposer({
             needsFullRender = true;
         }
         scheduleDraftSave(val);
-        if (currentMode() === 'see' && typeof onPreviewSeeShot === 'function') {
-            cancelSeeDebounce();
-            seeDebounceTimer = setTimeout(() => {
-                seeDebounceTimer = 0;
-                if (store.state.composerOpen && currentMode() === 'see') render();
-            }, 250);
-        }
+        seeCast.schedulePreview(currentMode(), val);
         if (needsFullRender) {
             render();
         } else if (hasDraft !== renderedHasDraft) {
@@ -1047,7 +835,6 @@ export function createComposer({
     function closePopover() {
         if (!activeStrip && !retryMenuOpen) return false;
         activeStrip = '';
-        activeCastKey = '';
         retryMenuOpen = false;
         render();
         return true;
