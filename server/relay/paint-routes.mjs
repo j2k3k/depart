@@ -14,11 +14,11 @@ import { sanitizePaintItem } from './painter.mjs';
 import { detectImageExtension } from './painter-http.mjs';
 import { TENANT_LIMITS, tenantContext } from './tenant.mjs';
 import { resolveStoryWorldRules } from '../../shared/lib/world-rules.js';
-import { REF_TAG_RE } from '../../shared/lib/pictures.js';
+import { REF_TAG_RE, isSafeAltRefKey } from '../../shared/lib/pictures.js';
 import { STAGED_PICTURE_PREFIX, STAGED_FILE_RE } from '../../shared/lib/constants.js';
 
 const SAFE_LORAS_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}\.json$/i;
-const SAFE_LORA_POSE_KEY_RE = /^ref_[a-z0-9][a-z0-9_-]{0,59}$/i;
+const AUTO_LORA_POSE_KEY_RE = /^ref_[a-z0-9]/i;
 const MAX_LORAS_FILE_BYTES = 512 * 1024;
 const MAX_LORAS_ENTRIES = 256;
 const MAX_LORA_ENTRY_KEYS = 32;
@@ -104,7 +104,7 @@ function readLoraChars(modelPath, lorasFile) {
         if (!hasLora && !(hasRef && (refOnly || refAlways))) continue;
         const poseKeys = [];
         for (const [k, v] of Object.entries(r).slice(0, MAX_LORA_ENTRY_KEYS)) {
-            if (SAFE_LORA_POSE_KEY_RE.test(k) && k !== 'ref_only' && k !== 'ref_always' && exists(v)) {
+            if (AUTO_LORA_POSE_KEY_RE.test(k) && isSafeAltRefKey(k) && exists(v)) {
                 poseKeys.push(k);
             }
         }

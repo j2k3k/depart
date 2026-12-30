@@ -34,12 +34,19 @@ DEFAULT_SAME_FEATURES = "the same face, colouring and build"
 SCENE_SCALE = 0.7
 QWEN_GROUP = ("qwen-image-2.1-turbo",)
 VALID_EDIT_MODES = ("tweak", "derive", "pose", "scene_tweak")
-_SAFE_ALT_REF_KEY_RE = re.compile(r"^ref_[a-z0-9][a-z0-9_-]{0,59}$", re.I)
-_RESERVED_REF_KEYS = frozenset({"ref_only", "ref_always"})
+_SAFE_ALT_REF_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z", re.I)
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_RESERVED_REF_KEYS = frozenset({
+    "__proto__", "prototype", "constructor", "tostring", "valueof",
+    "hasownproperty", "isprototypeof", "propertyisenumerable", "tolocalestring",
+    "path", "ref", "ref_only", "ref_always", "neutral",
+    "name", "trigger", "scale", "scene_scale", "addon_first", "zimage",
+    "who", "line", "same", "plain", "plain_plural", "is", "looks", "person",
+})
 
 
 def _is_safe_alt_ref_key(key):
-    return bool(isinstance(key, str) and _SAFE_ALT_REF_KEY_RE.match(key) and key.lower() not in _RESERVED_REF_KEYS)
+    return bool(isinstance(key, str) and _SAFE_ALT_REF_KEY_RE.fullmatch(key) and key.lower() not in _RESERVED_REF_KEYS)
 _STANDARD_MOOD_PRESETS = {
     "ref_terrified": ("terrified", r"\b(?:terrif|horrif|petrif|panic|cower|huddl|sobb|weep|wail|crying|bawl|devastat|heartbroken|hysteric|frantic|shriek|tearful|tears)\w*\b"),
     "ref_smiling": ("smiling", r"\b(?:smil|grin|beam|smirk|chuckl|giggl|laugh|delight|joy|cheerful|happy|happily|pleased|amused|fondly)\w*\b"),
@@ -66,16 +73,16 @@ _OBJECT_PREP_RE = re.compile(r"\b(?:at|to|toward|towards|near|beside|behind|by|f
 _BRACE_QUANT_RE = re.compile(r"\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}")
 
 
-def _parse_quantifier_at(pattern, index):
+def _parse_quantifier_detail_at(pattern, index):
     if index >= len(pattern):
-        return False, False, False, index
+        return False, False, False, 1, index
     ch = pattern[index]
     if ch in ("*", "+"):
         nxt = index + 2 if (index + 1 < len(pattern) and pattern[index + 1] in ("?", "+")) else index + 1
-        return True, True, True, nxt
+        return True, True, True, float("inf"), nxt
     if ch == "?":
         nxt = index + 2 if (index + 1 < len(pattern) and pattern[index + 1] in ("?", "+")) else index + 1
-        return True, False, False, nxt
+        return True, False, False, 1, nxt
     if ch == "{":
         m = _BRACE_QUANT_RE.match(pattern, index)
         if m:
@@ -85,15 +92,35 @@ def _parse_quantifier_at(pattern, index):
             nxt = m.end()
             if nxt < len(pattern) and pattern[nxt] in ("?", "+"):
                 nxt += 1
-            return True, max_n > 1, max_n > 8, nxt
-    return False, False, False, index
+            return True, max_n > 1, max_n > 8, max_n, nxt
+    return False, False, False, 1, index
+
+
+def _parse_quantifier_at(pattern, index):
+    is_q, rep_multi, unbounded_or_large, _max_reps, nxt = _parse_quantifier_detail_at(pattern, index)
+    return is_q, rep_multi, unbounded_or_large, nxt
 
 
 def _is_unsafe_regex_pattern(pattern):
-    stack = [{"has_quant": False, "has_alt": False, "has_rep_group": False, "branch_opts": 0, "max_branch_opts": 0}]
+    def _new_frame():
+        return {
+            "has_quant": False,
+            "has_rep_quant": False,
+            "has_non_space_rep_quant": False,
+            "has_non_space_atom": False,
+            "has_alt": False,
+            "has_rep_group": False,
+            "branch_opts": 0,
+            "max_branch_opts": 0,
+            "branch_reps": 0,
+            "max_branch_reps": 0,
+        }
+
+    stack = [_new_frame()]
     in_class = False
     rep_quants = 0
     prev_was_quant = False
+    prev_was_space_escape = False
     i = 0
     n = len(pattern)
     while i < n:
@@ -104,24 +131,32 @@ def _is_unsafe_regex_pattern(pattern):
             nxt = pattern[i + 1]
             if not in_class and (("1" <= nxt <= "9") or nxt == "k"):
                 return True
+            if not in_class:
+                prev_was_space_escape = nxt == "s"
+                if nxt not in ("s", "b", "B"):
+                    stack[-1]["has_non_space_atom"] = True
             i += 2
             prev_was_quant = False
             continue
         if in_class:
             if ch == "]":
                 in_class = False
+                prev_was_space_escape = False
+                stack[-1]["has_non_space_atom"] = True
             i += 1
             continue
         if ch == "[":
             in_class = True
             prev_was_quant = False
+            prev_was_space_escape = False
             i += 1
             continue
         if ch == "(":
             if len(stack) >= 9:
                 return True
-            stack.append({"has_quant": False, "has_alt": False, "has_rep_group": False, "branch_opts": 0, "max_branch_opts": 0})
+            stack.append(_new_frame())
             prev_was_quant = False
+            prev_was_space_escape = False
             if i + 1 < n and pattern[i + 1] == "?":
                 if i + 2 < n and pattern[i + 2] == "P":
                     if i + 3 < n and pattern[i + 3] == "=":
@@ -153,7 +188,11 @@ def _is_unsafe_regex_pattern(pattern):
             if top["branch_opts"] > top["max_branch_opts"]:
                 top["max_branch_opts"] = top["branch_opts"]
             top["branch_opts"] = 0
+            if top["branch_reps"] > top["max_branch_reps"]:
+                top["max_branch_reps"] = top["branch_reps"]
+            top["branch_reps"] = 0
             prev_was_quant = False
+            prev_was_space_escape = False
             i += 1
             continue
         if ch == ")":
@@ -162,19 +201,32 @@ def _is_unsafe_regex_pattern(pattern):
             group = stack.pop()
             parent = stack[-1]
             group_opts = max(group["max_branch_opts"], group["branch_opts"])
-            is_q, rep_multi, unbounded_or_large, nxt = _parse_quantifier_at(pattern, i + 1)
+            group_reps = max(group["max_branch_reps"], group["branch_reps"])
+            is_q, rep_multi, unbounded_or_large, max_reps, nxt = _parse_quantifier_detail_at(pattern, i + 1)
             if is_q:
                 if rep_multi:
                     rep_quants += 1
                     if rep_quants > 16:
                         return True
+                    parent["branch_reps"] += group_reps + 1
+                    if parent["branch_reps"] > 5:
+                        return True
                 else:
                     parent["branch_opts"] += group_opts + 1
                     if parent["branch_opts"] > 12:
                         return True
+                    parent["branch_reps"] += group_reps
+                    if parent["branch_reps"] > 5:
+                        return True
                 if unbounded_or_large and (group["has_quant"] or group["has_alt"]):
                     return True
                 if rep_multi and group["has_rep_group"]:
+                    return True
+                if (
+                    rep_multi
+                    and group["has_rep_quant"]
+                    and (group_reps >= 2 or (max_reps > 4 and (group["has_non_space_rep_quant"] or not group["has_non_space_atom"])))
+                ):
                     return True
                 i = nxt
                 prev_was_quant = True
@@ -182,16 +234,26 @@ def _is_unsafe_regex_pattern(pattern):
                 parent["branch_opts"] += group_opts
                 if parent["branch_opts"] > 12:
                     return True
+                parent["branch_reps"] += group_reps
+                if parent["branch_reps"] > 5:
+                    return True
                 i += 1
                 prev_was_quant = False
+            prev_was_space_escape = False
             if group["has_quant"] or is_q:
                 parent["has_quant"] = True
+            if group["has_rep_quant"] or rep_multi:
+                parent["has_rep_quant"] = True
+            if group["has_non_space_rep_quant"]:
+                parent["has_non_space_rep_quant"] = True
+            if group["has_non_space_atom"]:
+                parent["has_non_space_atom"] = True
             if group["has_alt"]:
                 parent["has_alt"] = True
             if group["has_rep_group"] or rep_multi:
                 parent["has_rep_group"] = True
             continue
-        is_q, rep_multi, _unbounded, nxt = _parse_quantifier_at(pattern, i)
+        is_q, rep_multi, _unbounded, _max_reps, nxt = _parse_quantifier_detail_at(pattern, i)
         if is_q:
             if prev_was_quant:
                 return True
@@ -200,6 +262,12 @@ def _is_unsafe_regex_pattern(pattern):
                 rep_quants += 1
                 if rep_quants > 16:
                     return True
+                top["branch_reps"] += 1
+                if top["branch_reps"] > 5:
+                    return True
+                top["has_rep_quant"] = True
+                if not prev_was_space_escape:
+                    top["has_non_space_rep_quant"] = True
             else:
                 top["branch_opts"] += 1
                 if top["branch_opts"] > 12:
@@ -207,8 +275,12 @@ def _is_unsafe_regex_pattern(pattern):
             top["has_quant"] = True
             i = nxt
             prev_was_quant = True
+            prev_was_space_escape = False
             continue
+        if not ch.isspace() and ch not in ("^", "$"):
+            stack[-1]["has_non_space_atom"] = True
         prev_was_quant = False
+        prev_was_space_escape = False
         i += 1
     return in_class or len(stack) != 1
 
@@ -268,7 +340,8 @@ def _compile_pose_states(raw):
         match_re = _safe_regex(raw_match, max_len=_MAX_MATCH_REGEX_LEN) if raw_match else None
         if not sid or (not trigger and match_re is None):
             continue
-        raw_alt_key = str(entry.get("altRefKey") or "").strip()
+        raw_alt_val = entry.get("altRefKey")
+        raw_alt_key = raw_alt_val.strip() if isinstance(raw_alt_val, str) and not _CTRL_CHAR_RE.search(raw_alt_val) else ""
         alt_key = raw_alt_key if _is_safe_alt_ref_key(raw_alt_key) else ""
         compiled = _pose_entry(
             sid,
@@ -292,7 +365,8 @@ def _compile_pose_states(raw):
         for entry in raw_moods[:16]:
             if not isinstance(entry, dict):
                 continue
-            key = str(entry.get("key") or "").strip()
+            raw_key = entry.get("key")
+            key = raw_key.strip() if isinstance(raw_key, str) and not _CTRL_CHAR_RE.search(raw_key) else ""
             if not _is_safe_alt_ref_key(key):
                 continue
             extra_pat = str(entry.get("matchPattern") or "").strip()
@@ -555,7 +629,10 @@ def _lower_name(entry, *keys):
 
 
 def _has_alt_ref(rule, key):
-    return bool(_is_safe_alt_ref_key(key) and rule.get(key) and os.path.exists(str(rule[key])))
+    if not _is_safe_alt_ref_key(key):
+        return False
+    val = rule.get(key)
+    return bool(isinstance(val, str) and val.strip() and os.path.exists(val))
 
 
 def _apply_plain_species(text, rule):
@@ -646,11 +723,15 @@ def _pose_override_map(item):
     raw_po = item.get("pose_overrides")
     if not isinstance(raw_po, dict):
         return {}
-    return {
-        str(k).strip().lower(): str(v).strip()
-        for k, v in raw_po.items()
-        if isinstance(k, str) and isinstance(v, str) and str(k).strip() and str(v).strip()
-    }
+    out = {}
+    for k, v in raw_po.items():
+        if not isinstance(k, str) or not isinstance(v, str) or _CTRL_CHAR_RE.search(v):
+            continue
+        ck = k.strip().lower()
+        cv = v.strip()
+        if ck and cv:
+            out[ck] = cv
+    return out
 
 
 def _pose_matches_text(pose, text):
@@ -902,7 +983,7 @@ def plan_loras(item, rules, profile=None):
     named = characters_in(prompt, rules)
     if not named:
         return ()
-    if str(item.get("id", "")).startswith("card-"):
+    if str(item.get("id", "")).startswith(("portrait-", "card-")):
         return loras_for(prompt, rules)
     gentle = others_in(prompt, profile) or bool(item.get("_other_people"))
     return tuple(sorted(

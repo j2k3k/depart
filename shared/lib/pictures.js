@@ -312,20 +312,21 @@ export function cardTextWithLooks(contentOrEntry, name = '', looks = '', opts = 
 }
 
 const ALT_REF_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-const RESERVED_ALT_REF_KEY_RE = /^(?:path|ref|ref_only|ref_always)$/i;
+const RESERVED_ALT_REF_KEYS = new Set([
+    '__proto__', 'prototype', 'constructor',
+    ...Object.getOwnPropertyNames(Object.prototype).map(k => k.toLowerCase()),
+    'path', 'ref', 'ref_only', 'ref_always', 'neutral',
+    'name', 'trigger', 'scale', 'scene_scale', 'addon_first', 'zimage',
+    'who', 'line', 'same', 'plain', 'plain_plural', 'is', 'looks', 'person',
+]);
 const SILENT_E_RE = /^[a-z]{2,}[^aeiou]e$/;
 const CONSONANT_Y_RE = /^[a-z]+[^aeiou]y$/;
 const SHORT_CVC_RE = /^[bcdfghjklmnpqrstvwxyz]{1,3}[aeiou]([bcdfgklmnprstz])$/;
 
 /** True when `key` is a safe expression/alt-ref identifier (blocks prototype keys & LoRA metadata fields). */
 export function isSafeAltRefKey(key) {
-    if (typeof key !== 'string') return false;
-    const k = key.trim();
-    return ALT_REF_KEY_RE.test(k)
-        && k !== '__proto__'
-        && k !== 'prototype'
-        && !Object.hasOwn(Object.prototype, k)
-        && !RESERVED_ALT_REF_KEY_RE.test(k);
+    if (typeof key !== 'string' || !ALT_REF_KEY_RE.test(key)) return false;
+    return !RESERVED_ALT_REF_KEYS.has(key.toLowerCase()) && !Object.hasOwn(Object.prototype, key);
 }
 
 /**

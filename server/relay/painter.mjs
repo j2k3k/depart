@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { buildPythonSubprocessEnv, parseLoopbackUrl, safeChmodSync, safeKill } from '../platform.mjs';
-import { applyPromptRewrites, stripRefTags } from '../../shared/lib/pictures.js';
+import { applyPromptRewrites, isSafeAltRefKey, stripRefTags } from '../../shared/lib/pictures.js';
 import { anySignal } from './llm-backend.mjs';
 import { runHttpPaintItem, listHttpImageModels } from './painter-http.mjs';
 import { hasAnyImageModel, listImageModels, resolveImageModel, scanImageCategory } from './image_models.mjs';
@@ -62,9 +62,8 @@ export function sanitizePaintItem(item, { forceNoRefs = false } = {}) {
 }
 
 const VALID_EDIT_MODES = new Set(['tweak', 'derive', 'pose', 'scene_tweak']);
-const SAFE_ALT_REF_KEY_RE = /^ref_[a-z0-9][a-z0-9_-]{0,59}$/i;
 const FORBIDDEN_POSE_KEYS = new Set([
-    '__proto__', 'prototype', 'constructor', 'path', 'ref', 'ref_only', 'ref_always',
+    '__proto__', 'prototype', 'constructor',
     ...Object.getOwnPropertyNames(Object.prototype).map(k => k.toLowerCase()),
 ]);
 
@@ -79,9 +78,8 @@ function isSafePoseOverrideKey(key) {
 
 function isSafePoseOverrideValue(val) {
     if (!val) return false;
-    const lower = val.toLowerCase();
-    if (lower === 'neutral') return true;
-    return SAFE_ALT_REF_KEY_RE.test(val) && !FORBIDDEN_POSE_KEYS.has(lower) && !Object.hasOwn(Object.prototype, val);
+    if (val.toLowerCase() === 'neutral') return true;
+    return isSafeAltRefKey(val);
 }
 
 /** Checks a batch request; returns the cleaned items or throws with a reason. */
@@ -125,7 +123,7 @@ function cleanItems(items, { forceNoRefs = false, isAdmin = false } = {}) {
             const entries = [];
             for (const [k, v] of Object.entries(item.pose_overrides).slice(0, 64)) {
                 if (entries.length >= 8) break;
-                if (typeof k !== 'string' || typeof v !== 'string') continue;
+                if (typeof k !== 'string' || typeof v !== 'string' || /[\x00-\x1f\x7f]/.test(v)) continue;
                 const cleanKey = cleanNameToken(k).toLowerCase();
                 const cleanVal = v.trim();
                 if (!isSafePoseOverrideKey(cleanKey) || !isSafePoseOverrideValue(cleanVal)) continue;

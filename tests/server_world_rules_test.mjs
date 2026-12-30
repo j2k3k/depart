@@ -2374,3 +2374,419 @@ print('PAINTER_UNIT_OK')
     assert.equal(pyRes.status, 0, `painter.py unit gate failed: ${pyRes.stderr || pyRes.stdout}`);
     assert.match(pyRes.stdout, /PAINTER_UNIT_OK/);
 });
+
+test('B-PAINT-1: custom World Rules poseState.altRefKey works end-to-end across JS/server/Python while keeping ^ref_ for loras.json auto-discovery and blocking unsafe keys', async (t) => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const express = (await import('express')).default;
+    const { isSafeAltRefKey, resolveShotCast } = await import('../shared/lib/pictures.js');
+    const { registerPaintRoutes } = await import('../server/relay/paint-routes.mjs');
+    const { createMemoryStore } = await import('../server/relay/memory.mjs');
+
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const painterPy = path.join(rootDir, 'server', 'relay', 'painter.py');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-bpaint1-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. JS pictures.js validation & resolveShotCast custom altRefKey support
+    await t.test('pictures.js accepts safe custom altRefKey and rejects unsafe/reserved keys', () => {
+        for (const good of ['battle_stance', 'wings_out', 'combat-ready-2', 'ref_smiling']) {
+            assert.equal(isSafeAltRefKey(good), true, `isSafeAltRefKey must accept ${JSON.stringify(good)}`);
+        }
+        for (const bad of [
+            '../evil', 'a/b', 'a\\b', 'battle_stance\n', 'battle\x00stance', '_alt_pose', '-bad',
+            '__proto__', 'prototype', 'constructor', 'toString', 'path', 'ref', 'ref_only', 'ref_always',
+            'neutral', 'trigger', 'addon_first', 'a'.repeat(65), '',
+        ]) {
+            assert.equal(isSafeAltRefKey(bad), false, `isSafeAltRefKey must reject ${JSON.stringify(bad)}`);
+        }
+    });
+
+    const rulesObj = normalizeWorldRules({
+        enabled: true,
+        name: 'Custom Pose World',
+        painter: {
+            poseStates: [
+                { id: 'battle', altRefKey: 'battle_stance', matchPattern: '\\bsword\\b' },
+                { id: 'wings', altRefKey: 'wings_out', matchPattern: '\\bwings\\b' },
+                { id: 'evil', altRefKey: '../evil', matchPattern: '\\bevil\\b' },
+            ],
+        },
+    });
+    assert.equal(rulesObj.painter.poseStates[0].altRefKey, 'battle_stance');
+    assert.equal(rulesObj.painter.poseStates[1].altRefKey, 'wings_out');
+    assert.equal(rulesObj.painter.poseStates[2].altRefKey, undefined);
+
+    const shot = resolveShotCast({
+        seeText: 'Mira draws her sword on the quay.',
+        entries: [{
+            uid: 1,
+            comment: 'Mira',
+            depart_type: 'character',
+            key: ['Mira'],
+            depart_portrait: { url: 'user/images/mira.png' },
+            depart_pose_portraits: { battle_stance: { url: 'user/images/mira_battle.png' } },
+        }],
+        painterRules: rulesObj.painter,
+        refCaps: { refsEnabled: true, maxRefs: 4, offReason: '' },
+    });
+    assert.equal(shot.poseOverrides.mira, 'battle_stance');
+
+    // 2. server/relay/painter.mjs cleanItems preserves custom altRefKey in pose_overrides and rejects unsafe keys
+    const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+    );
+    const captureLog = path.join(tmp, 'stdin.jsonl');
+    const fakeScript = path.join(tmp, 'fake_painter.mjs');
+    fs.writeFileSync(fakeScript, `
+import fs from 'node:fs';
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const job = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify(job) + '\\n');
+const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+emit({ event: 'loaded', seconds: 0.01 });
+for (const it of job.items) {
+    emit({ event: 'done', id: it.id, seconds: 0.01, jpeg: ${JSON.stringify(tinyPng.toString('base64'))} });
+}
+emit({ event: 'finished', seconds: 0.02 });
+`);
+    const fakeModelDir = path.join(tmp, 'zimage', 'mflux-4bit');
+    fs.mkdirSync(fakeModelDir, { recursive: true });
+    await t.test('painter.mjs preserves safe custom altRefKey in pose_overrides and drops unsafe keys', async () => {
+        const painter = createPainter({
+            provider: 'mflux',
+            python: process.execPath,
+            script: fakeScript,
+            model: fakeModelDir,
+            unloadLlm: false,
+            keepWarm: false,
+            log: () => {},
+        });
+        try {
+            const jobId = painter.start({
+                user: 'alice',
+                role: 'admin',
+                chat: 'BattleStory',
+                avatar: 'Depart Narrator.png',
+                painterRules: rulesObj.painter,
+                items: [{
+                    id: 'p-custom-alt',
+                    prompt: 'Mira draws her sword on the quay.',
+                    pose_overrides: {
+                        Mira: 'battle_stance',
+                        Pipkin: 'wings_out',
+                        Bram: 'neutral',
+                        BadTrav: '../evil',
+                        BadCtrl: 'battle_stance\n',
+                        BadPath: 'path',
+                        BadProto: 'constructor',
+                        BadFlag: 'ref_only',
+                    },
+                }],
+                save: (name) => `user/images/Depart/${name}`,
+            });
+            for (let i = 0; i < 100 && !['done', 'failed'].includes(painter.status(jobId, 'alice')?.phase); i++) {
+                await new Promise(r => setTimeout(r, 20));
+            }
+            assert.equal(painter.status(jobId, 'alice')?.phase, 'done');
+            const dispatched = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim());
+            assert.deepEqual(
+                dispatched.items[0].pose_overrides,
+                { mira: 'battle_stance', pipkin: 'wings_out', bram: 'neutral' },
+                'painter.mjs must preserve safe custom altRefKey values and drop unsafe/reserved keys',
+            );
+        } finally {
+            await painter.close();
+        }
+    });
+
+    // 3. server/relay/paint-routes.mjs keeps ^ref_ ONLY for loras.json auto-discovery (and blocks case-variant REF_ONLY)
+    const zimageDir = path.join(tmp, 'zimage');
+    const miraLora = path.join(zimageDir, 'mira.safetensors');
+    const miraRef = path.join(zimageDir, 'mira.png');
+    const miraSmile = path.join(zimageDir, 'mira_smile.png');
+    const miraBattle = path.join(zimageDir, 'mira_battle.png');
+    const miraWings = path.join(zimageDir, 'mira_wings.png');
+    for (const f of [miraLora, miraRef, miraSmile, miraBattle, miraWings]) {
+        fs.writeFileSync(f, tinyPng);
+    }
+    fs.writeFileSync(path.join(zimageDir, 'loras.json'), JSON.stringify([
+        {
+            name: 'Mira',
+            trigger: 'mira_tok',
+            path: miraLora,
+            ref: miraRef,
+            ref_smiling: miraSmile,
+            battle_stance: miraBattle,
+            wings_out: miraWings,
+            REF_ONLY: miraRef,
+            'ref_../evil': miraRef,
+            ref_: miraRef,
+            ref_always: true,
+        },
+    ]));
+    await t.test('paint-routes.mjs keeps ^ref_ ONLY for loras.json auto-discovery', () => {
+        const pingRouter = express.Router();
+        const pingCtl = registerPaintRoutes(pingRouter, {
+            painter: {
+                provider: 'mflux',
+                model: fakeModelDir,
+                problems: () => [],
+                onEvictUser: () => {},
+                onClose: () => {},
+            },
+            engine: null,
+            memory: createMemoryStore(),
+            userKey: () => 'alice',
+            matchesTry: () => true,
+            staleTry: (r) => r.sendStatus(409),
+        });
+        try {
+            const pingLayer = pingRouter.stack.find(l => l.route?.path === '/paint/ping' && l.route.methods.get);
+            let pingBody = null;
+            pingLayer.route.stack[0].handle(
+                { query: { lorasFile: 'loras.json' }, user: { profile: { handle: 'alice', role: 'admin' } }, headers: {} },
+                { json: (d) => { pingBody = d; } },
+            );
+            assert.deepEqual(
+                pingBody?.loraChars?.[0]?.poseKeys,
+                ['ref_smiling'],
+                'loras.json auto-discovery must keep ^ref_ prefix and reject non-ref_, case-variant REF_ONLY, ref_, and traversal keys',
+            );
+        } finally {
+            pingCtl.clearAllStaged();
+        }
+    });
+
+    // 4. Python server/relay/painter.py accepts custom altRefKey end-to-end and rejects unsafe/reserved keys fail-closed
+    await t.test('painter.py resolves custom altRefKey end-to-end and rejects unsafe/reserved keys', () => {
+        const pyRes = spawnSync('python3', ['-c', `
+import importlib.util, sys
+
+spec = importlib.util.spec_from_file_location('painter_b1', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mira_ref, mira_battle, mira_wings, mira_lora = sys.argv[2:6]
+
+for good in ('battle_stance', 'wings_out', 'combat-ready-2', 'ref_smiling'):
+    assert mod._is_safe_alt_ref_key(good), f'Python must accept custom altRefKey {good!r}'
+for bad in (
+    '../evil', 'a/b', 'battle_stance\\n', 'battle\\x00stance', '_alt_pose', '-bad',
+    '__proto__', 'prototype', 'constructor', 'toString', 'path', 'ref', 'ref_only',
+    'ref_always', 'neutral', 'trigger', 'addon_first', 'a' * 65, '',
+):
+    assert not mod._is_safe_alt_ref_key(bad), f'Python must reject unsafe altRefKey {bad!r}'
+
+rules = [{
+    'name': 'Mira',
+    'trigger': 'mira_tok',
+    'path': mira_lora,
+    'ref': mira_ref,
+    'battle_stance': mira_battle,
+    'wings_out': mira_wings,
+    'ref_always': True,
+}]
+
+prof = mod.compile_painter_profile({
+    'poseStates': [
+        {'id': 'battle', 'altRefKey': 'battle_stance', 'matchPattern': r'\\bsword\\b'},
+        {'id': 'wings', 'altRefKey': 'wings_out', 'matchPattern': r'\\bwings\\b'},
+        {'id': 'evil', 'altRefKey': '../evil', 'matchPattern': r'\\bevil\\b'},
+        {'id': 'hijack', 'altRefKey': 'path', 'matchPattern': r'\\bhijack\\b'},
+    ],
+    'moodWords': [
+        {'key': 'battle_stance', 'label': 'Battle', 'matchPattern': r'\\bblade\\b'},
+    ],
+})
+by_id = {p['id']: p for p in prof['poses']}
+assert by_id['battle']['alt_ref_key'] == 'battle_stance', by_id
+assert by_id['wings']['alt_ref_key'] == 'wings_out', by_id
+assert by_id['evil']['alt_ref_key'] == '', by_id
+assert by_id['hijack']['alt_ref_key'] == '', by_id
+
+# Auto-match via poseState + moodWords selects battle_stance ref
+refs_auto = mod.klein_refs({'prompt': 'mira_tok, Mira draws her sword.', 'refs': True}, rules, True, prof)
+assert len(refs_auto) == 1 and refs_auto[0]['ref'] == mira_battle, refs_auto
+
+refs_mw = mod.klein_refs({'prompt': 'mira_tok, Mira raises her blade.', 'refs': True}, rules, True, prof)
+assert len(refs_mw) == 1 and refs_mw[0]['ref'] == mira_battle, refs_mw
+
+# Explicit pose_overrides selects wings_out even with empty profile
+refs_ov = mod.klein_refs({
+    'prompt': 'mira_tok, Mira stands quietly.',
+    'refs': True,
+    'pose_overrides': {'mira': 'wings_out'},
+}, rules, True, mod.compile_painter_profile({}))
+assert len(refs_ov) == 1 and refs_ov[0]['ref'] == mira_wings, refs_ov
+
+# Unsafe pose_overrides fall back fail-closed to base ref
+for unsafe_key in ('../evil', 'path', 'battle_stance\\n', 'ref_only'):
+    refs_bad = mod.klein_refs({
+        'prompt': 'mira_tok, Mira stands quietly.',
+        'refs': True,
+        'pose_overrides': {'mira': unsafe_key},
+    }, rules, True, prof)
+    assert len(refs_bad) == 1 and refs_bad[0]['ref'] == mira_ref, (unsafe_key, refs_bad)
+
+print('B_PAINT_1_PY_OK')
+`, painterPy, miraRef, miraBattle, miraWings, miraLora], { encoding: 'utf8' });
+
+        assert.equal(pyRes.status, 0, `B-PAINT-1 Python check failed: ${pyRes.stderr || pyRes.stdout}`);
+        assert.match(pyRes.stdout, /B_PAINT_1_PY_OK/);
+    });
+});
+
+test('B-PAINT-2: painter.py plan_loras preserves full solo LoRA strength for portrait-* IDs while scaling multi-subject scenes', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const painterPy = path.join(rootDir, 'server', 'relay', 'painter.py');
+
+    const pyRes = spawnSync('python3', ['-c', `
+import importlib.util, sys
+
+spec = importlib.util.spec_from_file_location('painter_b2', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+prof = mod.compile_painter_profile({})
+rules = [
+    {'name': 'Mira', 'trigger': 'mira_tok', 'path': '/fake/mira.safetensors', 'scale': 1.0, 'scene_scale': 0.7},
+    {'name': 'Bram', 'trigger': 'bram_tok', 'path': '/fake/bram.safetensors', 'scale': 0.9, 'scene_scale': 0.65},
+]
+
+# Solo portrait-* items with human descriptor words ("woman", "guard") MUST keep full solo strength
+solo_card_portrait = mod.plan_loras(
+    {'id': 'portrait-42-c1', 'prompt': 'clear chest-up character portrait of mira_tok, Mira, young woman in a green cloak'},
+    rules,
+    prof,
+)
+assert solo_card_portrait == (('/fake/mira.safetensors', 1.0),), solo_card_portrait
+
+solo_player_portrait = mod.plan_loras(
+    {'id': 'portrait-player-c1', 'prompt': 'clear chest-up character portrait of bram_tok, Bram, a tall guard'},
+    rules,
+    prof,
+)
+assert solo_player_portrait == (('/fake/bram.safetensors', 0.9),), solo_player_portrait
+
+# Legacy card-* IDs continue to keep full solo strength
+legacy_card = mod.plan_loras(
+    {'id': 'card-7', 'prompt': 'mira_tok, young woman holding a lantern'},
+    rules,
+    prof,
+)
+assert legacy_card == (('/fake/mira.safetensors', 1.0),), legacy_card
+
+# Multi-subject scenes (other humans in prompt or tagged _other_people) still scale down to scene_scale
+scene_with_other = mod.plan_loras(
+    {'id': 'scene-1', 'prompt': 'mira_tok, Mira speaks with a tall guard on the quay.'},
+    rules,
+    prof,
+)
+assert scene_with_other == (('/fake/mira.safetensors', 0.7),), scene_with_other
+
+scene_with_tagged = mod.plan_loras(
+    {'id': 'p1', 'prompt': 'bram_tok, Bram rests on a mossy log.', '_other_people': True},
+    rules,
+    prof,
+)
+assert scene_with_tagged == (('/fake/bram.safetensors', 0.65),), scene_with_tagged
+
+# Solo scene with no other people keeps full strength
+solo_scene = mod.plan_loras(
+    {'id': 'scene-2', 'prompt': 'mira_tok, Mira rests on a mossy log in the fog.'},
+    rules,
+    prof,
+)
+assert solo_scene == (('/fake/mira.safetensors', 1.0),), solo_scene
+
+print('B_PAINT_2_PY_OK')
+`, painterPy], { encoding: 'utf8' });
+
+    assert.equal(pyRes.status, 0, `B-PAINT-2 Python check failed: ${pyRes.stderr || pyRes.stdout}`);
+    assert.match(pyRes.stdout, /B_PAINT_2_PY_OK/);
+});
+
+test('B-PAINT-3: painter.py _is_unsafe_regex_pattern enforces branchRepQuants <= 5 and hasNonSpaceRepQuant ReDoS guards matching JS parity', async (t) => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const { isUnsafeRegexPattern } = await import('../shared/lib/text.js');
+    const { STANDARD_EXPRESSION_PRESETS } = await import('../shared/lib/pictures.js');
+
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const painterPy = path.join(rootDir, 'server', 'relay', 'painter.py');
+
+    const branchRepUnsafe = [
+        'a+'.repeat(6),
+        'a+'.repeat(10),
+        '(?:a+)(?:b+)(?:c+)(?:d+)(?:e+)(?:f+)',
+    ];
+    const nonSpaceRepUnsafe = [
+        '(?:a+a+){8}b',
+        '(?:a+a+){2}b',
+        '(?:a+){8}b',
+        '(?:\\w+){5}b',
+        '(?:\\s+){8}',
+        '(?:\\s+){5}',
+    ];
+    const safePatterns = [
+        'a+b+c+d+e+',
+        '(?:a+|b+|c+|d+|e+|f+|g+)',
+        '(?:(?:dirty|old),?\\s+){0,4}',
+        '(?:(?:dirty|old),?\\s+){0,6}',
+        SAMPLE_CAMPAIGN.painter.promptRewrites[0].pattern,
+        ...SAMPLE_CAMPAIGN.painter.detailTriggers.map(d => d.pattern),
+        SAMPLE_CAMPAIGN.painter.humanPattern,
+        SAMPLE_CAMPAIGN.painter.othersPattern,
+        ...STANDARD_EXPRESSION_PRESETS.map(p => p.matchPattern),
+    ];
+
+    for (const pat of [...branchRepUnsafe, ...nonSpaceRepUnsafe]) {
+        assert.equal(isUnsafeRegexPattern(pat), true, `JS baseline must reject unsafe pattern: ${pat}`);
+    }
+    for (const pat of safePatterns) {
+        assert.equal(isUnsafeRegexPattern(pat), false, `JS baseline must allow safe pattern: ${pat}`);
+    }
+
+    const runPyRegexCheck = (mode, patterns) => spawnSync('python3', ['-c', `
+import importlib.util, json, sys
+
+spec = importlib.util.spec_from_file_location('painter_b3', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mode, patterns = sys.argv[2], json.loads(sys.argv[3])
+for pat in patterns:
+    if mode == 'unsafe':
+        assert mod._is_unsafe_regex_pattern(pat) is True, f'Python must reject unsafe regex: {pat!r}'
+        assert mod._safe_regex(pat, max_len=2400) is None, f'_safe_regex must return None for unsafe regex: {pat!r}'
+    else:
+        assert mod._is_unsafe_regex_pattern(pat) is False, f'Python must allow safe World Rules regex: {pat!r}'
+        assert mod._safe_regex(pat, max_len=2400) is not None, f'_safe_regex must compile safe regex: {pat!r}'
+
+print('B_PAINT_3_PY_OK')
+`, painterPy, mode, JSON.stringify(patterns)], { encoding: 'utf8' });
+
+    await t.test('rejects branchRepQuants > 5 in Python matching JS', () => {
+        const pyRes = runPyRegexCheck('unsafe', branchRepUnsafe);
+        assert.equal(pyRes.status, 0, `branchRepQuants guard failed: ${pyRes.stderr || pyRes.stdout}`);
+        assert.match(pyRes.stdout, /B_PAINT_3_PY_OK/);
+    });
+
+    await t.test('rejects hasNonSpaceRepQuant / repeated inner-quantifier groups in Python matching JS', () => {
+        const pyRes = runPyRegexCheck('unsafe', nonSpaceRepUnsafe);
+        assert.equal(pyRes.status, 0, `hasNonSpaceRepQuant guard failed: ${pyRes.stderr || pyRes.stdout}`);
+        assert.match(pyRes.stdout, /B_PAINT_3_PY_OK/);
+    });
+
+    await t.test('allows valid World Rules regexes in Python matching JS', () => {
+        const pyRes = runPyRegexCheck('safe', safePatterns);
+        assert.equal(pyRes.status, 0, `safe regex check failed: ${pyRes.stderr || pyRes.stdout}`);
+        assert.match(pyRes.stdout, /B_PAINT_3_PY_OK/);
+    });
+});
