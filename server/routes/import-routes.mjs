@@ -26,7 +26,7 @@ import {
     serializeJsonl, containsTryMarker,
     isPlainObject, sendRouteError,
 } from '../story-files.mjs';
-import { tenantContext } from '../relay/tenant.mjs';
+import { createAdminGuard, tenantContext } from '../relay/tenant.mjs';
 import { DEFAULT_UPDATE_REPO_URL, PublicUpdateError } from '../updater.mjs';
 import {
     getImportersAddonStatus,
@@ -98,9 +98,7 @@ export function registerImportRoutes(router, {
     const { charCardCache } = state;
     const storyCatalog = catalog || createStoryCatalog();
     const publishEvent = eventBus ? (type, payload, opts) => eventBus.publish(type, payload, opts) : null;
-    const adminGuard = typeof requireAdmin === 'function'
-        ? requireAdmin
-        : (_req, res, next) => next();
+    const adminGuard = createAdminGuard(requireAdmin);
 
     const resolveDefaultPlayer = (req) => {
         const userHandle = tenantContext(req).user;

@@ -797,3 +797,126 @@ test('E1 bounded body readers: fetchJsonQuiet and updater fetchTrusted pre-rejec
         (err) => err?.name === 'AbortError' && !(err instanceof PublicUpdateError),
     );
 });
+
+test('B-SETUP-3: POST /api/update/preferences rejects symlinked and non-regular configPath without overwriting', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-upd-symcfg-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const installDir = path.join(tmp, 'app');
+    const cfgPath = path.join(installDir, 'config.local.json');
+    makeFakeInstall(installDir, { version: '0.1.0', commit: '1111111111111111111111111111111111111111' });
+
+    const srv = await createDepartServer({
+        port: 0,
+        dataRoot: path.join(tmp, 'data'),
+        configPath: cfgPath,
+        updateProjectRoot: installDir,
+        disableRelay: true,
+        log: () => {},
+    });
+    const base = `http://127.0.0.1:${await srv.listen()}`;
+    t.after(() => srv.close());
+
+    // 1. Symlink pointing to an existing real config file must fail closed and NEVER wipe/replace symlink or target
+    const targetCfg = path.join(tmp, 'real-config.json');
+    const originalBody = `${JSON.stringify({ port: 8000, defaults: { playerName: 'Aria' }, update: { autoCheck: false } }, null, 2)}\n`;
+    fs.writeFileSync(targetCfg, originalBody);
+    fs.unlinkSync(cfgPath);
+    fs.symlinkSync(targetCfg, cfgPath);
+
+    const symRes = await fetch(`${base}/api/update/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoCheck: true }),
+    });
+    assert.ok(symRes.status === 400 || symRes.status === 500, `Expected 400/500 for symlinked configPath, got ${symRes.status}`);
+    assert.equal(fs.lstatSync(cfgPath).isSymbolicLink(), true, 'configPath must remain a symlink (never overwritten)');
+    assert.equal(fs.readFileSync(targetCfg, 'utf8'), originalBody, 'symlink target config must remain untouched');
+    const statusAfterSym = await fetch(`${base}/api/update/status`).then(r => r.json());
+    assert.equal(statusAfterSym.autoCheck, false, 'failed preference update must not mutate in-memory autoCheck');
+
+    // 2. Dangling symlink at configPath must also fail closed without replacing the symlink
+    fs.unlinkSync(cfgPath);
+    fs.symlinkSync(path.join(tmp, 'does-not-exist.json'), cfgPath);
+    const danglingRes = await fetch(`${base}/api/update/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoCheck: true }),
+    });
+    assert.ok(danglingRes.status === 400 || danglingRes.status === 500, `Expected 400/500 for dangling symlink configPath, got ${danglingRes.status}`);
+    assert.equal(fs.lstatSync(cfgPath).isSymbolicLink(), true, 'dangling symlink must not be overwritten');
+
+    // 3. Non-regular file (directory) at configPath must fail closed without modifying it
+    fs.unlinkSync(cfgPath);
+    fs.mkdirSync(cfgPath);
+    const dirRes = await fetch(`${base}/api/update/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoCheck: true }),
+    });
+    assert.ok(dirRes.status === 400 || dirRes.status === 500, `Expected 400/500 for directory configPath, got ${dirRes.status}`);
+    assert.equal(fs.lstatSync(cfgPath).isDirectory(), true, 'directory at configPath must remain intact');
+});
+
+test('B-CORE-1: install-manifest generatedDirPrefixes, exported parseExpectedSha256, and stale addon/update tmp sweeping', async (t) => {
+    const manifestPath = new URL('../scripts/install-manifest.json', import.meta.url);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.ok(Array.isArray(manifest.generatedDirPrefixes), 'install-manifest.json must declare generatedDirPrefixes');
+    assert.ok(manifest.generatedDirPrefixes.includes('.depart-update-tmp-'), 'generatedDirPrefixes must include .depart-update-tmp-');
+    assert.ok(manifest.generatedDirPrefixes.includes('.depart-addon-tmp-'), 'generatedDirPrefixes must include .depart-addon-tmp-');
+
+    const updaterMod = await import('../server/updater.mjs');
+    assert.equal(typeof updaterMod.parseExpectedSha256, 'function', 'server/updater.mjs must export parseExpectedSha256');
+    const hUnnamed = 'a'.repeat(64);
+    const hNamed = 'b'.repeat(64);
+    assert.equal(
+        updaterMod.parseExpectedSha256(`${hUnnamed}\n${hNamed}  depart-importers-0.1.9.tgz\n`, 'depart-importers-0.1.9.tgz'),
+        hNamed,
+        'named asset digest must not be shadowed by an earlier unnamed hash line',
+    );
+    assert.equal(
+        updaterMod.parseExpectedSha256(`${hNamed}\n`, 'depart-importers-0.1.9.tgz'),
+        hNamed,
+        'single unnamed hash line remains accepted',
+    );
+    assert.equal(
+        updaterMod.parseExpectedSha256(`${hUnnamed}\n${hNamed}  other-file.tgz\n`, 'depart-importers-0.1.9.tgz'),
+        '',
+        'ambiguous unnamed + non-matching named line must fail closed',
+    );
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-sweep-tmp-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const oldSha = '1111111111111111111111111111111111111111';
+    const newSha = '4444444444444444444444444444444444444444';
+    const appDir = path.join(tmp, 'app');
+    makeFakeInstall(appDir, { version: '0.1.0', commit: oldSha });
+
+    const staleUpdateDir = path.join(appDir, '.depart-update-tmp-stale1');
+    const staleAddonDir = path.join(appDir, '.depart-addon-tmp-stale1');
+    const freshAddonDir = path.join(appDir, '.depart-addon-tmp-fresh1');
+    const outsideTarget = path.join(tmp, 'outside-keep');
+    const symAddonDir = path.join(appDir, '.depart-addon-tmp-sym1');
+    for (const d of [staleUpdateDir, staleAddonDir, freshAddonDir, outsideTarget]) {
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'marker.txt'), 'keep-check');
+    }
+    fs.symlinkSync(outsideTarget, symAddonDir);
+    const oldTime = new Date(Date.now() - (2 * 60 * 60 * 1000));
+    fs.utimesSync(staleUpdateDir, oldTime, oldTime);
+    fs.utimesSync(staleAddonDir, oldTime, oldTime);
+
+    const arc = makeUpdateTar({ version: '0.2.0', commit: newSha });
+    const applied = await applyUpdate({
+        projectRoot: appDir,
+        downloadUrl: 'https://github.com/j2k3k/depart/releases/download/v0.2.0/depart-0.2.0.tgz',
+        targetVersion: '0.2.0',
+        targetCommit: newSha,
+        targetRef: 'v0.2.0',
+        fetchImpl: async () => new Response(arc, { status: 200 }),
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(fs.existsSync(staleUpdateDir), false, 'stale .depart-update-tmp-* dir must be swept');
+    assert.equal(fs.existsSync(staleAddonDir), false, 'stale .depart-addon-tmp-* dir must be swept alongside update temp dirs');
+    assert.equal(fs.existsSync(freshAddonDir), true, 'fresh .depart-addon-tmp-* dir must not be swept');
+    assert.equal(fs.existsSync(path.join(outsideTarget, 'marker.txt')), true, 'symlinked .depart-addon-tmp-* target must never be deleted');
+});

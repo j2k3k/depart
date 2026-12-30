@@ -66,6 +66,19 @@ export function tenantContext(req) {
 }
 
 /**
+ * Returns `requireAdmin` when supplied, or a fail-closed fallback middleware
+ * that allows only authenticated admins (`tenantContext(req).isAdmin`) and responds with HTTP 403 otherwise.
+ */
+export function createAdminGuard(requireAdmin) {
+    if (typeof requireAdmin === 'function') return requireAdmin;
+    return (req, res, next) => {
+        if (tenantContext(req).isAdmin) return next();
+        res.set?.('Cache-Control', 'no-store');
+        return res.status(403).json({ error: 'Admin permission required.' });
+    };
+}
+
+/**
  * Centralized hook registry so every Relay cache, queue, and per-user state map
  * cleans up automatically on user removal/eviction without manual fan-out drift.
  */

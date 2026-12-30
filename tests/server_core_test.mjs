@@ -4789,3 +4789,130 @@ test('Storage, Import & Sandboxed Media: forked import parentIntegrity backfill/
     const missingMemPic = await fetch(`${base}/api/relay/memory/${tryId}/does-not-exist.jpg`);
     assert.equal(missingMemPic.status, 404);
 });
+
+test('B-STORY-2: fail-closed createAdminGuard across import-routes, relay/index, and relay/models when requireAdmin is omitted', async (t) => {
+    const express = (await import('express')).default;
+    const { createStorageRouter } = await import('../server/storage-routes.mjs');
+    const { createRelay } = await import('../server/relay/index.mjs');
+    const tenant = await import('../server/relay/tenant.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-bstory2-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Mount storage/import routes WITHOUT requireAdmin: must fail closed (403) unless req.user is an authenticated admin
+    let addonFetchCalls = 0;
+    const attachUserFromHeaders = (req, _res, next) => {
+        const mode = req.headers['x-test-user'] || '';
+        if (mode === 'member') {
+            req.user = { profile: { handle: 'u-bob', role: 'member' } };
+        } else if (mode === 'admin-no-handle') {
+            req.user = { profile: { handle: '', role: 'admin' } };
+        } else if (mode === 'admin') {
+            req.user = { profile: { handle: 'default-user', role: 'admin' } };
+        }
+        next();
+    };
+
+    const importApp = express();
+    importApp.use(express.json());
+    importApp.use(attachUserFromHeaders);
+    importApp.use('/api', createStorageRouter({
+        tokenizer: null,
+        getRelay: () => null,
+        projectRoot: tmp,
+        addonFetch: async () => {
+            addonFetchCalls++;
+            return new Response('not found', { status: 404 });
+        },
+    }));
+    const importSrv = await new Promise(r => { const s = importApp.listen(0, '127.0.0.1', () => r(s)); });
+    t.after(() => new Promise(r => { importSrv.closeAllConnections?.(); importSrv.close(() => r()); }));
+    const importBase = `http://127.0.0.1:${importSrv.address().port}`;
+
+    for (const [label, hdrs] of [
+        ['missing req.user', {}],
+        ['member role', { 'x-test-user': 'member' }],
+        ['admin with empty handle', { 'x-test-user': 'admin-no-handle' }],
+    ]) {
+        const instRes = await fetch(`${importBase}/api/addons/importers/install`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...hdrs },
+            body: '{}',
+        });
+        assert.equal(instRes.status, 403, `POST /api/addons/importers/install (${label}) must fail closed with 403 when requireAdmin is omitted`);
+        assert.match((await instRes.json()).error || '', /Admin permission/i);
+
+        const delRes = await fetch(`${importBase}/api/addons/importers`, {
+            method: 'DELETE',
+            headers: hdrs,
+        });
+        assert.equal(delRes.status, 403, `DELETE /api/addons/importers (${label}) must fail closed with 403 when requireAdmin is omitted`);
+        assert.match((await delRes.json()).error || '', /Admin permission/i);
+    }
+    assert.equal(addonFetchCalls, 0, 'rejected install calls must never invoke addonFetch');
+
+    // Authenticated admin passes the fallback guard when requireAdmin is omitted
+    const adminDelRes = await fetch(`${importBase}/api/addons/importers`, {
+        method: 'DELETE',
+        headers: { 'x-test-user': 'admin' },
+    });
+    assert.equal(adminDelRes.status, 200, 'DELETE /api/addons/importers must allow authenticated admin');
+    assert.equal((await adminDelRes.json()).ok, true);
+
+    // 2. Shared createAdminGuard helper exported from server/relay/tenant.mjs
+    assert.equal(typeof tenant.createAdminGuard, 'function', 'server/relay/tenant.mjs must export createAdminGuard');
+    const customGuard = (_req, _res, next) => next();
+    assert.equal(tenant.createAdminGuard(customGuard), customGuard, 'createAdminGuard must pass through explicit requireAdmin');
+
+    const fallbackGuard = tenant.createAdminGuard();
+    const runGuard = (req) => {
+        let nextCalled = false;
+        let statusCode = 0;
+        let payload = null;
+        const headers = {};
+        const res = {
+            set(k, v) { headers[String(k).toLowerCase()] = v; return this; },
+            status(code) { statusCode = code; return this; },
+            json(body) { payload = body; return this; },
+        };
+        fallbackGuard(req, res, () => { nextCalled = true; });
+        return { nextCalled, statusCode, payload, headers };
+    };
+    assert.equal(runGuard({}).statusCode, 403);
+    assert.equal(runGuard({ user: { profile: { handle: 'u-bob', role: 'member' } } }).statusCode, 403);
+    assert.equal(runGuard({ user: { profile: { handle: '', role: 'admin' } } }).statusCode, 403);
+    assert.equal(runGuard({ user: { profile: { handle: 'default-user', role: 'admin' } } }).nextCalled, true);
+
+    // 3. Relay routes (/remote-models, /routing, /models/switch) mounted WITHOUT requireAdmin share identical fail-closed behavior
+    const relayApp = express();
+    relayApp.use(express.json());
+    relayApp.use(attachUserFromHeaders);
+    const relayRouter = express.Router();
+    const relay = await createRelay(relayRouter, {
+        kcpp: { backend: 'none' },
+        relay: { disableTidy: true },
+        log: () => {},
+    });
+    t.after(() => relay.close());
+    relayApp.use('/relay', relayRouter);
+    const relaySrv = await new Promise(r => { const s = relayApp.listen(0, '127.0.0.1', () => r(s)); });
+    t.after(() => new Promise(r => { relaySrv.closeAllConnections?.(); relaySrv.close(() => r()); }));
+    const relayBase = `http://127.0.0.1:${relaySrv.address().port}`;
+
+    for (const [method, pathname] of [['GET', '/relay/remote-models'], ['POST', '/relay/routing'], ['POST', '/relay/models/switch']]) {
+        for (const hdrs of [{}, { 'x-test-user': 'member' }, { 'x-test-user': 'admin-no-handle' }]) {
+            const res = await fetch(`${relayBase}${pathname}`, {
+                method,
+                headers: { ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), ...hdrs },
+                ...(method === 'POST' ? { body: '{}' } : {}),
+            });
+            assert.equal(res.status, 403, `${method} ${pathname} must fail closed with 403 when requireAdmin is omitted`);
+        }
+        const adminRes = await fetch(`${relayBase}${pathname}`, {
+            method,
+            headers: { ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), 'x-test-user': 'admin' },
+            ...(method === 'POST' ? { body: '{}' } : {}),
+        });
+        assert.notEqual(adminRes.status, 403, `${method} ${pathname} must allow authenticated admin through fallback guard`);
+    }
+});

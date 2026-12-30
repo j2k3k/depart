@@ -18,7 +18,9 @@ import {
     extractTarGzSafe,
     fetchGitHubJson,
     fetchTrusted,
+    parseExpectedSha256,
     parseGitHubRepo,
+    sweepStaleTempDirs,
 } from './updater.mjs';
 import { isSafeRegularFileUnderSync, readJsonObjectSync } from './util.mjs';
 
@@ -110,17 +112,6 @@ export async function loadImportersAddon(projectRoot) {
     return mod;
 }
 
-function parseSha256Text(rawText, expectedName) {
-    for (const line of String(rawText || '').split(/\r?\n/)) {
-        const m = /^\s*([0-9a-f]{64})(?:\s+\*?(.+?))?\s*$/i.exec(line);
-        if (!m) continue;
-        const hash = m[1].toLowerCase();
-        const name = (m[2] || '').trim().split('/').pop();
-        if (!name || !expectedName || name === expectedName) return hash;
-    }
-    return '';
-}
-
 function findImportersAssetInRelease(release) {
     if (!release || release.draft || !Array.isArray(release.assets)) return null;
     const tgzAsset = release.assets.find(a => a && typeof a.name === 'string' && ASSET_RE.test(a.name) && typeof a.browser_download_url === 'string');
@@ -172,7 +163,7 @@ export async function installImportersAddon(
         const shaUrl = assertRepoScopedUrl(asset.sha256Url, owner, repo);
         const shaRes = await fetchTrusted(shaUrl, { fetchImpl, maxBytes: 8192, timeoutMs: 15_000, signal });
         if (!shaRes.ok) throw new PublicUpdateError(`Could not download SHA-256 checksum (HTTP ${shaRes.status}).`, 502);
-        const parsed = parseSha256Text(shaRes.buffer.toString('utf8'), asset.name);
+        const parsed = parseExpectedSha256(shaRes.buffer.toString('utf8'), asset.name);
         if (parsed) expectedSha = parsed;
     }
     if (!HEX64_RE.test(expectedSha)) {
@@ -187,6 +178,7 @@ export async function installImportersAddon(
         throw new PublicUpdateError('Importers add-on checksum mismatch (download refused).', 502);
     }
 
+    sweepStaleTempDirs(rootAbs);
     const workDir = path.join(rootAbs, `.depart-addon-tmp-${crypto.randomBytes(6).toString('hex')}`);
     const extractDir = path.join(workDir, 'extract');
     const backupDir = path.join(workDir, 'backup');

@@ -40,6 +40,9 @@ const MAX_META_ENTRY_BYTES = 64 * 1024;
 const MAX_NOTES_CHARS = 16 * 1024;
 const MAX_LOCKFILE_BYTES = 20 * 1024 * 1024;
 const STALE_TMP_MS = 60 * 60 * 1000;
+const GENERATED_DIR_PREFIXES = INSTALL_MANIFEST.generatedDirPrefixes.filter(
+    p => typeof p === 'string' && p.startsWith('.depart-'),
+);
 
 export class PublicUpdateError extends Error {
     constructor(message, statusCode = 502) {
@@ -538,7 +541,7 @@ function depsSignature(pkg) {
     });
 }
 
-function parseExpectedSha256(text, archiveName = '') {
+export function parseExpectedSha256(text, archiveName = '') {
     const lines = String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     const base = archiveName ? path.basename(archiveName).toLowerCase() : '';
     const matches = [];
@@ -573,11 +576,11 @@ function safeChmodNoFollow(projectRoot, rel) {
     try { fs.fchmodSync(fd, 0o755); } finally { fs.closeSync(fd); }
 }
 
-function sweepStaleUpdateDirs(projectRoot) {
+export function sweepStaleTempDirs(projectRoot) {
     try {
         const cutoff = Date.now() - STALE_TMP_MS;
         for (const ent of fs.readdirSync(projectRoot, { withFileTypes: true })) {
-            if (!ent.name.startsWith('.depart-update-tmp-')) continue;
+            if (!GENERATED_DIR_PREFIXES.some(prefix => ent.name.startsWith(prefix))) continue;
             const full = path.join(projectRoot, ent.name);
             const lst = fs.lstatSync(full);
             if (lst.isDirectory() && lst.mtimeMs < cutoff && isRealPathUnderParent(projectRoot, full)) {
@@ -641,7 +644,7 @@ export async function applyUpdate({
         }
     }
 
-    sweepStaleUpdateDirs(projectRoot);
+    sweepStaleTempDirs(projectRoot);
     const workDir = path.join(projectRoot, `.depart-update-tmp-${crypto.randomBytes(6).toString('hex')}`);
     const extractDir = path.join(workDir, 'extract');
     const backupDir = path.join(workDir, 'backup');

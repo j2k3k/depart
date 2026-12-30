@@ -165,7 +165,18 @@ export function registerUpdateRoutes(app, {
             const cfg = getConfig();
             const autoCheck = req.body.autoCheck;
             if (cfg?.configPath) {
-                const obj = fs.existsSync(cfg.configPath)
+                let exists = false;
+                try {
+                    const lst = fs.lstatSync(cfg.configPath);
+                    if (lst.isSymbolicLink() || !lst.isFile()) {
+                        throw new PublicUpdateError('Refusing to overwrite a symlinked or non-regular config file.', 400);
+                    }
+                    exists = true;
+                } catch (err) {
+                    if (err instanceof PublicUpdateError) throw err;
+                    if (err?.code !== 'ENOENT') throw err;
+                }
+                const obj = exists
                     ? readJsonObjectSync(cfg.configPath, { requireRegularFile: true, throwOnParseError: true })
                     : buildStarterConfig({ platform: cfg.platform });
                 const prevUpdate = obj.update && typeof obj.update === 'object' && !Array.isArray(obj.update) ? obj.update : {};

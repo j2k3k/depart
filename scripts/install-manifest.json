@@ -28,7 +28,8 @@
     "Uninstall_Depart.sh"
   ],
   "generatedDirPrefixes": [
-    ".depart-update-tmp-"
+    ".depart-update-tmp-",
+    ".depart-addon-tmp-"
   ],
   "execScripts": [
     "bin/depart.mjs",

@@ -310,3 +310,66 @@ test('Add-on HTTP lifecycle: offline default, member 403, Try 409, zero-restart 
     const prevAfter = await reqJson('POST', '/api/import/external/preview', payload);
     assert.equal(prevAfter.status, 404);
 });
+
+test('B-CORE-1: addon .sha256 parser matches named asset over unnamed lines and sweeps stale .depart-addon-tmp-* dirs', async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-addon-bcore1-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-addon-bcore1-out-'));
+    t.after(() => {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+
+    const good = makeMockAddonArchive();
+    const dlUrl = `https://github.com/j2k3k/depart/releases/download/v0.1.9/${good.assetName}`;
+    const shaUrl = `https://github.com/j2k3k/depart/releases/download/v0.1.9/${good.assetName}.sha256`;
+
+    const makeCustomShaFetch = (shaBody) => async (url) => {
+        const u = String(url);
+        if (u.endsWith('/releases/latest')) {
+            return new Response(JSON.stringify({
+                tag_name: 'v0.1.9',
+                draft: false,
+                assets: [
+                    { name: good.assetName, browser_download_url: dlUrl },
+                    { name: `${good.assetName}.sha256`, browser_download_url: shaUrl },
+                ],
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u === shaUrl) {
+            return new Response(shaBody, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+        }
+        if (u === dlUrl) {
+            return new Response(good.gz, { status: 200, headers: { 'Content-Type': 'application/gzip' } });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    // 1. Ambiguous unnamed hash + unrelated named file must fail closed (never accept unnamed shadow line)
+    await assert.rejects(
+        () => installImportersAddon(tmpRoot, {
+            fetchImpl: makeCustomShaFetch(`${good.sha256}\n${'f'.repeat(64)}  unrelated-asset.tgz\n`),
+        }),
+        /without a valid SHA-256 checksum/i,
+    );
+
+    // 2. Stale .depart-addon-tmp-* dir (from a crashed install) must be swept while fresh dir & symlinks survive
+    const staleAddonDir = path.join(tmpRoot, '.depart-addon-tmp-crashed1');
+    const freshAddonDir = path.join(tmpRoot, '.depart-addon-tmp-active1');
+    const symAddonDir = path.join(tmpRoot, '.depart-addon-tmp-sym1');
+    fs.mkdirSync(staleAddonDir, { recursive: true });
+    fs.mkdirSync(freshAddonDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'keep.txt'), 'safe');
+    fs.symlinkSync(outsideDir, symAddonDir);
+    const oldTime = new Date(Date.now() - (2 * 60 * 60 * 1000));
+    fs.utimesSync(staleAddonDir, oldTime, oldTime);
+
+    // 3. Unnamed line BEFORE named `depart-importers-*.tgz` line must NOT shadow the named asset digest
+    const installed = await installImportersAddon(tmpRoot, {
+        fetchImpl: makeCustomShaFetch(`${'a'.repeat(64)}\n${good.sha256}  ${good.assetName}\n`),
+    });
+    assert.equal(installed.installed, true);
+    assert.equal(installed.version, '0.1.9');
+    assert.equal(fs.existsSync(staleAddonDir), false, 'stale .depart-addon-tmp-* dir must be swept on install');
+    assert.equal(fs.existsSync(freshAddonDir), true, 'fresh .depart-addon-tmp-* dir must not be swept');
+    assert.equal(fs.existsSync(path.join(outsideDir, 'keep.txt')), true, 'symlink target must never be deleted');
+});

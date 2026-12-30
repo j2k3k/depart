@@ -19,7 +19,7 @@ import { createVoiceRelay } from './voice/index.mjs';
 import { createAvailableBytes } from './voice/cache.mjs';
 import { createMemoryStore } from './memory.mjs';
 import { createPromptCache } from './prompt-cache.mjs';
-import { createEvictionRegistry, tenantContext } from './tenant.mjs';
+import { createAdminGuard, createEvictionRegistry, tenantContext } from './tenant.mjs';
 import { createTurnRelay } from './turns.mjs';
 import { createModelSwitch } from './models.mjs';
 import { createModelProfileStore } from './model-profiles.mjs';
@@ -411,11 +411,7 @@ export async function createRelay(router, options = {}) {
     router.post('/voices', voices.handle);
     router.post('/voices/upload', voices.handleUpload);
 
-    const adminGuard = typeof options.requireAdmin === 'function'
-        ? options.requireAdmin
-        : ((req, res, next) => (tenantContext(req).isAdmin
-            ? next()
-            : res.status(403).json({ error: 'Admin permission required.' })));
+    const adminGuard = createAdminGuard(options.requireAdmin);
 
     router.get('/remote-models', adminGuard, async (request, response) => {
         if (!remoteEngine) {

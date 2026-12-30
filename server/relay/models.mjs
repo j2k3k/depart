@@ -15,7 +15,7 @@ import { safeErrMsg } from '../story-files.mjs';
 import { atomicWriteFileSync } from '../util.mjs';
 import { slugifyId } from '../../shared/lib/text.js';
 import { createModelProfileStore } from './model-profiles.mjs';
-import { tenantContext } from './tenant.mjs';
+import { createAdminGuard, tenantContext } from './tenant.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MODELS_DIR = path.resolve(HERE, '..', '..', 'models');
@@ -468,11 +468,7 @@ export function createModelSwitch({
     }
 
     function registerRoutes(router, { userKey = (req) => String(req.user?.profile?.handle || 'default-user'), requireAdmin = null } = {}) {
-        const adminGuard = typeof requireAdmin === 'function'
-            ? requireAdmin
-            : ((req, res, next) => (tenantContext(req).isAdmin
-                ? next()
-                : res.status(403).json({ error: 'Admin permission required.' })));
+        const adminGuard = createAdminGuard(requireAdmin);
         router.get('/models', async (request, response) => {
             try {
                 const data = await list();
