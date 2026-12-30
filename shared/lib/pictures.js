@@ -690,10 +690,12 @@ export function resolveScenePortraitRefs(description, people = [], poseStates = 
         const cardRegexes = new Map();
         if (p?.moodWords && typeof p.moodWords === 'object') {
             for (const [sKey, rawWords] of Object.entries(p.moodWords)) {
-                if (!isSafeAltRefKey(sKey)) continue;
+                if (/[\x00-\x1f\x7f]/.test(sKey)) continue;
+                const cleanKey = sKey.trim();
+                if (!isSafeAltRefKey(cleanKey)) continue;
                 const pat = compileMoodWordsPattern(rawWords, { maxLen: 800 });
                 const re = pat ? compileSafeUserRegex(pat, 'i', 800) : null;
-                if (re) cardRegexes.set(sKey, re);
+                if (re) cardRegexes.set(cleanKey, re);
             }
         }
         const findHit = (charText, fullText) => {

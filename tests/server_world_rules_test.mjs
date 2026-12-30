@@ -2577,6 +2577,7 @@ for bad in (
     '../evil', 'a/b', 'battle_stance\\n', 'battle\\x00stance', '_alt_pose', '-bad',
     '__proto__', 'prototype', 'constructor', 'toString', 'path', 'ref', 'ref_only',
     'ref_always', 'neutral', 'trigger', 'addon_first', 'a' * 65, '',
+    '\\u017fcale', '\\u212a',
 ):
     assert not mod._is_safe_alt_ref_key(bad), f'Python must reject unsafe altRefKey {bad!r}'
 

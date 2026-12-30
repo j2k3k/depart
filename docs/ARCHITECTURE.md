@@ -96,8 +96,8 @@ Depart is a local-first, privacy-hardened, multi-account interactive fiction stu
    - Reads `<dataRoot>/.depart.pid.json` and probes `GET /api/ping` and `GET /api/relay/health`.
    - On `depart stop` or `depart start --restart`, refuses with exit code `1` if `triesInMemory > 0`, `turnsActive > 0`, `remoteActive > 0`, `painterBusy`, `modelSwitching`, or `frontDoor.active` / `frontDoor.holding` is non-zero, unless `--force` is explicitly passed.
 2. **Managed KoboldCpp Launch** (`server/kcpp-launcher.mjs`):
-   - When `kcpp.backend === 'koboldcpp'` and loopback `:5011` is not listening, `spawnManagedKoboldCpp` selects the configured or discovered `.gguf` (`chooseDefaultModel`), ensures `0o600` admin/API password files, and launches the binary with `--admin --admindir <kcpp-admin> --quiet --skiplauncher`.
-   - Polls up to 180s while mapping log slices to startup stage percentages (`detectKcppStartupStage`).
+   - When `kcpp.backend === 'koboldcpp'` and loopback `:5011` is not listening, `spawnManagedKoboldCpp` selects the configured or discovered `.gguf` (`chooseDefaultModel`), ensures `0o600` admin/API password files via fail-closed `readOrCreateSecretFile`, and launches the binary with `--admin --admindir <kcpp-admin> --quiet --skiplauncher`.
+   - Polls up to 180s through the shared `waitForManagedKoboldReady` helper (verifying `/koboldcpp\//i` identity, early process exit, and `detectKcppStartupStage` log progress across both CLI startup and `/api/setup/start-engine`).
 3. **Tailscale Discovery & Gate Auto-Downgrade**:
    - Queries `tailscale status --json` for `<host>.ts.net`.
    - If `gate.enabled` is true, `gate.hosts` is empty, and Tailscale is offline or absent, sets `DEPART_GATE_ENABLED=0` for the child process so local loopback play still starts cleanly.
@@ -242,7 +242,8 @@ Depart makes **zero outbound network requests by default** and injects offline e
    - **DNS-Pinned Transport (`createPinnedRemoteTransport`)**: resolves all A/AAAA records upfront (`resolveAndValidateEndpoint`, failing closed if **any** record is disallowed), injects a custom Node >=20 `lookup` callback into a dedicated `http.Agent`/`https.Agent` returning only the validated IP, re-verifies `socket.remoteAddress` on `'connect'`, omits TLS SNI (`servername`) on IP literals per RFC 6066, and aborts any `3xx` redirect fail-closed so API keys can never leak.
 3. **Shared Server Primitives (`server/util.mjs`)**:
    - `readBoundedBody(res, maxBytes, { strictContentLength, zeroFill, cancelOnReadError, onOverflow })`: single streaming response-size ceiling shared by `fetchJsonQuiet`, `server/updater.mjs`, `server/setup.mjs`, and `server/relay/voice/worker.mjs`. Pre-rejects oversized `Content-Length`, cancels overflowing `ReadableStream` readers, and optionally zero-fills temporary buffers.
-   - Symlink-safe confinement (`isPathUnderParent`, `isRealPathUnderParent`, `isSafeRegularFileUnder`, `isSafeRegularFileUnderSync`, `safeUnlinkUnder`, `readRegularSecret`).
+   - Symlink-safe confinement (`isPathUnderParent`, `isRealPathUnderParent`, `isSafeRegularFileUnder`, `isSafeRegularFileUnderSync`, `safeUnlinkUnder`, `readRegularSecret`) and fail-closed `0o600` `O_NOFOLLOW` secret creation (`readOrCreateSecretFile`, shared by `kcpp-launcher.mjs` and `cli/prompts.mjs`).
+   - Fail-closed admin route middleware (`createAdminGuard` in `server/relay/tenant.mjs`, shared by `relay/index.mjs`, `relay/models.mjs`, and `routes/import-routes.mjs`).
    - Per-instance KoboldCpp auth cache (`createKcppAuth`) and pure-Node PNG `tEXt` V2/V3 character card reader/writer (`isPngBuffer`, `readPngCard`, `writePngCard`).
 
 ---
@@ -272,7 +273,7 @@ When an admin deletes an account, its handle is appended permanently to `_depart
 
 ### 4.2 Atomic Transactions & Unified Story/Image Helpers
 
-- **`server/commit-files.mjs`**: `commitFiles(userRoot, operations)` executes crash-safe multi-file transactions (`write`, compare-and-swap `replace` checking SHA-256 `expectedDigest`, `move` via hardlink-or-copy with case-only rename handling, and `delete`) staged inside `<userRoot>/.depart-tx-<hex>/plan.json`. Writing the `committed` marker is the single linearization point; `recoverCommits(userRoot)` runs on boot and relay init to roll forward committed plans or roll back uncommitted ones.
+- **`server/commit-files.mjs`**: `commitFiles(userRoot, operations)` executes crash-safe multi-file transactions (`write`, compare-and-swap `replace` checking SHA-256 `expectedSha256`, `move` via hardlink-or-copy with case-only rename handling, and `delete`) staged inside `<userRoot>/.depart-tx-<hex>/plan.json`. Writing the `committed` marker is the single linearization point; `recoverCommits(userRoot)` runs on boot and relay init to roll forward committed plans or roll back uncommitted ones.
 - **`server/storage-core.mjs`**:
   - `commitStoryLines(dirs, avatar, filePath, lines, opts)`: single write path shared by `chats-routes.mjs` and `import-routes.mjs`. Handles optional `parentIntegrity` backfill, `serializeJsonl`, `checkStoryWrite` (rejecting Try artifacts, stale `expectedStamp` conflicts, and recreating discarded Try files), throttled rolling backup, `atomicWriteFileSync`, incremental `storyCatalog.indexStoryFromLines`, `storySaved` event emission, and updated `storyStamp` (`ino:size:mtimeNs`).
   - `moveStory`: transactionally moves or deletes a story plus any observer-registered sidecar voice files via `commitFiles`.
@@ -325,7 +326,7 @@ Modules: `server/relay/{memory,memory-routes,keep,card-share,cleanup}.mjs`.
 | `shared/lib/model-capabilities.js` | 3-tier model detection (`model-profiles.json` > GGUF `/props` `chat_template` > name fallback), `renderPromptTurns` (`gemma4`, `qwen4`, `llama3`, `mistral`, `chatml`), `escapeControlTokens`, `applyQwen4Sampling`, `llamaSlotParams`. |
 | `shared/lib/memory.js` + `continuity.js` | Steady-window planning (`STEADY_KEEP`, `STEADY_MARGIN`, `STEADY_MIN_MESSAGES`), `continuityBank` (bridge + scored `currentFacts` <=148w + `selectMemories` <=450w), `preReadPrefix`, `jumpPrefix`. |
 | `shared/lib/cards.js`, `gameplay.js`, `prediction.js` | Story Card drafting/sanitization (`sanitizeCardCastFields`), `openingFilter`, `sceneForTurn`, `createContinueBuffer`, and epoch-cancelled post-turn pipeline (`createTurnWork`). |
-| `shared/lib/remote-providers.js` | Provider registry (10 built-in HTTPS providers + `custom`), `clampRemoteMaxContext`, and `filterRemoteModels(models, query, limit)`. |
+| `shared/lib/remote-providers.js` | Provider registry (10 built-in HTTPS providers + `custom`), `clampRemoteMaxContext`, `filterRemoteModels(models, query, limit)`, and `isEffectiveRouteRemote(route, opts)` (shared across `turn-runner.js` and `session-flow.js` for Hybrid/Try route parity). |
 
 ### 5.2 Six-Stage End-to-End Turn Pipeline
 
@@ -602,7 +603,7 @@ Modules: `server/setup.mjs`, `server/routes/setup-routes.mjs`.
   - Stages `npm ci --ignore-scripts` in an isolated `deps-stage`, re-checks `beforeSwap` TOCTOU, swaps core directories while protecting `PROTECTED_ROOT_NAMES` (`addons`, `data`, `data.noindex`, `models`, `tts`, `backups`, `config.local.json`, etc.) with per-entry rollback, writes `.depart-install.json`, and exits with `RESTART_EXIT_CODE = 75`.
 - **External Importers Add-on (`server/addons.mjs`, `addons-src/importers/*`, `scripts/build_release.mjs`)**:
   - Excluded from core release tarballs by `FORBIDDEN_PATH_RES` in `scripts/hygiene-rules.mjs` and built separately as `depart-importers-<ver>.tgz` + `.sha256`.
-  - Installed on demand by host admins with mandatory 64-hex SHA-256 verification, `2 MiB` compressed / `10 MiB` unpacked caps, and `extractTarGzSafe` into updater-protected `<projectRoot>/addons/importers/`.
+  - Installed on demand by host admins with mandatory 64-hex SHA-256 verification via shared `parseExpectedSha256` (`server/updater.mjs`), stale `.depart-addon-tmp-*` cleanup via `sweepStaleTempDirs`, `2 MiB` compressed / `10 MiB` unpacked caps, and `extractTarGzSafe` into updater-protected `<projectRoot>/addons/importers/`.
   - Hot-loaded via dynamic `import(?v=)` with zero server restart and zero core imports (`aidungeon.mjs`, `novelai.mjs`, `koboldai.mjs`, pure-JS `zip-reader.mjs` and `msgpack-unpack.mjs` enforcing depth `64`, collection length `50,000`, value count `500,000`, compression ratio, and `__proto__`/`prototype`/`constructor` guards). Add-ons return pure in-memory JSON; core `import-routes.mjs` enforces Try locks, `containsTryMarker`, never-overwrite naming, and `commitStoryLines`.
 
 ---
@@ -614,7 +615,7 @@ Modules: `server/setup.mjs`, `server/routes/setup-routes.mjs`.
 - `web/js/app.js` + `web/js/chrome.js` wire 21 focused ES module controllers through an explicit post-construction `deps` / `getDeps()` registry with zero bundler or build step.
 - Heavy or conditional views lazy-load on demand (`world-rules-ui.js`, `setup-ui.js`, `update-ui.js`, `voice-studio-modal.js`, `voice-upload.js`, `/__gate/client.js`, `/api/addons/importers/ui.js`).
 - Boot opens the remembered story in parallel with `getSettings()` without blocking on slow LLM `/models` probes.
-- **`web/js/html.js`**: provides auto-escaping `html` tagged templates, `raw()` opt-in wrapper, `setHtml()`, and shared `copyText(text, { isLocked, trim })` (Clipboard API + offscreen `<textarea>` fallback + pre/post-await Gate lock abort).
+- **`web/js/html.js`**: provides auto-escaping `html` tagged templates, `raw()` opt-in wrapper, `setHtml()`, shared `copyText(text, { isLocked, trim })` (Clipboard API + offscreen `<textarea>` fallback + pre/post-await Gate lock abort), and Safari/Firefox-safe `downloadBlob(blob, filename)` (appending `<a download>` to `document.body` before clicking and revoking the object URL cleanly).
 
 ### 9.2 Reactive Store & Account-Namespaced Persistence (`web/js/store.js`, `shared/lib/account-session.js`)
 

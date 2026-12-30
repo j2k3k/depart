@@ -34,7 +34,7 @@ DEFAULT_SAME_FEATURES = "the same face, colouring and build"
 SCENE_SCALE = 0.7
 QWEN_GROUP = ("qwen-image-2.1-turbo",)
 VALID_EDIT_MODES = ("tweak", "derive", "pose", "scene_tweak")
-_SAFE_ALT_REF_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z", re.I)
+_SAFE_ALT_REF_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z", re.I | re.A)
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _RESERVED_REF_KEYS = frozenset({
     "__proto__", "prototype", "constructor", "tostring", "valueof",
