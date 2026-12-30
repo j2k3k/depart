@@ -7,7 +7,7 @@ export const NON_REF_MODEL_COPY = "Your image model can't paint from a reference
 const DECLINE = /\b(?:I\s+can(?:not|['’]t)|I['’]m\s+(?:sorry|not\s+able|unable)|I\s+am\s+(?:sorry|not\s+able|unable)|I\s+won['’]t|I\s+will\s+not|I\s+(?:must|have\s+to)\s+(?:decline|refuse)|I\s+(?:apologi[sz]e|refuse))\b/i;
 
 /** Normalizes text for case-, hyphen-, and whitespace-insensitive Picture Card matching. */
-export function normalizeMatchText(value) {
+function normalizeMatchText(value) {
     return String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
 }
 
@@ -1072,9 +1072,11 @@ export function collectSeeBackground(seeText, alreadyIncludedText, {
     return snippets.slice(0, 6).join(' ').slice(0, 1200);
 }
 
+const squashWs = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+
 function mergeLookText(primary, secondary) {
-    const a = String(primary || '').replace(/\s+/g, ' ').trim();
-    const b = String(secondary || '').replace(/\s+/g, ' ').trim();
+    const a = squashWs(primary);
+    const b = squashWs(secondary);
     if (!a) return b;
     if (!b) return a;
     if (a.toLowerCase().includes(b.toLowerCase())) return a;
@@ -1082,69 +1084,13 @@ function mergeLookText(primary, secondary) {
     return `${a}; ${b}`;
 }
 
-/**
- * Pure synchronous single source of truth shared by `See` live cast preview and `composeVisualPrompt()`.
- * Reconciles `loraChars`, Story Cards, Player, and Picture Cards, evaluates per-character moods (with
- * `hasSee` passage-mood fallback and per-card `depart_mood_words`), mirrors `painter.py` ref priority
- * and `maxRefs` cap, and locks `poseOverrides` for every active cast member.
- */
-export function resolveShotCast({
-    seeText = '',
-    passageText = '',
-    priorNarration = '',
-    seeBackground = '',
-    player = null,
-    entries = [],
-    pictureCards = [],
-    loraChars = [],
-    painterRules = null,
-    refCaps = null,
-    overrides = null,
-} = {}) {
-    const cleanSee = String(seeText || '').trim();
-    const cleanPassage = String(passageText || '').trim();
-    const hasSee = Boolean(cleanSee);
-    const primaryText = hasSee ? cleanSee : cleanPassage;
-    const contextText = [cleanSee, String(seeBackground || '').trim(), cleanPassage, String(priorNarration || '').trim()]
-        .filter(Boolean)
-        .join('\n');
+function clearShotRef(member, reason) {
+    member.refUsed = false;
+    member.reason = reason;
+    member.resolvedUrl = '';
+}
 
-    const caps = refCaps && typeof refCaps === 'object'
-        ? {
-            refsEnabled: Boolean(refCaps.refsEnabled),
-            maxRefs: Math.max(0, Number(refCaps.maxRefs) || 0),
-            offReason: String(refCaps.offReason || ''),
-        }
-        : { refsEnabled: true, maxRefs: 4, offReason: '' };
-
-    const excludedSet = overrides?.excluded instanceof Set
-        ? overrides.excluded
-        : new Set(Array.isArray(overrides?.excluded) ? overrides.excluded : []);
-    const moodOverrides = (overrides?.moods && typeof overrides.moods === 'object' && !Array.isArray(overrides.moods))
-        ? overrides.moods
-        : {};
-
-    const slots = resolveExpressionSlots(painterRules?.poseStates, painterRules?.moodWords);
-    const compiledSlots = slots.map(slot => ({
-        ...slot,
-        re: slot.matchPattern ? compileSafeUserRegex(slot.matchPattern, 'i', 800) : null,
-    }));
-    const slotsByKey = new Map(compiledSlots.map(s => [s.key, s]));
-
-    const picList = Array.isArray(pictureCards) ? pictureCards : [];
-    const namedCardNames = new Set(
-        picList.filter(c => c && !c.off && c.named).map(c => String(c.name || '').trim().toLowerCase()).filter(Boolean),
-    );
-    const loraList = (Array.isArray(loraChars) ? loraChars : [])
-        .map((r, i) => normalizeLoraRule(r, i))
-        .filter(Boolean);
-    const loraByCanonical = new Map();
-    for (const lc of loraList) {
-        if (lc.refOnly) continue;
-        const c = lc.name.toLowerCase();
-        if (!loraByCanonical.has(c)) loraByCanonical.set(c, lc);
-    }
-
+function collectShotCast({ primaryText, contextText, player, entries, picList, loraList, loraByCanonical, namedCardNames }) {
     const cast = [];
     const castByCanonical = new Map();
     const placeLooks = [];
@@ -1156,35 +1102,16 @@ export function resolveShotCast({
         const existing = castByCanonical.get(canonical);
         if (existing) return existing;
         const member = {
-            key: init.key,
-            name: init.name,
-            canonical,
-            isPlayer: Boolean(init.isPlayer),
-            book: init.book || '',
-            uid: init.uid ?? null,
-            portraitUrl: init.portraitUrl || '',
-            posePortraits: init.posePortraits ? { ...init.posePortraits } : {},
-            displayPortraitUrl: '',
-            resolvedUrl: '',
-            loraRule: init.loraRule || null,
-            scale: init.scale || '',
-            scaleNote: init.scaleNote || '',
-            looks: init.looks || '',
-            cardLooks: init.cardLooks || '',
-            picLooks: init.picLooks || '',
-            moodWords: init.moodWords || null,
-            contextAliases: [...(init.contextAliases || [])],
-            excluded: false,
-            autoPoseKey: '',
-            autoPoseLabel: 'Neutral',
-            moodOverride: '',
-            effectivePoseKey: '',
-            effectivePoseLabel: 'Neutral',
-            moodCue: '',
-            refUsed: false,
-            reason: '',
-            hasMoodPortrait: false,
-            availablePoseKeys: [],
+            key: init.key, name: init.name, canonical,
+            isPlayer: Boolean(init.isPlayer), book: init.book || '', uid: init.uid ?? null,
+            portraitUrl: init.portraitUrl || '', posePortraits: init.posePortraits ? { ...init.posePortraits } : {},
+            displayPortraitUrl: '', resolvedUrl: '', loraRule: init.loraRule || null,
+            scale: init.scale || '', scaleNote: init.scaleNote || '',
+            looks: init.looks || '', cardLooks: init.cardLooks || '', picLooks: init.picLooks || '',
+            moodWords: init.moodWords || null, contextAliases: [...(init.contextAliases || [])],
+            excluded: false, autoPoseKey: '', autoPoseLabel: 'Neutral',
+            moodOverride: '', effectivePoseKey: '', effectivePoseLabel: 'Neutral', moodCue: '',
+            refUsed: false, reason: '', hasMoodPortrait: false, availablePoseKeys: [],
             mentionPos: (Number.isFinite(init.mentionPos) && init.mentionPos >= 0) ? init.mentionPos : Infinity,
             deferred: Boolean(init.deferred),
         };
@@ -1195,7 +1122,7 @@ export function resolveShotCast({
 
     // 1. Player
     const playerName = String(player?.name || '').trim();
-    const playerLooks = String(player?.looks || '').replace(/\s+/g, ' ').trim();
+    const playerLooks = squashWs(player?.looks);
     const playerPortraitUrl = normalizePortraitUrl(player?.portraitUrl || player?.portrait?.url);
     const playerPosePortraits = normalizePosePortraits(player?.posePortraits);
     if (player && (playerName || playerLooks || playerPortraitUrl)) {
@@ -1210,16 +1137,11 @@ export function resolveShotCast({
         if (pos >= 0) {
             const canonical = displayName.toLowerCase();
             ensureMember(canonical, {
-                key: 'player',
-                name: displayName,
-                isPlayer: true,
-                portraitUrl: playerPortraitUrl,
-                posePortraits: playerPosePortraits,
-                cardLooks: playerLooks,
-                loraRule: loraByCanonical.get(canonical) || null,
+                key: 'player', name: displayName, isPlayer: true,
+                portraitUrl: playerPortraitUrl, posePortraits: playerPosePortraits,
+                cardLooks: playerLooks, loraRule: loraByCanonical.get(canonical) || null,
                 contextAliases: ['you', ...(playerFirst.length >= 3 && playerFirst !== displayName ? [playerFirst] : [])],
                 mentionPos: pos,
-                deferred: false,
             });
         }
     }
@@ -1233,27 +1155,20 @@ export function resolveShotCast({
         if (!name) continue;
         const canonical = name.toLowerCase();
         const loraRule = loraByCanonical.get(canonical) || null;
-        const keys = [
-            name,
-            ...(Array.isArray(entry.key) ? entry.key : []),
-            ...(loraRule?.trigger ? [loraRule.trigger] : []),
-        ]
+        const keys = [name, ...(Array.isArray(entry.key) ? entry.key : []), ...(loraRule?.trigger ? [loraRule.trigger] : [])]
             .map(k => String(k || '').trim())
             .filter(k => k.length >= 2 && !/^\/.*\/[gimsuy]*$/.test(k));
         const isLocation = entry.depart_type === 'location';
         const primaryPos = firstMentionOffset(primaryText, keys);
         const mentionedPrimary = primaryPos >= 0;
-        const mentionedContext = mentionedPrimary || (isLocation && firstMentionOffset(contextText, keys) >= 0);
-        if (!mentionedContext) continue;
+        if (!mentionedPrimary && !(isLocation && firstMentionOffset(contextText, keys) >= 0)) continue;
 
-        const looksText = String(entry.depart_looks || '').replace(/\s+/g, ' ').trim();
+        const looksText = squashWs(entry.depart_looks);
         const portUrl = normalizePortraitUrl(entry.depart_portrait?.url);
         const poseMap = normalizePosePortraits(entry.depart_pose_portraits);
         const rawScale = typeof entry.depart_scale === 'string' ? entry.depart_scale.trim().toLowerCase() : '';
         const scale = Object.hasOwn(CHARACTER_SCALES, rawScale) ? rawScale : '';
-        const scaleNote = typeof entry.depart_scale_note === 'string'
-            ? collapseCtrlWhitespace(entry.depart_scale_note, 120)
-            : '';
+        const scaleNote = typeof entry.depart_scale_note === 'string' ? collapseCtrlWhitespace(entry.depart_scale_note, 120) : '';
 
         if (isLocation) {
             matchedEntries.push({ entry, book: rowBook, name, primary: mentionedPrimary, canonical });
@@ -1267,75 +1182,45 @@ export function resolveShotCast({
         const isCharacter = !entry.depart_type || entry.depart_type === 'character'
             || Boolean(portUrl) || Object.keys(poseMap).length > 0 || Boolean(loraRule);
         matchedEntries.push({ entry, book: rowBook, name, primary: mentionedPrimary, canonical, isCharacter });
-
         if (!isCharacter) {
             if (looksText) extraLooks.push({ name, canonical, line: `${name}: ${looksText}` });
             continue;
         }
 
         const cardKey = `card:${rowBook}:${entry.uid ?? ''}`;
-        const existing = castByCanonical.get(canonical);
         const cardAliases = keys.filter(k => k.length >= 3 && k.toLowerCase() !== canonical);
-        if (existing) {
-            if (!existing.isPlayer && existing.uid === null) {
-                existing.key = cardKey;
-                existing.book = rowBook;
-                existing.uid = entry.uid ?? null;
-            }
-            if (!existing.portraitUrl && portUrl) existing.portraitUrl = portUrl;
-            if (Object.keys(poseMap).length) existing.posePortraits = { ...poseMap, ...existing.posePortraits };
-            if (!existing.cardLooks && looksText) existing.cardLooks = looksText;
-            if (!existing.scale && scale) existing.scale = scale;
-            if (!existing.scaleNote && scaleNote) existing.scaleNote = scaleNote;
-            if (!existing.moodWords && entry.depart_mood_words && typeof entry.depart_mood_words === 'object') {
-                existing.moodWords = entry.depart_mood_words;
-            }
-            if (!existing.loraRule && loraRule) existing.loraRule = loraRule;
-            existing.contextAliases = [...new Set([...existing.contextAliases, ...cardAliases])];
-            if (primaryPos >= 0 && primaryPos < existing.mentionPos) existing.mentionPos = primaryPos;
-            existing.deferred = !existing.isPlayer && namedCardNames.has(canonical);
-        } else {
-            ensureMember(canonical, {
-                key: cardKey,
-                name,
-                isPlayer: false,
-                book: rowBook,
-                uid: entry.uid ?? null,
-                portraitUrl: portUrl,
-                posePortraits: poseMap,
-                loraRule,
-                scale,
-                scaleNote,
-                cardLooks: looksText,
-                moodWords: entry.depart_mood_words && typeof entry.depart_mood_words === 'object' ? entry.depart_mood_words : null,
-                contextAliases: cardAliases,
-                mentionPos: primaryPos,
-                deferred: namedCardNames.has(canonical),
-            });
+        const member = ensureMember(canonical, { key: cardKey, name, book: rowBook, uid: entry.uid ?? null });
+        if (!member.isPlayer && member.uid === null) {
+            member.key = cardKey;
+            member.book = rowBook;
+            member.uid = entry.uid ?? null;
         }
+        if (!member.portraitUrl && portUrl) member.portraitUrl = portUrl;
+        if (Object.keys(poseMap).length) member.posePortraits = { ...poseMap, ...member.posePortraits };
+        if (!member.cardLooks && looksText) member.cardLooks = looksText;
+        if (!member.scale && scale) member.scale = scale;
+        if (!member.scaleNote && scaleNote) member.scaleNote = scaleNote;
+        if (!member.moodWords && entry.depart_mood_words && typeof entry.depart_mood_words === 'object') {
+            member.moodWords = entry.depart_mood_words;
+        }
+        if (!member.loraRule && loraRule) member.loraRule = loraRule;
+        member.contextAliases = [...new Set([...member.contextAliases, ...cardAliases])];
+        if (primaryPos >= 0 && primaryPos < member.mentionPos) member.mentionPos = primaryPos;
+        member.deferred = !member.isPlayer && namedCardNames.has(canonical);
     }
 
     // 3. Direct LoRA characters (`!refOnly`) mentioned in primaryText
     for (const lc of loraList) {
         if (lc.refOnly) continue;
         const canonical = lc.name.toLowerCase();
-        const terms = [...new Set([lc.name, lc.trigger].filter(t => t.length >= 2))];
-        const pos = firstMentionOffset(primaryText, terms);
+        const pos = firstMentionOffset(primaryText, [...new Set([lc.name, lc.trigger].filter(t => t.length >= 2))]);
         const existing = castByCanonical.get(canonical);
         if (existing) {
             if (!existing.loraRule) existing.loraRule = lc;
             if (pos >= 0 && pos < existing.mentionPos) existing.mentionPos = pos;
-            continue;
-        }
-        if (pos >= 0) {
+        } else if (pos >= 0) {
             const slug = slugifyId(lc.name || lc.trigger, { fallback: 'lora', maxLen: 48 });
-            ensureMember(canonical, {
-                key: `lora:${slug}`,
-                name: lc.name,
-                loraRule: lc,
-                mentionPos: pos,
-                deferred: false,
-            });
+            ensureMember(canonical, { key: `lora:${slug}`, name: lc.name, loraRule: lc, mentionPos: pos });
         }
     }
 
@@ -1344,54 +1229,28 @@ export function resolveShotCast({
     for (const card of namedPicMatches) {
         const rawCard = picList.find(c => c && !c.off && c.named && String(c.name || c.keys?.[0] || '').trim() === card.name);
         const canonical = card.name.toLowerCase();
-        const looksText = String(rawCard?.looks || '').replace(/\s+/g, ' ').trim();
+        const looksText = squashWs(rawCard?.looks);
         const cardTerms = [card.name, ...(Array.isArray(card.keys) ? card.keys : [])].map(k => String(k || '').trim()).filter(k => k.length >= 2);
         const pos = firstMentionOffset(primaryText, cardTerms);
-        const existing = castByCanonical.get(canonical);
-        if (existing) {
-            existing.picLooks = mergeLookText(existing.picLooks, looksText);
-            if (!existing.isPlayer) existing.deferred = true;
-            if (pos >= 0 && pos < existing.mentionPos) existing.mentionPos = pos;
-        } else {
-            const picId = rawCard?.id ? String(rawCard.id) : slugifyId(card.name, { fallback: 'pic', maxLen: 48 });
-            ensureMember(canonical, {
-                key: `pic:${picId}`,
-                name: card.name,
-                picLooks: looksText,
-                loraRule: loraByCanonical.get(canonical) || null,
-                mentionPos: pos,
-                deferred: true,
-            });
-        }
+        const member = castByCanonical.get(canonical) || ensureMember(canonical, {
+            key: `pic:${rawCard?.id ? String(rawCard.id) : slugifyId(card.name, { fallback: 'pic', maxLen: 48 })}`,
+            name: card.name,
+            loraRule: loraByCanonical.get(canonical) || null,
+            mentionPos: pos,
+            deferred: true,
+        });
+        member.picLooks = mergeLookText(member.picLooks, looksText);
+        if (!member.isPlayer) member.deferred = true;
+        if (pos >= 0 && pos < member.mentionPos) member.mentionPos = pos;
     }
 
-    // 5. Apply Exclusions (`Leave out`)
-    const excludedCanonicals = new Set();
-    for (const m of cast) {
-        m.excluded = excludedSet.has(m.key);
-        if (m.excluded) excludedCanonicals.add(m.canonical);
-    }
-    const activeCast = cast.filter(m => !m.excluded);
-    const excludedNames = cast.filter(m => m.excluded).map(m => m.name);
+    return { cast, placeLooks, extraLooks, matchedEntries, playerName };
+}
 
-    // 6. Non-excluded Story Card identity text -> full Picture Card matching (named + species/kind)
-    const activeMatchedEntries = matchedEntries.filter(me => !me.isCharacter || !excludedCanonicals.has(me.canonical));
-    const matchedCardText = activeMatchedEntries
-        .filter(me => me.entry?.depart_type !== 'location')
-        .map(me => entryIdentityText(me.entry))
-        .filter(Boolean)
-        .join('\n');
-    const matchedPicCards = matchPictureCards(
-        picList,
-        [primaryText, matchedCardText].filter(Boolean).join('\n'),
-        primaryText,
-    ).filter(c => !c.named || !excludedCanonicals.has(c.name.toLowerCase()));
-
-    // Check if any `refOnly` LoRA species rule is triggered by primaryText or active species hints
-    const loraCheckText = [primaryText, matchedCardText, ...matchedPicCards.map(c => c.hint)].filter(Boolean).join(' ').toLowerCase();
-    const matchedRefOnlyLoras = loraList.filter(lc => lc.refOnly && lc.hasRef && lc.trigger && loraCheckText.includes(lc.trigger.toLowerCase()));
-
-    // 7. Per-Character Mood Resolution (with `hasSee` passage-mood fallback)
+function resolveShotMoods({
+    cast, activeCast, primaryText, cleanPassage, hasSee,
+    player, playerName, entries, loraList, picList, compiledSlots, slotsByKey, moodOverrides,
+}) {
     // Include ALL known character names (including excluded & passage-only characters) so clause splitting
     // never bleeds another character's mood onto an active cast member.
     const allContextNames = new Set();
@@ -1409,15 +1268,11 @@ export function resolveShotCast({
     }
     for (const rawItem of Array.isArray(entries) ? entries : []) {
         const entry = rawItem?.entry || rawItem;
-        if (!entry || entry.disable || entry.depart_type === 'location') continue;
-        if (entry.comment) addContextName(entry.comment);
+        if (entry && !entry.disable && entry.depart_type !== 'location' && entry.comment) addContextName(entry.comment);
     }
-    for (const lc of loraList) {
-        if (!lc.refOnly && lc.name) addContextName(lc.name);
-    }
-    for (const c of picList) {
-        if (c && !c.off && c.named && c.name) addContextName(c.name);
-    }
+    for (const lc of loraList) if (!lc.refOnly && lc.name) addContextName(lc.name);
+    for (const c of picList) if (c && !c.off && c.named && c.name) addContextName(c.name);
+
     const contextNameList = [...allContextNames];
     const primaryContexts = splitCharacterContexts(primaryText, contextNameList);
     const fallbackContexts = (hasSee && cleanPassage) ? splitCharacterContexts(cleanPassage, contextNameList) : null;
@@ -1434,10 +1289,7 @@ export function resolveShotCast({
 
     const poseOverrides = {};
     for (const m of cast) {
-        const poseKeySet = new Set([
-            ...Object.keys(m.posePortraits || {}),
-            ...(m.loraRule?.poseKeys || []),
-        ]);
+        const poseKeySet = new Set([...Object.keys(m.posePortraits || {}), ...(m.loraRule?.poseKeys || [])]);
         m.availablePoseKeys = [...poseKeySet];
 
         const baseLooks = mergeLookText(m.picLooks, m.cardLooks);
@@ -1447,10 +1299,8 @@ export function resolveShotCast({
             : (baseLooks || scaleClause);
 
         if (m.excluded) {
-            m.refUsed = false;
-            m.reason = 'excluded';
+            clearShotRef(m, 'excluded');
             m.displayPortraitUrl = m.portraitUrl;
-            m.resolvedUrl = '';
             continue;
         }
 
@@ -1483,79 +1333,61 @@ export function resolveShotCast({
             ? m.posePortraits[m.effectivePoseKey]
             : null;
         const poseUrl = normalizePortraitUrl(poseRec?.url);
-        m.hasMoodPortrait = Boolean(
-            m.effectivePoseKey && (poseUrl || m.loraRule?.poseKeys?.includes(m.effectivePoseKey)),
-        );
+        m.hasMoodPortrait = Boolean(m.effectivePoseKey && (poseUrl || m.loraRule?.poseKeys?.includes(m.effectivePoseKey)));
         m.displayPortraitUrl = poseUrl || m.portraitUrl;
         Object.defineProperty(poseOverrides, m.canonical, {
-            value: m.effectivePoseKey || 'neutral',
-            enumerable: true,
-            writable: true,
-            configurable: true,
+            value: m.effectivePoseKey || 'neutral', enumerable: true, writable: true, configurable: true,
         });
     }
+    return poseOverrides;
+}
 
-    // 8. Exact Reference Cap & Priority Allocation (mirrors painter.py:515-554)
-    const refTagEntries = [];
+function allocateShotRefs({ activeCast, caps, matchedRefOnlyLoras }) {
     if (!caps.refsEnabled || caps.maxRefs <= 0) {
         const reason = caps.offReason || 'model';
-        for (const m of activeCast) {
-            m.refUsed = false;
-            m.reason = reason;
-            m.resolvedUrl = '';
-        }
-    } else {
-        const activeLoras = activeCast.filter(m => m.loraRule);
-        const addonLoras = activeLoras.filter(m => m.loraRule.addonFirst);
-        const peopleWithPortrait = activeCast.filter(m => !m.loraRule?.hasRef && Boolean(m.portraitUrl));
-        const addonBlocksRefs = addonLoras.length > 0 && !(
-            (peopleWithPortrait.length > 0 || matchedRefOnlyLoras.length > 0 || activeLoras.some(m => m.loraRule.refAlways))
-            && addonLoras.every(m => m.loraRule.hasRef)
-        );
-        if (addonBlocksRefs) {
-            for (const m of activeCast) {
-                m.refUsed = false;
-                m.reason = m.loraRule ? 'lora' : 'model';
-                m.resolvedUrl = '';
+        for (const m of activeCast) clearShotRef(m, reason);
+        return [];
+    }
+    const activeLoras = activeCast.filter(m => m.loraRule);
+    const addonLoras = activeLoras.filter(m => m.loraRule.addonFirst);
+    const peopleWithPortrait = activeCast.filter(m => !m.loraRule?.hasRef && Boolean(m.portraitUrl));
+    const addonBlocksRefs = addonLoras.length > 0 && !(
+        (peopleWithPortrait.length > 0 || matchedRefOnlyLoras.length > 0 || activeLoras.some(m => m.loraRule.refAlways))
+        && addonLoras.every(m => m.loraRule.hasRef)
+    );
+    if (addonBlocksRefs) {
+        for (const m of activeCast) clearShotRef(m, m.loraRule ? 'lora' : 'model');
+        return [];
+    }
+    const refCandidates = [];
+    for (const m of activeCast) {
+        if (m.loraRule?.hasRef) refCandidates.push({ member: m, tier: -2, order: m.loraRule.index });
+        else if (m.portraitUrl) refCandidates.push({ member: m, tier: m.isPlayer ? -1 : (m.deferred ? 1 : 0), order: m.mentionPos });
+        else clearShotRef(m, m.loraRule ? 'lora' : 'no-portrait');
+    }
+    refCandidates.sort((a, b) => a.tier - b.tier || a.order - b.order);
+    const refTagEntries = [];
+    refCandidates.forEach(({ member: m, tier, order }, idx) => {
+        if (idx < caps.maxRefs) {
+            m.refUsed = true;
+            m.reason = '';
+            m.resolvedUrl = m.loraRule?.hasRef ? '' : (m.displayPortraitUrl || m.portraitUrl);
+            if (m.resolvedUrl) {
+                refTagEntries.push({
+                    name: m.name,
+                    url: m.resolvedUrl,
+                    tier,
+                    where: (Number.isFinite(order) && order >= 0) ? order : (Number.MAX_SAFE_INTEGER - refCandidates.length + idx),
+                });
             }
         } else {
-            const refCandidates = [];
-            for (const m of activeCast) {
-                if (m.loraRule?.hasRef) {
-                    refCandidates.push({ member: m, tier: -2, order: m.loraRule.index });
-                } else if (m.portraitUrl) {
-                    const tier = m.isPlayer ? -1 : (m.deferred ? 1 : 0);
-                    refCandidates.push({ member: m, tier, order: m.mentionPos });
-                } else {
-                    m.refUsed = false;
-                    m.reason = m.loraRule ? 'lora' : 'no-portrait';
-                    m.resolvedUrl = '';
-                }
-            }
-            refCandidates.sort((a, b) => a.tier - b.tier || a.order - b.order);
-            refCandidates.forEach(({ member: m, tier, order }, idx) => {
-                if (idx < caps.maxRefs) {
-                    m.refUsed = true;
-                    m.reason = '';
-                    m.resolvedUrl = m.loraRule?.hasRef ? '' : (m.displayPortraitUrl || m.portraitUrl);
-                    if (m.resolvedUrl) {
-                        refTagEntries.push({
-                            name: m.name,
-                            url: m.resolvedUrl,
-                            tier,
-                            where: (Number.isFinite(order) && order >= 0) ? order : (Number.MAX_SAFE_INTEGER - refCandidates.length + idx),
-                        });
-                    }
-                } else {
-                    m.refUsed = false;
-                    m.reason = 'cap';
-                    m.resolvedUrl = '';
-                }
-            });
+            clearShotRef(m, 'cap');
         }
-    }
+    });
+    return refTagEntries;
+}
 
-    // 9. Deduplicated `allLooks` (Player -> species/kind Picture Cards -> active cast with scale/moodCue -> items -> locations)
+function buildShotLooks({ activeCast, matchedPicCards, extraLooks, placeLooks }) {
     const allLooks = [];
     const seenLookNames = new Set();
     const pushLook = (name, line) => {
@@ -1568,33 +1400,104 @@ export function resolveShotCast({
         const parts = [m.looks, m.moodCue ? `current expression: ${m.moodCue}` : ''].filter(Boolean);
         return parts.length ? `${m.name}: ${parts.join('; ')}` : '';
     };
-    for (const m of activeCast) {
-        if (m.isPlayer) pushLook(m.name, memberLookLine(m));
-    }
-    for (const c of matchedPicCards) {
-        if (!c.named) pushLook(c.name, c.line);
-    }
-    for (const m of activeCast) {
-        if (!m.isPlayer) pushLook(m.name, memberLookLine(m));
-    }
+    for (const m of activeCast) if (m.isPlayer) pushLook(m.name, memberLookLine(m));
+    for (const c of matchedPicCards) if (!c.named) pushLook(c.name, c.line);
+    for (const m of activeCast) if (!m.isPlayer) pushLook(m.name, memberLookLine(m));
     for (const ex of extraLooks) pushLook(ex.name, ex.line);
     for (const pl of placeLooks) pushLook(pl.name, pl.line);
+    return allLooks;
+}
+
+/**
+ * Pure synchronous single source of truth shared by `See` live cast preview and `composeVisualPrompt()`.
+ * Reconciles `loraChars`, Story Cards, Player, and Picture Cards, evaluates per-character moods (with
+ * `hasSee` passage-mood fallback and per-card `depart_mood_words`), mirrors `painter.py` ref priority
+ * and `maxRefs` cap, and locks `poseOverrides` for every active cast member.
+ */
+export function resolveShotCast({
+    seeText = '', passageText = '', priorNarration = '', seeBackground = '',
+    player = null, entries = [], pictureCards = [], loraChars = [],
+    painterRules = null, refCaps = null, overrides = null,
+} = {}) {
+    const cleanSee = String(seeText || '').trim();
+    const cleanPassage = String(passageText || '').trim();
+    const hasSee = Boolean(cleanSee);
+    const primaryText = hasSee ? cleanSee : cleanPassage;
+    const contextText = [cleanSee, String(seeBackground || '').trim(), cleanPassage, String(priorNarration || '').trim()]
+        .filter(Boolean).join('\n');
+
+    const caps = refCaps && typeof refCaps === 'object'
+        ? { refsEnabled: Boolean(refCaps.refsEnabled), maxRefs: Math.max(0, Number(refCaps.maxRefs) || 0), offReason: String(refCaps.offReason || '') }
+        : { refsEnabled: true, maxRefs: 4, offReason: '' };
+
+    const excludedSet = overrides?.excluded instanceof Set
+        ? overrides.excluded
+        : new Set(Array.isArray(overrides?.excluded) ? overrides.excluded : []);
+    const moodOverrides = (overrides?.moods && typeof overrides.moods === 'object' && !Array.isArray(overrides.moods))
+        ? overrides.moods
+        : {};
+
+    const slots = resolveExpressionSlots(painterRules?.poseStates, painterRules?.moodWords);
+    const compiledSlots = slots.map(slot => ({
+        ...slot,
+        re: slot.matchPattern ? compileSafeUserRegex(slot.matchPattern, 'i', 800) : null,
+    }));
+    const slotsByKey = new Map(compiledSlots.map(s => [s.key, s]));
+
+    const picList = Array.isArray(pictureCards) ? pictureCards : [];
+    const namedCardNames = new Set(
+        picList.filter(c => c && !c.off && c.named).map(c => String(c.name || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const loraList = (Array.isArray(loraChars) ? loraChars : []).map((r, i) => normalizeLoraRule(r, i)).filter(Boolean);
+    const loraByCanonical = new Map();
+    for (const lc of loraList) {
+        if (lc.refOnly) continue;
+        const c = lc.name.toLowerCase();
+        if (!loraByCanonical.has(c)) loraByCanonical.set(c, lc);
+    }
+
+    // 1-4. Reconcile cast members from Player, Story Cards, direct LoRAs, and named Picture Cards
+    const { cast, placeLooks, extraLooks, matchedEntries, playerName } = collectShotCast({
+        primaryText, contextText, player, entries, picList, loraList, loraByCanonical, namedCardNames,
+    });
+
+    // 5. Apply Exclusions (`Leave out`)
+    const excludedCanonicals = new Set();
+    for (const m of cast) {
+        m.excluded = excludedSet.has(m.key);
+        if (m.excluded) excludedCanonicals.add(m.canonical);
+    }
+    const activeCast = cast.filter(m => !m.excluded);
+    const excludedNames = cast.filter(m => m.excluded).map(m => m.name);
+
+    // 6. Non-excluded Story Card identity text -> full Picture Card matching + refOnly LoRA triggers
+    const activeMatchedEntries = matchedEntries.filter(me => !me.isCharacter || !excludedCanonicals.has(me.canonical));
+    const matchedCardText = activeMatchedEntries
+        .filter(me => me.entry?.depart_type !== 'location')
+        .map(me => entryIdentityText(me.entry))
+        .filter(Boolean).join('\n');
+    const matchedPicCards = matchPictureCards(
+        picList, [primaryText, matchedCardText].filter(Boolean).join('\n'), primaryText,
+    ).filter(c => !c.named || !excludedCanonicals.has(c.name.toLowerCase()));
+    const loraCheckText = [primaryText, matchedCardText, ...matchedPicCards.map(c => c.hint)].filter(Boolean).join(' ').toLowerCase();
+    const matchedRefOnlyLoras = loraList.filter(lc => lc.refOnly && lc.hasRef && lc.trigger && loraCheckText.includes(lc.trigger.toLowerCase()));
+
+    // 7. Per-Character Mood Resolution (with `hasSee` passage-mood fallback)
+    const poseOverrides = resolveShotMoods({
+        cast, activeCast, primaryText, cleanPassage, hasSee,
+        player, playerName, entries, loraList, picList, compiledSlots, slotsByKey, moodOverrides,
+    });
+
+    // 8. Exact Reference Cap & Priority Allocation (mirrors painter.py:515-554)
+    const refTagEntries = allocateShotRefs({ activeCast, caps, matchedRefOnlyLoras });
+
+    // 9. Deduplicated `allLooks`
+    const allLooks = buildShotLooks({ activeCast, matchedPicCards, extraLooks, placeLooks });
 
     return {
-        hasSee,
-        primaryText,
-        contextText,
-        refCaps: caps,
-        slots,
-        cast,
-        activeCast,
-        excludedNames,
-        poseOverrides,
-        refTags: refTags('', refTagEntries, caps.maxRefs),
+        hasSee, primaryText, contextText, refCaps: caps, slots, cast, activeCast, excludedNames,
+        poseOverrides, refTags: refTags('', refTagEntries, caps.maxRefs),
         refCount: activeCast.filter(m => m.refUsed).length,
-        allLooks,
-        placeLooks,
-        matchedPicCards,
-        matchedEntries: activeMatchedEntries,
+        allLooks, placeLooks, matchedPicCards, matchedEntries: activeMatchedEntries,
     };
 }

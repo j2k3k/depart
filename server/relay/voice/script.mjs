@@ -16,7 +16,7 @@ import {
 } from '../../../shared/lib/text.js';
 import { compileMoodWordsPattern, parseMoodWords } from '../../../shared/lib/pictures.js';
 import { isSafeDeliverySlotKey, STANDARD_DELIVERY_SLOTS } from '../../../shared/lib/voice-traits.js';
-import { SAY_TONES } from '../../../shared/prompt-presets.mjs';
+import { DELIVERY_KEYS, VOICE_STYLE_KEYS } from '../../../shared/prompt-presets.mjs';
 import { designRequest, isArchetypeRecipe } from './design.mjs';
 import { archetypeIntroductions, matchArchetypeVoice } from './archetypes.mjs';
 
@@ -39,9 +39,9 @@ const title = `(?:${HONORIFIC_TITLES_SRC})\\.`;
 const word = String.raw`\p{Lu}[\p{L}\p{M}’'-]{0,35}`;
 const name = '((?:' + title + ' +)?' + word + '(?: +' + word + '){0,2})';
 
-// Derived from shared/prompt-presets.mjs SAY_TONES (single source of truth).
-export const deliveries = Object.freeze(SAY_TONES.filter(t => t.voice === 'delivery').map(t => t.key));
-export const styles = Object.freeze(SAY_TONES.filter(t => t.voice).map(t => t.key));
+// Re-exported from shared/prompt-presets.mjs (single source of truth).
+export const deliveries = DELIVERY_KEYS;
+export const styles = VOICE_STYLE_KEYS;
 export const PLAYER = '@player';
 
 const actions = {
@@ -456,17 +456,58 @@ export function createSceneHistory(limit = 128) {
 /* ================================================================== */
 /* Speaker Attribution Engine                                         */
 /* ================================================================== */
+const SENTENCE_SPLIT_RE = /(?<=[.!?])\s+/u;
+const PRONOUN_NORM = { his: 'he', her: 'she', their: 'they' };
+const PRONOUN_WORD_RE = /\b(?:he|his|she|her|they|their)\b/g;
+const LEAD_PRONOUN_RE = /^(?:He|His|She|Her|They|Their)\b/;
+const TRAILING_WHO_RE = /,\s*who\b/i;
+const CONT_GAP_TAIL_RE = /^(?: out)?(?:, [^.!?]*)?[.!?]$/u;
+const CONT_GAP_OTHER_RE = /\p{Lu}|\b(?:he|she|they|you|I)\b/u;
+const clauseConjCap = /\b(?:and|but|while|as|when|before|after|until|then)\s+\p{Lu}/u;
+
+const splitSentences = text => text.split(SENTENCE_SPLIT_RE).map(s => s.trim()).filter(Boolean);
+const normPronoun = raw => { const p = raw?.toLowerCase() || ''; return PRONOUN_NORM[p] || p; };
+const sentencePronouns = text => (text.toLowerCase().match(PRONOUN_WORD_RE) || []).map(normPronoun);
+const unanimousPronoun = cues => (cues.length && cues.every(c => c === cues[0]) ? cues[0] : '');
+const hasCharacterCard = (speaker, rows) => Boolean(resolveSpeaker({ kind: 'dialogue', confirmed: true, speaker }, rows)?.card);
+const hasConjunctionSubject = (sent, actor, conj = 'and|or|with') =>
+    new RegExp('^[ ,\\u2014-]*' + escapeRegex(actor) + ' +(?:' + conj + ') +\\p{Lu}', 'u').test(sent);
+function clauseConjunctionSubject(sent) {
+    const conj = clauseConjCap.exec(sent);
+    return conj ? (subjectOf(sent.slice(conj.index).replace(/^\S+\s+/, '')) || '') : null;
+}
+function isSpeakerContinuationGap(gap, expectedSpeaker, parser = DEFAULT_ROLE_PARSER) {
+    if (!gap || gap.dialogue || gap.reaction || gap.text.length > 180) return false;
+    const tag = parser.after.exec(gap.text);
+    if (!tag || tagged(tag)?.speaker !== expectedSpeaker) return false;
+    const rest = gap.text.slice(tag[0].length);
+    return CONT_GAP_TAIL_RE.test(rest) && !CONT_GAP_OTHER_RE.test(rest);
+}
+function hasConflictingTailPronoun(tail, paragraph, pronoun) {
+    if (!pronoun || !tail || tail.paragraph !== paragraph || tail.dialogue || tail.reaction) return false;
+    const tag = pronounTag.exec(tail.text);
+    return Boolean(tag && tag[1] !== pronoun);
+}
+function conflictsEstablishedPronoun(spans, quoteIdx, actor, pronoun, known) {
+    const est = pronoun ? establishedPronounFor(spans, quoteIdx, actor, known) : '';
+    return Boolean(est && est !== pronoun);
+}
+function paragraphGroups(spans) {
+    const out = [];
+    for (let start = 0, end; start < spans.length; start = end) {
+        end = start + 1;
+        while (end < spans.length && spans[end].paragraph === spans[start].paragraph) end++;
+        out.push({ start, group: spans.slice(start, end) });
+    }
+    return out;
+}
+
 function continueSpeaker(spans, parser = DEFAULT_ROLE_PARSER) {
     for (let i = 2; i < spans.length; i++) {
         const line = spans[i], gap = spans[i - 1], prev = spans[i - 2];
-        if (!line.dialogue || line.speaker || gap.dialogue || !prev.dialogue || !prev.speaker
-            || prev.paragraph !== line.paragraph || gap.text.length > 180) continue;
-        const tag = parser.after.exec(gap.text);
-        if (!tag || tagged(tag)?.speaker !== prev.speaker) continue;
-        const rest = gap.text.slice(tag[0].length);
-        if (/^(?: out)?(?:, [^.!?]*)?[.!?]$/u.test(rest) && !/\p{Lu}|\b(?:he|she|they|you|I)\b/u.test(rest)) {
-            line.speaker = prev.speaker;
-        }
+        if (!line.dialogue || line.speaker || !prev.dialogue || !prev.speaker
+            || prev.paragraph !== line.paragraph) continue;
+        if (isSpeakerContinuationGap(gap, prev.speaker, parser)) line.speaker = prev.speaker;
     }
 }
 
@@ -515,7 +556,7 @@ function passageRoster(spans, rows, defaults) {
             continue;
         }
         if (s.reaction) continue;
-        const sentences = s.text.split(/(?<=[.!?])\s+/u);
+        const sentences = s.text.split(SENTENCE_SPLIT_RE);
         for (let si = 0; si < sentences.length; si++) {
             const sentence = sentences[si];
             const match = subjectName.exec(sentence);
@@ -549,7 +590,7 @@ function describedActor(spans, i, known, pronoun) {
         length += lead.text.length;
         if (length > 1600 || conflictingCue(lead.text, pronoun)) return;
         let actor, evidence = false, linked = false;
-        for (const sentence of lead.text.split(/(?<=[.!?])\s+/u)) {
+        for (const sentence of lead.text.split(SENTENCE_SPLIT_RE)) {
             const subject = subjectOf(sentence);
             if (subject && known.has(subject)) {
                 if (actor && !sameActor(known, actor, subject)) return;
@@ -561,7 +602,7 @@ function describedActor(spans, i, known, pronoun) {
             if (/\p{Lu}/u.test(sentence.slice(actor && subject === actor ? actor.length : 1))
                 || /^(?:You|I|We)\b|\b(?:you|they) (?:say|ask|answer|reply|speak)\b/.test(sentence)) return;
             if (sentence.toLowerCase().startsWith(pronoun + ' ')) linked = true;
-            if (actor && /\b(?:he|his|she|her|they|their)\b/i.test(sentence)) evidence = true;
+            if (actor && sentencePronouns(sentence).length) evidence = true;
         }
         if (distance === 1 && !linked) return;
         if (actor) return evidence ? actor : undefined;
@@ -577,9 +618,7 @@ function continuePronounSpeech(spans, i, actor, pronoun, known) {
         if (tag ? tag[1] !== pronoun : !gap.text.toLowerCase().startsWith(pronoun + ' ')) return;
         if (!tag && /\b(?:waits?|waited|pauses?|paused|listens?|listened)\b/i.test(gap.text)) return;
         if (conflictingCue(gap.text, pronoun) || /\p{Lu}|[.!?] +|\b(?:you|your|I|we)\b/u.test(gap.text.slice(1))) return;
-        const tail = spans[j + 1];
-        const nextTag = tail?.paragraph === line.paragraph && !tail.dialogue && pronounTag.exec(tail.text);
-        if (nextTag && nextTag[1] !== pronoun) return;
+        if (hasConflictingTailPronoun(spans[j + 1], line.paragraph, pronoun)) return;
         line.speaker = actor;
     }
 }
@@ -645,7 +684,7 @@ function speechEvidence(group, known) {
         if (s.text.length > 1200 || handoff.test(s.text) || subjectChange.test(s.text)) return;
         if (pronounTag.test(s.text) || voiceBeat.test(s.text) ||
             (group.length === 2 && group[0].dialogue && reportedPronoun(s.text))) reporting = true;
-        for (const sentence of s.text.split(/(?<=[.!?])\s+/u)) {
+        for (const sentence of s.text.split(SENTENCE_SPLIT_RE)) {
             if (viewpoint.test(sentence)) return;
             const subject = subjectOf(sentence);
             if (subject && known.has(subject)) {
@@ -653,8 +692,8 @@ function speechEvidence(group, known) {
                 actor = subject;
             } else if (subject && !descriptionStart.test(sentence)) return;
             if (/\p{Lu}/u.test(sentence.slice(subject && subject === actor ? subject.length : 1))) return;
-            const cue = /\b(he|his|she|her|they|their)\b/i.exec(sentence)?.[1]?.toLowerCase();
-            if (cue) pronoun ??= ({ his: 'he', her: 'she', their: 'they' })[cue] || cue;
+            const cues = sentencePronouns(sentence);
+            if (cues.length) pronoun ??= cues[0];
             if (/\b(?:him|them)\b/i.test(sentence) || (pronoun && conflictingCue(sentence, pronoun))) return;
         }
     }
@@ -663,10 +702,7 @@ function speechEvidence(group, known) {
 
 function linkSpeech(spans, known, previous, parser = DEFAULT_ROLE_PARSER) {
     let usedPrevious = false;
-    for (let start = 0, end; start < spans.length; start = end) {
-        end = start + 1;
-        while (end < spans.length && spans[end].paragraph === spans[start].paragraph) end++;
-        const group = spans.slice(start, end);
+    for (const { start, group } of paragraphGroups(spans)) {
         const quotes = group.filter(s => s.dialogue);
         if (!quotes.some(s => !s.speaker) || quotes.length > 8) continue;
         if (quotes.slice(1).some((quote, i) => {
@@ -690,10 +726,7 @@ function linkSpeech(spans, known, previous, parser = DEFAULT_ROLE_PARSER) {
             fromPrior = !lead;
         }
         if (!actor || quotes.some(s => addresses(s.text, actor, known))) continue;
-        if (info.pronoun) {
-            const established = establishedPronounFor(spans, spans.indexOf(quotes[0]), actor, known);
-            if (established && established !== info.pronoun) continue;
-        }
+        if (conflictsEstablishedPronoun(spans, spans.indexOf(quotes[0]), actor, info.pronoun, known)) continue;
         for (const s of quotes) if (!s.speaker) s.speaker = actor;
         usedPrevious ||= fromPrior;
     }
@@ -706,9 +739,8 @@ function castingCue(line, spans, names, known) {
     const addressed = [];
     for (const n of names) {
         if (n !== 'You' && addresses(line.text, n, known)) addressed.push(n);
-        const subject = new RegExp('^(?:[ ,—-]*)' + escapeRegex(n) + '(?:[’\']s)? +\\p{Ll}', 'u');
-        const coord = new RegExp('^(?:[ ,—-]*)' + escapeRegex(n) + ' +(?:and|or) +\\p{Lu}', 'u');
-        if (group.some(s => !s.dialogue && subject.test(s.text) && !coord.test(s.text))) actors.add(n);
+        const subject = new RegExp('^(?:[ ,\\u2014-]*)' + escapeRegex(n) + '(?:[\\u2019\']s)? +\\p{Ll}', 'u');
+        if (group.some(s => !s.dialogue && subject.test(s.text) && !hasConjunctionSubject(s.text, n, 'and|or'))) actors.add(n);
     }
     const actor = actors.size === 1 && !group.some(s => s.dialogue && s.speaker) ? [...actors][0] : undefined;
     const i = spans.indexOf(line), prevSpan = spans[i - 1], nextSpan = spans[i + 1];
@@ -781,24 +813,20 @@ function reportedContinuation(spans, line, known) {
     if (!addresses(line.text, first.speaker, known)) return first.speaker;
 }
 
-const speechLeadComma = /\b(?:says?|said|asks?|asked|calls?|called|shouts?|shouted|yells?|yelled|whispers?|whispered|mutters?|muttered|cries|cried|adds?|added|pleads?|pleaded|begs?|begged|snaps?|snapped|breathes?|breathed|murmurs?|murmured|exclaims?|exclaimed|calling|shouting|yelling|whispering|adding|saying|asking|pleading|begging|muttering|murmuring)\b[^.!?]{0,48}[,:—]$/iu;
-const clauseConjCap = /\b(?:and|but|while|as|when|before|after|until|then)\s+\p{Lu}/u;
+const speechLeadComma = /\b(?:says?|said|asks?|asked|calls?|called|shouts?|shouted|yells?|yelled|whispers?|whispered|mutters?|muttered|cries|cried|adds?|added|pleads?|pleaded|begs?|begged|snaps?|snapped|breathes?|breathed|murmurs?|murmured|exclaims?|exclaimed|calling|shouting|yelling|whispering|adding|saying|asking|pleading|begging|muttering|murmuring)\b[^.!?]{0,48}[,:\u2014]$/iu;
 
 function establishedPronounFor(spans, quoteIdx, speaker, known) {
     const line = spans[quoteIdx];
     for (let k = quoteIdx - 1; k >= Math.max(0, quoteIdx - 2); k--) {
         const s = spans[k];
-        if (!s || s.dialogue || s.reaction) break;
-        if (s.paragraph < line.paragraph - 1) break;
-        const text = s.text;
-        const namesSpeaker = s.text.split(/(?<=[.!?])\s+/u).some(sent => {
+        if (!s || s.dialogue || s.reaction || s.paragraph < line.paragraph - 1) break;
+        const namesSpeaker = s.text.split(SENTENCE_SPLIT_RE).some(sent => {
             const sub = subjectOf(sent);
             return sub && sameActor(known, sub, speaker);
         });
         if (!namesSpeaker) continue;
-        const cues = (text.toLowerCase().match(/\b(?:he|his|she|her|they|their)\b/g) || [])
-            .map(c => ({ his: 'he', her: 'she', their: 'they' }[c] || c));
-        if (cues.length && cues.every(c => c === cues[0])) return cues[0];
+        const cue = unanimousPronoun(sentencePronouns(s.text));
+        if (cue) return cue;
     }
     return '';
 }
@@ -813,123 +841,93 @@ function resolveRoleEpithets(spans, parts, rows, known, parser = DEFAULT_ROLE_PA
         if (!line.dialogue || !line.speaker || !parts[i]?.role) continue;
         if (lead.dialogue || lead.reaction || lead.paragraph !== line.paragraph) continue;
         // Keep the role label if a character card explicitly uses it.
-        if (resolveSpeaker({ kind: 'dialogue', confirmed: true, speaker: line.speaker }, rows)?.card) continue;
-        const sentences = lead.text.split(/(?<=[.!?])\s+/u).map(s => s.trim()).filter(Boolean);
+        if (hasCharacterCard(line.speaker, rows)) continue;
+        const sentences = splitSentences(lead.text);
         if (!sentences.length) continue;
         // Walk back from the final sentence of the lead-in to find its unambiguous named character subject.
         let actor = '', pronoun = '', ok = true;
         const seenConjSubs = [];
         for (let si = sentences.length - 1; si >= 0; si--) {
             const sent = sentences[si];
-            if (viewpoint.test(sent)) { ok = false; break; }
-            if (si === sentences.length - 1 && /,\s*who\b/i.test(sent)) { ok = false; break; }
-            const conj = clauseConjCap.exec(sent);
-            if (conj) {
-                const afterConj = sent.slice(conj.index).replace(/^\S+\s+/, '');
-                const conjSub = subjectOf(afterConj);
+            if (viewpoint.test(sent) || (si === sentences.length - 1 && TRAILING_WHO_RE.test(sent))) { ok = false; break; }
+            const conjSub = clauseConjunctionSubject(sent);
+            if (conjSub !== null) {
                 if (!conjSub) { ok = false; break; }
                 seenConjSubs.push(conjSub);
             }
-            const cues = (sent.toLowerCase().match(/\b(?:he|his|she|her|they|their)\b/g) || [])
-                .map(c => ({ his: 'he', her: 'she', their: 'they' }[c] || c));
-            if (cues.length && cues.every(c => c === cues[0])) {
-                if (pronoun && pronoun !== cues[0]) { ok = false; break; }
-                pronoun = cues[0];
+            const cue = unanimousPronoun(sentencePronouns(sent));
+            if (cue) {
+                if (pronoun && pronoun !== cue) { ok = false; break; }
+                pronoun = cue;
             }
             const sub = subjectOf(sent);
             if (sub && known.has(sub)) {
-                if (new RegExp('^[ ,—-]*' + escapeRegex(sub) + ' +(?:and|or|with) +\\p{Lu}', 'u').test(sent)) { ok = false; break; }
-                if (seenConjSubs.some(cs => !sameActor(known, cs, sub))) { ok = false; break; }
+                if (hasConjunctionSubject(sent, sub) || seenConjSubs.some(cs => !sameActor(known, cs, sub))) { ok = false; break; }
                 actor = sub;
                 break;
             }
-            const leadPro = /^(He|His|She|Her|They|Their)\b/.exec(sent)?.[1]?.toLowerCase();
-            if (!leadPro) { ok = false; break; }
-            const norm = ({ his: 'he', her: 'she', their: 'they' }[leadPro] || leadPro);
-            if (pronoun && pronoun !== norm) { ok = false; break; }
+            const norm = normPronoun(LEAD_PRONOUN_RE.exec(sent)?.[0]);
+            if (!norm || (pronoun && pronoun !== norm)) { ok = false; break; }
             pronoun = norm;
         }
         if (!ok || !actor || addresses(line.text, actor, known)) continue;
         // Guard against gender conflict between role epithet and narration pronouns.
         const roleLabel = line.speaker;
         const effPronoun = pronoun || establishedPronounFor(spans, i, actor, known);
-        if (maleEpithet.test(roleLabel) && effPronoun === 'she') continue;
-        if (femaleEpithet.test(roleLabel) && effPronoun === 'he') continue;
+        if ((maleEpithet.test(roleLabel) && effPronoun === 'she') || (femaleEpithet.test(roleLabel) && effPronoun === 'he')) continue;
         line.speaker = actor;
         // Carry promotion to any immediately following unattributed quote linked by the same role tag.
         const gap = spans[i + 1], next = spans[i + 2];
         if (next?.dialogue && !next.speaker && next.paragraph === line.paragraph
-            && gap && !gap.dialogue && !gap.reaction && gap.text.length <= 180) {
-            const tag = parser.after.exec(gap.text);
-            if (tag && tagged(tag)?.speaker === roleLabel) {
-                const rest = gap.text.slice(tag[0].length);
-                if (/^(?: out)?(?:, [^.!?]*)?[.!?]$/u.test(rest) && !/\p{Lu}|\b(?:he|she|they|you|I)\b/u.test(rest)) {
-                    next.speaker = actor;
-                }
-            }
+            && isSpeakerContinuationGap(gap, roleLabel, parser)) {
+            next.speaker = actor;
         }
     }
 }
 
 function identifyActionBeatSpeakers(spans, known, parser = DEFAULT_ROLE_PARSER) {
-    for (let start = 0, end; start < spans.length; start = end) {
-        end = start + 1;
-        while (end < spans.length && spans[end].paragraph === spans[start].paragraph) end++;
-        const group = spans.slice(start, end);
+    for (const { start, group } of paragraphGroups(spans)) {
         const lead = group[0], line = group[1];
         if (!lead || !line || lead.dialogue || lead.reaction || !line.dialogue || line.speaker) continue;
         if (lead.text.length > 600 || handoff.test(lead.text) || subjectChange.test(lead.text)) continue;
-        const sentences = lead.text.split(/(?<=[.!?])\s+/u).map(s => s.trim()).filter(Boolean);
+        const sentences = splitSentences(lead.text);
         if (!sentences.length || sentences.length > 4) continue;
         const s0 = sentences[0];
         if (viewpoint.test(s0) || descriptionStart.test(s0)) continue;
         const actor = subjectOf(s0);
-        if (!actor || !known.has(actor)) continue;
-        if (new RegExp('^[ ,—-]*' + escapeRegex(actor) + ' +(?:and|or|with) +\\p{Lu}', 'u').test(s0)) continue;
+        if (!actor || !known.has(actor) || hasConjunctionSubject(s0, actor)) continue;
 
         let pronoun = '';
         let ok = true;
         for (let si = 0; si < sentences.length; si++) {
             const sent = sentences[si];
-            if (viewpoint.test(sent)) { ok = false; break; }
-            if (si === sentences.length - 1 && /,\s*who\b/i.test(sent)) { ok = false; break; }
+            if (viewpoint.test(sent) || (si === sentences.length - 1 && TRAILING_WHO_RE.test(sent))) { ok = false; break; }
             for (const m of sent.matchAll(otherSpeechAct)) {
                 const who = usable(m[1]);
                 if (who && !sameActor(known, who, actor)) { ok = false; break; }
             }
             if (!ok) break;
-            const conj = clauseConjCap.exec(sent);
-            if (conj) {
-                const afterConj = sent.slice(conj.index).replace(/^\S+\s+/, '');
-                const conjSub = subjectOf(afterConj);
-                if (!conjSub || !sameActor(known, conjSub, actor)) { ok = false; break; }
-            }
+            const conjSub = clauseConjunctionSubject(sent);
+            if (conjSub !== null && (!conjSub || !sameActor(known, conjSub, actor))) { ok = false; break; }
             const sub = subjectOf(sent);
             const subMatches = Boolean(sub && sameActor(known, sub, actor));
-            const leadPro = /^(He|His|She|Her|They|Their)\b/.exec(sent)?.[1]?.toLowerCase();
-            const normPro = leadPro ? ({ his: 'he', her: 'she', their: 'they' }[leadPro] || leadPro) : '';
-            if (si > 0) {
-                if (!subMatches) {
-                    if (!normPro || (pronoun && pronoun !== normPro)) { ok = false; break; }
-                    pronoun = normPro;
-                }
+            const normPro = normPronoun(LEAD_PRONOUN_RE.exec(sent)?.[0]);
+            if (si > 0 && !subMatches) {
+                if (!normPro || (pronoun && pronoun !== normPro)) { ok = false; break; }
+                pronoun = normPro;
             }
-            const cues = (sent.toLowerCase().match(/\b(?:he|his|she|her|they|their)\b/g) || [])
-                .map(c => ({ his: 'he', her: 'she', their: 'they' }[c] || c));
+            const cues = sentencePronouns(sent);
             if (cues.length) {
-                if (cues.some(c => c !== cues[0]) || (pronoun && pronoun !== cues[0])) { ok = false; break; }
-                pronoun = cues[0];
+                const cue = unanimousPronoun(cues);
+                if (!cue || (pronoun && pronoun !== cue)) { ok = false; break; }
+                pronoun = cue;
             }
         }
         if (!ok || addresses(line.text, actor, known)) continue;
-        if (pronoun) {
-            const established = establishedPronounFor(spans, start + 1, actor, known);
-            if (established && established !== pronoun) continue;
-        }
+        if (conflictsEstablishedPronoun(spans, start + 1, actor, pronoun, known)) continue;
         const tail = group[2];
+        if (hasConflictingTailPronoun(tail, line.paragraph, pronoun)) continue;
         if (tail && !tail.dialogue && !tail.reaction) {
-            const pTag = pronounTag.exec(tail.text);
-            if (pTag && pronoun && pTag[1].toLowerCase() !== pronoun) continue;
             const explicitAfter = tagged(parser.after.exec(tail.text));
             if (explicitAfter && !sameActor(known, explicitAfter.speaker, actor)) continue;
         }
@@ -955,14 +953,12 @@ function sameParagraphPronounContinuation(spans, line, known, vocativeRejected =
     if (!known.has(first.speaker) || addresses(line.text, first.speaker, known)) return;
     if (handoff.test(gap.text) || subjectChange.test(gap.text)) return;
 
-    const beforeTag = parser.before.exec(gap.text);
-    const beforeSpk = beforeTag && tagged(beforeTag)?.speaker;
+    const beforeSpk = tagged(parser.before.exec(gap.text))?.speaker;
     if (beforeSpk && !sameActor(known, beforeSpk, first.speaker)) return;
-    const afterTag = parser.after.exec(gap.text);
-    const afterSpk = afterTag && tagged(afterTag)?.speaker;
+    const afterSpk = tagged(parser.after.exec(gap.text))?.speaker;
     if (afterSpk && !sameActor(known, afterSpk, first.speaker)) return;
 
-    const sentences = gap.text.split(/(?<=[.!?])\s+/u).map(s => s.trim()).filter(Boolean);
+    const sentences = splitSentences(gap.text);
     if (!sentences.length) return;
 
     let pronoun = '';
@@ -987,21 +983,13 @@ function sameParagraphPronounContinuation(spans, line, known, vocativeRejected =
         } else {
             return;
         }
-        const conjMatch = clauseConjCap.exec(sent);
-        if (conjMatch) {
-            const afterConj = sent.slice(conjMatch.index).replace(/^\S+\s+/, '');
-            const conjSub = subjectOf(afterConj);
-            if (!conjSub || !sameActor(known, conjSub, first.speaker)) return;
-        }
+        const conjSub = clauseConjunctionSubject(sent);
+        if (conjSub !== null && (!conjSub || !sameActor(known, conjSub, first.speaker))) return;
     }
 
     if (!pronoun || conflictingCue(gap.text, pronoun)) return;
-    const established = establishedPronounFor(spans, i - 2, first.speaker, known);
-    if (established && established !== pronoun) return;
-    if (tail?.paragraph === line.paragraph && !tail.dialogue) {
-        const tailTag = pronounTag.exec(tail.text);
-        if (tailTag && tailTag[1].toLowerCase() !== pronoun) return;
-    }
+    if (conflictsEstablishedPronoun(spans, i - 2, first.speaker, pronoun, known)) return;
+    if (hasConflictingTailPronoun(tail, line.paragraph, pronoun)) return;
 
     if (!strongBridge(gap.text) && !vocativeRejected) return;
     return first.speaker;
@@ -1059,7 +1047,7 @@ async function attribute(spans, rows, infer, { player = false, defaults = [], pr
     for (const match of previous.matchAll(/^(\p{Lu}[\p{L}'’ -]{0,99}): /gmu)) candidate(match[1]);
     for (const s of spans) {
         if (s.dialogue) continue;
-        for (const sent of s.text.split(/(?<=[.!?])\s+/u)) {
+        for (const sent of s.text.split(SENTENCE_SPLIT_RE)) {
             const actor = subjectOf(sent);
             if (actor && known.has(actor)) candidate(actor);
         }
@@ -1118,8 +1106,7 @@ export function startAttribution(parts, { rows, defaults, thirdPersonSpeakers = 
         if (!s.dialogue) continue;
         if (parts[i].action && s.speaker && addresses(s.text, s.speaker, known)) s.speaker = '';
         const origRole = initialRoles.get(s);
-        if (origRole && s.speaker === origRole
-            && !resolveSpeaker({ kind: 'dialogue', confirmed: true, speaker: s.speaker }, rows)?.card) {
+        if (origRole && s.speaker === origRole && !hasCharacterCard(s.speaker, rows)) {
             roleFallbacks.set(s, s.speaker);
         }
         if (s.speaker) sources.set(s, parts[i].action ? 'action' : 'explicit');

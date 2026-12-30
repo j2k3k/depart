@@ -43,6 +43,7 @@ import { transactBookEntry, transactMeta, transactPassage } from './persistence.
 import { anySignal } from './api.js';
 import { createLightboxController } from './lightbox.js';
 import { createPictureCardsController } from './picture-cards.js';
+import { openGuidedPaintModal as openGuidedPaintDialog } from './guided-paint-modal.js';
 
 export const PAINT_STYLES = Object.freeze({
     cinematic: { label: 'Cinematic', prefix: 'Candid 35mm motion-picture film still, live-action cinema photography, subtle natural film grain, unretouched realistic skin and fabric textures, natural atmospheric lighting, shallow depth of field' },
@@ -860,149 +861,112 @@ export function createPainterController({
         const sourceItem = mediaList[srcIdx];
         if (!sourceItem || !openModal) return false;
 
-        const effectiveMature = sourceItem.slot === 'mature';
-        const allowSceneEdit = canSceneTweakItem(sourceItem, effectiveMature);
-        const rawSourcePrompt = typeof sourceItem.prompt === 'string' ? sourceItem.prompt.trim() : '';
-        const baseEditablePrompt = stripRefTags(rawSourcePrompt);
-        let selectedMode = allowSceneEdit ? 'edit' : 'new';
-
-        const modeToggleHtml = allowSceneEdit
-            ? '<div class="dep-seg-row">'
-                + '<span class="dep-muted dep-text-xs">Mode</span>'
-                + '<div class="dep-seg" role="radiogroup" aria-label="Tweak mode">'
-                + '<button type="button" class="dep-seg-btn is-active" data-guide-mode="edit" role="radio" aria-checked="true">Edit this picture</button>'
-                + '<button type="button" class="dep-seg-btn" data-guide-mode="new" role="radio" aria-checked="false">New shot with note</button>'
-                + '</div></div>'
-                + '<div class="dep-muted dep-text-xs" id="guidedPaintModeHint">Keeps this composition and applies your note directly.</div>'
-            : `<div class="dep-muted dep-text-xs">${
-                session.tryId
-                    ? 'Try mode paints a fresh shot from this scene prompt with your note (no saved portraits).'
-                    : (effectiveMature
-                        ? 'Mature mode paints a fresh shot from this prompt with your note.'
-                        : 'Paints a fresh shot from this scene prompt with your note.')
-            }</div>`;
-
-        const aiRewriteHtml = !effectiveMature
-            ? '<label class="dep-toggle-row"><span>Rewrite full prompt with story AI</span>'
-                + '<input type="checkbox" id="guidedPaintRewriteAi" /></label>'
-                + '<small>Optional. Uses the story model to rewrite the description; slower while the image model is warm.</small>'
-            : '';
-
-        const bodyHtml = `${modeToggleHtml}`
-            + '<div class="dep-field">'
-            + '<label for="guidedPaintNote">What should change?</label>'
-            + '<textarea id="guidedPaintNote" name="guided_paint_note" class="dep-input" rows="3" autocomplete="off" autocapitalize="sentences" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="e.g. warmer firelight, softer smile, move the lantern to the table"></textarea>'
-            + '</div>'
-            + '<details class="dep-studio-box">'
-            + '<summary>Advanced: prompt options</summary>'
-            + '<div class="dep-studio-inner">'
-            + '<div class="dep-field">'
-            + '<label for="guidedPaintPrompt">Scene prompt</label>'
-            + '<textarea id="guidedPaintPrompt" name="guided_paint_prompt" class="dep-input" rows="4" autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"></textarea>'
-            + '<small>Editing this directly paints a new shot with your text (portrait links stay attached when allowed).</small>'
-            + '</div>'
-            + aiRewriteHtml
-            + '</div></details>';
-
-        let noteEl = null;
-        let promptEl = null;
-        let rewriteEl = null;
-
-        const submit = (close, replaceIdx) => {
-            const note = String(noteEl?.value || '').trim();
-            const editedPrompt = String(promptEl?.value || '').trim();
-            const promptChanged = editedPrompt !== baseEditablePrompt;
-            const rewriteWithAi = Boolean(rewriteEl?.checked);
-            if (!note && !promptChanged && !rewriteWithAi) {
-                toast('Describe what should change, or edit the prompt in Advanced.', 'info');
-                return;
-            }
-            const guideMode = (allowSceneEdit && selectedMode === 'edit' && !promptChanged && !rewriteWithAi) ? 'edit' : 'new';
-            close();
-            void paintPassage(idx, {
-                replaceIndex: replaceIdx,
-                sourceIndex: srcIdx,
-                guideNote: note,
-                guideMode,
-                customPrompt: promptChanged ? editedPrompt : '',
-                rewriteWithAi,
-            });
-        };
-
-        return openModal({
-            title: 'Tweak picture',
-            bodyHtml,
-            buttons: [
-                { label: 'Cancel', onClick: close => close() },
-                { label: 'Replace current', onClick: close => submit(close, srcIdx) },
-                { label: 'Paint another (+)', primary: true, onClick: close => submit(close, null) },
-            ],
-            onMount: (body, { close }) => {
-                noteEl = body.querySelector('#guidedPaintNote');
-                promptEl = body.querySelector('#guidedPaintPrompt');
-                rewriteEl = body.querySelector('#guidedPaintRewriteAi');
-                const modeBtns = [...body.querySelectorAll('[data-guide-mode]')];
-                const modeHint = body.querySelector('#guidedPaintModeHint');
-
-                if (promptEl) {
-                    promptEl.value = baseEditablePrompt;
-                    if (!baseEditablePrompt) {
-                        promptEl.placeholder = 'No saved prompt on this picture -- leave blank to compose from the passage.';
-                    }
-                }
-                const onShortcut = (e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault();
-                        submit(close, null);
-                    }
-                };
-                noteEl?.addEventListener('keydown', onShortcut);
-                promptEl?.addEventListener('keydown', onShortcut);
-
-                const setMode = (next) => {
-                    selectedMode = next === 'edit' && allowSceneEdit ? 'edit' : 'new';
-                    for (const btn of modeBtns) {
-                        const active = btn.dataset.guideMode === selectedMode;
-                        btn.classList.toggle('is-active', active);
-                        btn.setAttribute('aria-checked', active ? 'true' : 'false');
-                    }
-                    if (modeHint) {
-                        modeHint.textContent = selectedMode === 'edit'
-                            ? 'Keeps this composition and applies your note directly.'
-                            : 'Paints a fresh composition steered by your note.';
-                    }
-                };
-
-                for (const btn of modeBtns) {
-                    btn.addEventListener('click', () => {
-                        const next = btn.dataset.guideMode;
-                        if (next === 'edit' && rewriteEl) rewriteEl.checked = false;
-                        setMode(next);
-                    });
-                }
-                promptEl?.addEventListener('input', () => {
-                    if (selectedMode === 'edit' && promptEl.value.trim() !== baseEditablePrompt) setMode('new');
-                });
-                rewriteEl?.addEventListener('change', () => {
-                    if (rewriteEl.checked && selectedMode === 'edit') setMode('new');
-                });
-            },
+        const isMature = sourceItem.slot === 'mature';
+        return openGuidedPaintDialog({
+            openModal,
+            toast,
+            sourceIndex: srcIdx,
+            sourcePrompt: sourceItem.prompt,
+            allowSceneEdit: canSceneTweakItem(sourceItem, isMature),
+            isTry: Boolean(session.tryId),
+            isMature,
+            onSubmit: (opts) => { void paintPassage(idx, opts); },
         });
+    }
+
+    async function resolvePassagePlan({
+        target, sourceItem, style, gen, signal,
+        seeText, effectiveSeeText, effectiveMature, seeOverrides,
+        guideNote, guideMode, customPrompt, rewriteWithAi,
+    }) {
+        const cleanGuideNote = String(guideNote || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+        const cleanCustomPrompt = String(customPrompt || '').trim();
+        const rawSourcePrompt = typeof sourceItem?.prompt === 'string' ? sourceItem.prompt.trim() : '';
+        const slot = effectiveMature ? 'mature' : (sourceItem?.slot === 'mature' ? 'mature' : 'standard');
+        const allowSourceRefs = Boolean(slot !== 'mature' && !store.state.session.tryId && sourceItem?.refs !== false);
+        const srcUrl = String(sourceItem?.url || '').replace(/^\/+/, '').trim();
+        const caps = refCaps({ mature: slot === 'mature' });
+        const sourceCarry = (useRefs) => ({
+            excludeNames: useRefs && Array.isArray(sourceItem?.excludeNames) ? [...sourceItem.excludeNames] : [],
+            poseOverrides: useRefs && sourceItem?.poseOverrides && typeof sourceItem.poseOverrides === 'object'
+                ? { ...sourceItem.poseOverrides }
+                : {},
+        });
+
+        if (guideMode === 'edit' && cleanGuideNote && !cleanCustomPrompt && !rewriteWithAi && canSceneTweakItem(sourceItem, slot === 'mature')) {
+            const maxExtra = Math.min(2, Math.max(0, caps.maxRefs - 1));
+            const extraRefs = collectMentionedPortraitRefs(cleanGuideNote, {
+                maxExtra, excludeUrls: [srcUrl], includePlayer: true, matchMoods: true,
+            });
+            const editPrompt = assemblePaintPrompt({
+                stylePrefix: '', body: cleanGuideNote, refs: [formatRefTag('Scene', srcUrl), ...extraRefs].filter(Boolean), maxLen: 2950,
+            });
+            const savedPrompt = rawSourcePrompt
+                ? applyGuidedNoteToPrompt(rawSourcePrompt, cleanGuideNote, { stylePrefix: style.prefix, extraRefs, stripRefs: false, maxLen: 2950 })
+                : cleanGuideNote;
+            return { prompt: editPrompt, savedPrompt, editMode: 'scene_tweak', slot: 'standard', refs: true, ...sourceCarry(true) };
+        }
+
+        if (!rewriteWithAi && (cleanGuideNote || cleanCustomPrompt)) {
+            const maxLen = slot === 'mature' ? 1990 : 2950;
+            const sourceTags = allowSourceRefs ? extractRefTags(rawSourcePrompt) : [];
+            const keptSourceTags = cleanCustomPrompt
+                ? sourceTags.filter((tag) => {
+                    const tagName = parseRefTag(tag)?.name || '';
+                    return tagName && wordBoundaryRegex([tagName], 'iu').test(cleanCustomPrompt);
+                })
+                : sourceTags;
+            const baseText = cleanCustomPrompt || stripRefTags(rawSourcePrompt);
+            if (baseText) {
+                const parsedKept = keptSourceTags.map(parseRefTag).filter(Boolean);
+                const refHeadroom = allowSourceRefs && caps.refsEnabled ? Math.max(0, caps.maxRefs - keptSourceTags.length) : 0;
+                const extraRefs = refHeadroom > 0
+                    ? collectMentionedPortraitRefs([cleanGuideNote, cleanCustomPrompt].filter(Boolean).join(' '), {
+                        maxExtra: refHeadroom,
+                        excludeNames: parsedKept.map(p => p.name),
+                        excludeUrls: parsedKept.map(p => p.url),
+                        includePlayer: true,
+                        matchMoods: true,
+                    })
+                    : [];
+                const baseWithRefs = [baseText, ...keptSourceTags].filter(Boolean).join(' ');
+                const steered = applyGuidedNoteToPrompt(baseWithRefs, cleanGuideNote, {
+                    stylePrefix: style.prefix, extraRefs, stripRefs: !allowSourceRefs, maxLen,
+                });
+                if (steered) return { prompt: steered, savedPrompt: steered, slot, refs: allowSourceRefs, ...sourceCarry(allowSourceRefs) };
+            }
+        } else if (!seeText && !seeOverrides && !rewriteWithAi && rawSourcePrompt) {
+            // Reuse the saved visual prompt directly for + ("Paint another") and Repaint when available:
+            // preserves the exact scene/See prompt (including inside a Try) and avoids waking the LLM while painter is warm.
+            const reusedPrompt = allowSourceRefs ? rawSourcePrompt : stripRefTags(rawSourcePrompt).trim();
+            if (reusedPrompt) return { prompt: reusedPrompt, slot, refs: allowSourceRefs, ...sourceCarry(allowSourceRefs) };
+        }
+
+        updateBanner({ phase: 'composing', etaSeconds: 0 });
+        const composeOpts = {
+            passageText: String(target.mes || ''),
+            seeText: effectiveSeeText,
+            mature: effectiveMature,
+            seeOverrides,
+            guideNote: cleanGuideNote,
+            sourcePrompt: rawSourcePrompt,
+            signal,
+        };
+        try {
+            return await composeVisualPrompt(composeOpts);
+        } catch (firstErr) {
+            if (signal.aborted || !store.isCurrent(gen) || !(firstErr instanceof TypeError)) throw firstErr;
+            await waitWhileHiddenOrDelay(900, signal, { waitForVisible: true });
+            if (signal.aborted || !store.isCurrent(gen)) throw firstErr;
+            return composeVisualPrompt(composeOpts);
+        }
     }
 
     async function paintPassage(
         msgIndex,
         {
-            seeText = '',
-            mature = false,
-            replaceIndex = null,
-            sourceIndex = null,
-            seeOverrides = null,
-            guided = false,
-            guideNote = '',
-            guideMode = '',
-            customPrompt = '',
-            rewriteWithAi = false,
+            seeText = '', mature = false, replaceIndex = null, sourceIndex = null, seeOverrides = null,
+            guided = false, guideNote = '', guideMode = '', customPrompt = '', rewriteWithAi = false,
         } = {},
     ) {
         const { session } = store.state;
@@ -1014,10 +978,7 @@ export function createPainterController({
             return;
         }
         if (activeJob) return toast('A picture is already being painted.', 'info');
-        if (idx < 0 || idx >= msgs.length) {
-            toast('No passage to illustrate yet.', 'info');
-            return;
-        }
+        if (idx < 0 || idx >= msgs.length) return toast('No passage to illustrate yet.', 'info');
         const target = session.lines[idx + 1];
         if (!target) return;
         const gen = session.generation;
@@ -1030,148 +991,27 @@ export function createPainterController({
         if (!(await checkPaintReady(gen))) return;
         const jobCtrl = new AbortController();
         activeJob = { id: '', controller: jobCtrl, generation: gen, tryId: session.tryId || '', kind: 'passage', label: 'scene' };
-
-        const cleanGuideNote = String(guideNote || '').replace(/\s+/g, ' ').trim().slice(0, 400);
-        const cleanCustomPrompt = String(customPrompt || '').trim();
-        const rawSourcePrompt = typeof sourceItem?.prompt === 'string' ? sourceItem.prompt.trim() : '';
-        const slot = effectiveMature ? 'mature' : (sourceItem?.slot === 'mature' ? 'mature' : 'standard');
-        const allowSourceRefs = Boolean(slot !== 'mature' && !session.tryId && sourceItem?.refs !== false);
-        const srcUrl = String(sourceItem?.url || '').replace(/^\/+/, '').trim();
-        const caps = refCaps({ mature: slot === 'mature' });
-
-        let built = null;
-        if (guideMode === 'edit' && cleanGuideNote && !cleanCustomPrompt && !rewriteWithAi && canSceneTweakItem(sourceItem, slot === 'mature')) {
-            const maxExtra = Math.min(2, Math.max(0, caps.maxRefs - 1));
-            const extraRefs = collectMentionedPortraitRefs(cleanGuideNote, {
-                maxExtra,
-                excludeUrls: [srcUrl],
-                includePlayer: true,
-                matchMoods: true,
-            });
-            const editPrompt = assemblePaintPrompt({
-                stylePrefix: '',
-                body: cleanGuideNote,
-                refs: [formatRefTag('Scene', srcUrl), ...extraRefs].filter(Boolean),
-                maxLen: 2950,
-            });
-            const savedPrompt = rawSourcePrompt
-                ? applyGuidedNoteToPrompt(rawSourcePrompt, cleanGuideNote, {
-                    stylePrefix: style.prefix,
-                    extraRefs,
-                    stripRefs: false,
-                    maxLen: 2950,
-                })
-                : cleanGuideNote;
-            built = {
-                prompt: editPrompt,
-                savedPrompt,
-                editMode: 'scene_tweak',
-                slot: 'standard',
-                refs: true,
-                excludeNames: Array.isArray(sourceItem?.excludeNames) ? [...sourceItem.excludeNames] : [],
-                poseOverrides: sourceItem?.poseOverrides && typeof sourceItem.poseOverrides === 'object'
-                    ? { ...sourceItem.poseOverrides }
-                    : {},
-            };
-        } else if (!rewriteWithAi && (cleanGuideNote || cleanCustomPrompt)) {
-            const maxLen = slot === 'mature' ? 1990 : 2950;
-            const sourceTags = allowSourceRefs ? extractRefTags(rawSourcePrompt) : [];
-            const keptSourceTags = cleanCustomPrompt
-                ? sourceTags.filter((tag) => {
-                    const tagName = parseRefTag(tag)?.name || '';
-                    return tagName && wordBoundaryRegex([tagName], 'iu').test(cleanCustomPrompt);
-                })
-                : sourceTags;
-            const baseText = cleanCustomPrompt || stripRefTags(rawSourcePrompt);
-            if (baseText) {
-                const parsedKept = keptSourceTags.map(parseRefTag).filter(Boolean);
-                const usedUrls = parsedKept.map(p => p.url);
-                const usedNames = parsedKept.map(p => p.name);
-                const refHeadroom = allowSourceRefs && caps.refsEnabled ? Math.max(0, caps.maxRefs - keptSourceTags.length) : 0;
-                const extraRefs = refHeadroom > 0
-                    ? collectMentionedPortraitRefs([cleanGuideNote, cleanCustomPrompt].filter(Boolean).join(' '), {
-                        maxExtra: refHeadroom,
-                        excludeNames: usedNames,
-                        excludeUrls: usedUrls,
-                        includePlayer: true,
-                        matchMoods: true,
-                    })
-                    : [];
-                const baseWithRefs = [baseText, ...keptSourceTags].filter(Boolean).join(' ');
-                const steered = applyGuidedNoteToPrompt(baseWithRefs, cleanGuideNote, {
-                    stylePrefix: style.prefix,
-                    extraRefs,
-                    stripRefs: !allowSourceRefs,
-                    maxLen,
-                });
-                if (steered) {
-                    built = {
-                        prompt: steered,
-                        savedPrompt: steered,
-                        slot,
-                        refs: allowSourceRefs,
-                        excludeNames: allowSourceRefs && Array.isArray(sourceItem?.excludeNames) ? [...sourceItem.excludeNames] : [],
-                        poseOverrides: allowSourceRefs && sourceItem?.poseOverrides && typeof sourceItem.poseOverrides === 'object'
-                            ? { ...sourceItem.poseOverrides }
-                            : {},
-                    };
-                }
-            }
-        } else if (!seeText && !seeOverrides && !rewriteWithAi && rawSourcePrompt) {
-            // Reuse the saved visual prompt directly for + ("Paint another") and Repaint when available:
-            // preserves the exact scene/See prompt (including inside a Try) and avoids waking the LLM while painter is warm.
-            const reusedPrompt = allowSourceRefs ? rawSourcePrompt : stripRefTags(rawSourcePrompt).trim();
-            if (reusedPrompt) {
-                built = {
-                    prompt: reusedPrompt,
-                    slot,
-                    refs: allowSourceRefs,
-                    excludeNames: allowSourceRefs && Array.isArray(sourceItem.excludeNames) ? [...sourceItem.excludeNames] : [],
-                    poseOverrides: allowSourceRefs && sourceItem.poseOverrides && typeof sourceItem.poseOverrides === 'object'
-                        ? { ...sourceItem.poseOverrides }
-                        : {},
-                };
-            }
-        }
-
-        if (!built) {
-            updateBanner({ phase: 'composing', etaSeconds: 0 });
-            const composeOpts = {
-                passageText: String(target.mes || ''),
-                seeText: effectiveSeeText,
-                mature: effectiveMature,
-                seeOverrides,
-                guideNote: cleanGuideNote,
-                sourcePrompt: rawSourcePrompt,
-                signal: jobCtrl.signal,
-            };
-            try {
-                try {
-                    built = await composeVisualPrompt(composeOpts);
-                } catch (firstErr) {
-                    if (jobCtrl.signal.aborted || !store.isCurrent(gen) || !(firstErr instanceof TypeError)) {
-                        throw firstErr;
-                    }
-                    await waitWhileHiddenOrDelay(900, jobCtrl.signal, { waitForVisible: true });
-                    if (jobCtrl.signal.aborted || !store.isCurrent(gen)) throw firstErr;
-                    built = await composeVisualPrompt(composeOpts);
-                }
-            } catch (err) {
-                if (activeJob?.controller === jobCtrl) {
-                    activeJob = null;
-                    updateBanner(null);
-                }
-                if (!jobCtrl.signal.aborted && store.isCurrent(gen)) {
-                    toast(formatPaintError(err, 'Could not describe scene'), 'error');
-                }
-                return;
-            }
-        }
-        if (!store.isCurrent(gen) || jobCtrl.signal.aborted || activeJob?.controller !== jobCtrl) {
+        const clearJob = () => {
             if (activeJob?.controller === jobCtrl) {
                 activeJob = null;
                 updateBanner(null);
             }
+        };
+
+        let built;
+        try {
+            built = await resolvePassagePlan({
+                target, sourceItem, style, gen, signal: jobCtrl.signal,
+                seeText, effectiveSeeText, effectiveMature, seeOverrides,
+                guideNote, guideMode, customPrompt, rewriteWithAi,
+            });
+        } catch (err) {
+            clearJob();
+            if (!jobCtrl.signal.aborted && store.isCurrent(gen)) toast(formatPaintError(err, 'Could not describe scene'), 'error');
+            return;
+        }
+        if (!store.isCurrent(gen) || jobCtrl.signal.aborted || activeJob?.controller !== jobCtrl) {
+            clearJob();
             return;
         }
 

@@ -44,6 +44,18 @@ export const SETUP_STEPS = Object.freeze([
 
 const STEP_IDS = new Set(SETUP_STEPS.map(s => s.id));
 
+const READ_INPUT = {
+    raw: (el) => el.value,
+    trim: (el) => el.value.trim(),
+    'trim!': (el) => el.value.trim(),
+    'num!': (el) => Number(el.value),
+    bool: (el) => Boolean(el.checked),
+};
+
+const warnNotice = (text) => ({ ok: false, tone: 'warn', text });
+const noticePrefix = (label, { saved = false, checkedAt = '' } = {}) =>
+    (saved ? `Saved your ${label} preference. ` : (checkedAt ? `Checked ${checkedAt} \u2014 ` : ''));
+
 export function resolveInitialStep(search = '', hash = '') {
     try {
         const params = new URLSearchParams(String(search || ''));
@@ -56,6 +68,42 @@ export function resolveInitialStep(search = '', hash = '') {
     if (h === 'remote') return 'remote';
     if (h === 'done' || h === 'ready') return 'done';
     return 'story';
+}
+
+function createVoicePreviewPlayer({ onEnded } = {}) {
+    let audio = null, objectUrl = '', playing = false, abortCtl = null, seq = 0;
+
+    const stop = () => {
+        seq++;
+        if (abortCtl) { try { abortCtl.abort(); } catch { /* ignore */ } abortCtl = null; }
+        if (audio) { try { audio.pause(); } catch { /* ignore */ } audio = null; }
+        if (objectUrl) { try { globalThis.URL?.revokeObjectURL?.(objectUrl); } catch { /* ignore */ } objectUrl = ''; }
+        playing = false;
+    };
+
+    const begin = () => {
+        const token = ++seq;
+        abortCtl = typeof AbortController === 'function' ? new AbortController() : null;
+        return { signal: abortCtl?.signal, isCurrent: () => token === seq };
+    };
+
+    const playBlob = async (blob, isCurrent) => {
+        if (typeof globalThis.Audio !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function') return { ok: true };
+        const nextUrl = globalThis.URL.createObjectURL(blob);
+        const nextAudio = new globalThis.Audio(nextUrl);
+        objectUrl = nextUrl;
+        audio = nextAudio;
+        playing = true;
+        const done = () => { if (audio === nextAudio) { stop(); onEnded?.(); } };
+        nextAudio.addEventListener?.('ended', done);
+        nextAudio.addEventListener?.('error', done);
+        try { await nextAudio.play(); }
+        catch { stop(); return { ok: false, blocked: true }; }
+        if (!isCurrent()) { stop(); return { ok: false }; }
+        return { ok: true };
+    };
+
+    return { get isPlaying() { return playing; }, stop, begin, playBlob };
 }
 
 function createHelpApi() {
@@ -127,37 +175,30 @@ function initFaqAndCopy({ onJumpStep }) {
         if (emptyEl) emptyEl.hidden = shown > 0;
     }
 
-    searchEl?.addEventListener('input', applyFilter);
-    catsEl?.addEventListener('click', (e) => {
-        const btn = e.target?.closest?.('[data-faq-cat]');
-        if (!btn) return;
-        activeCat = btn.dataset.faqCat || 'all';
-        for (const b of catsEl.querySelectorAll('[data-faq-cat]')) {
+    function setActiveCat(cat) {
+        activeCat = cat;
+        for (const b of catsEl?.querySelectorAll('[data-faq-cat]') || []) {
             const on = b.dataset.faqCat === activeCat;
             b.classList.toggle('is-active', on);
             b.setAttribute('aria-pressed', String(on));
         }
         applyFilter();
+    }
+
+    searchEl?.addEventListener('input', applyFilter);
+    catsEl?.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-faq-cat]');
+        if (btn) setActiveCat(btn.dataset.faqCat || 'all');
     });
     document.getElementById('btnFaqReset')?.addEventListener('click', () => {
         if (searchEl) searchEl.value = '';
-        activeCat = 'all';
-        for (const b of catsEl?.querySelectorAll('[data-faq-cat]') || []) {
-            const on = b.dataset.faqCat === 'all';
-            b.classList.toggle('is-active', on);
-            b.setAttribute('aria-pressed', String(on));
-        }
-        applyFilter();
+        setActiveCat('all');
     });
     applyFilter();
 
     document.addEventListener('click', (e) => {
         const jumpBtn = e.target?.closest?.('[data-jump-step]');
-        if (jumpBtn) {
-            e.preventDefault();
-            onJumpStep?.(jumpBtn.dataset.jumpStep);
-            return;
-        }
+        if (jumpBtn) { e.preventDefault(); onJumpStep?.(jumpBtn.dataset.jumpStep); return; }
         const copyBtn = e.target?.closest?.('[data-copy-text]');
         if (copyBtn) void copyWithFeedback(copyBtn.dataset.copyText, copyBtn);
     });
@@ -172,20 +213,9 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
     if (!rootEl) return { setStep: () => {} };
 
     let step = STEP_IDS.has(initialStep) ? initialStep : 'story';
-    let loading = true;
-    let isAdmin = true;
-    let bootHandle = '';
-    let gateEnabled = false;
-    let loadError = '';
-    let data = null;
-    let busyAction = '';
-    let download = null;
-    let dlTimer = null;
-    let engineLaunch = null;
-    let engineTimer = null;
-    let destroyed = false;
+    let loading = true, isAdmin = true, bootHandle = '', gateEnabled = false, loadError = '';
+    let data = null, busyAction = '', download = null, engineLaunch = null, destroyed = false, fgCheck = null;
     const skipped = new Set();
-    let fgCheck = null;
 
     const stopAccountWatch = watchAccountSwitch({
         getExpectedHandle: () => (gateEnabled || api?.gateEnabled ? bootHandle : ''),
@@ -210,11 +240,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
 
     const stepMsgs = { story: null, voices: null, painting: null, remote: null, done: null };
     let voiceInstallTab = 'docker-gpu';
-    let previewAudio = null;
-    let previewUrl = '';
-    let previewingVoice = false;
-    let previewAbortCtl = null;
-    let previewSeq = 0;
+    const voicePreview = createVoicePreviewPlayer({ onEnded: () => render() });
 
     const formatCheckedAt = () => {
         try { return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); }
@@ -258,21 +284,10 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
     };
     const apiDraft = {
         mode: pendingInitialApiMode || 'local', // 'local' | 'hybrid' | 'api'
-        provider: 'openrouter',
-        protocol: 'openai-chat',
-        baseUrl: 'https://openrouter.ai/api/v1',
-        apiKey: '',
-        hasSavedKey: false,
-        clearApiKey: false,
-        model: '',
-        helperModel: '',
-        maxContext: DEFAULT_REMOTE_MAX_CONTEXT,
-        storyRoute: 'api',
-        helperRoute: 'local',
-        remoteTries: 'auto',
-        discoveredModels: [],
-        modelFilter: '',
-        suggestedPrivateHost: '',
+        provider: 'openrouter', protocol: 'openai-chat', baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: '', hasSavedKey: false, clearApiKey: false, model: '', helperModel: '',
+        maxContext: DEFAULT_REMOTE_MAX_CONTEXT, storyRoute: 'api', helperRoute: 'local',
+        remoteTries: 'auto', discoveredModels: [], modelFilter: '', suggestedPrivateHost: '',
     };
     const voiceDraft = {
         backend: 'openai-tts', endpoint: 'http://127.0.0.1:8880',
@@ -283,30 +298,46 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         remoteModel: '', unloadLlm: true, models: [], advancedOpen: false,
     };
 
-    const computeDefaultUnload = (provider, endpoint) => defaultPainterUnloadLlm({
-        provider,
-        endpoint,
-        llmBackend: storyDraft.backend,
-        kcppHost: storyDraft.host,
-        kcppPort: storyDraft.port,
-    });
+    const INPUT_BINDINGS = {
+        story: [
+            ['#hsHost', storyDraft, 'host', 'trim!', 'story'],
+            ['#hsPort', storyDraft, 'port', 'num!', 'story'],
+            ['#hsModel', storyDraft, 'model', 'trim', 'story'],
+            ['#hsModelsDir', storyDraft, 'modelsDir', 'trim', 'modelsDir'],
+            ['#hsPlayerName', storyDraft, 'playerName', 'trim', 'playerName'],
+            ['#hsApiProvider', apiDraft, 'provider', 'raw', 'api'],
+            ['#hsApiProtocol', apiDraft, 'protocol', 'raw', 'api'],
+            ['#hsApiBaseUrl', apiDraft, 'baseUrl', 'trim', 'api'],
+            ['#hsApiKey', apiDraft, 'apiKey', 'raw', 'api'],
+            ['#hsApiClearKey', apiDraft, 'clearApiKey', 'bool', 'api'],
+            ['#hsApiModel', apiDraft, 'model', 'trim', 'api'],
+            ['#hsApiHelperModel', apiDraft, 'helperModel', 'trim', 'api'],
+            ['#hsApiMaxCtx', apiDraft, 'maxContext', 'num!', 'api'],
+            ['#hsApiRemoteTries', apiDraft, 'remoteTries', 'raw', 'api'],
+            ['#hsApiStoryRoute', apiDraft, 'storyRoute', 'raw', 'api'],
+            ['#hsApiHelperRoute', apiDraft, 'helperRoute', 'raw', 'api'],
+            ['#hsApiModelFilter', apiDraft, 'modelFilter', 'raw', null],
+        ],
+        voices: [
+            ['#hsTtsEndpoint', voiceDraft, 'endpoint', 'trim', 'voices'],
+            ['#hsTtsModel', voiceDraft, 'model', 'trim', 'voices'],
+            ['#hsTtsVoice', voiceDraft, 'defaultVoice', 'trim!', 'voices'],
+            ['#hsTtsAppleModels', voiceDraft, 'appleModels', 'bool', 'voices'],
+        ],
+        painting: [
+            ['#hsPaintEndpoint', paintDraft, 'endpoint', 'trim', 'painting'],
+            ['#hsPaintModel', paintDraft, 'remoteModel', 'trim', 'painting'],
+            ['#hsPaintUnload', paintDraft, 'unloadLlm', 'bool', 'painting'],
+        ],
+    };
 
-    function stopVoicePreview() {
-        previewSeq++;
-        if (previewAbortCtl) {
-            try { previewAbortCtl.abort(); } catch { /* ignore */ }
-            previewAbortCtl = null;
-        }
-        if (previewAudio) {
-            try { previewAudio.pause(); } catch { /* ignore */ }
-            previewAudio = null;
-        }
-        if (previewUrl) {
-            try { globalThis.URL?.revokeObjectURL?.(previewUrl); } catch { /* ignore */ }
-            previewUrl = '';
-        }
-        previewingVoice = false;
-    }
+    const resolvePaintPreset = (provider, endpoint) => (provider === 'openai-images'
+        ? 'openai-images'
+        : (isSameLoopbackEndpoint(endpoint, storyDraft.host, storyDraft.port, 7860) ? 'koboldcpp-sd' : 'forge'));
+
+    const computeDefaultUnload = (provider, endpoint) => defaultPainterUnloadLlm({
+        provider, endpoint, llmBackend: storyDraft.backend, kcppHost: storyDraft.host, kcppPort: storyDraft.port,
+    });
 
     function hydrateFromStatus(res, { reset = '' } = {}) {
         data = res;
@@ -328,22 +359,23 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         if (apiInfo && (!dirty.api || reset === 'story')) {
             const initMode = pendingInitialApiMode;
             pendingInitialApiMode = '';
-            const derivedMode = apiInfo.enabled
-                ? (cur?.backend === 'none' ? 'api' : 'hybrid')
-                : (initMode || 'local');
-            apiDraft.mode = derivedMode;
-            apiDraft.provider = apiInfo.provider || 'openrouter';
-            apiDraft.protocol = apiInfo.protocol || getRemoteProvider(apiDraft.provider).protocol;
-            apiDraft.baseUrl = apiInfo.baseUrl || getRemoteProvider(apiDraft.provider).baseUrl || '';
-            apiDraft.hasSavedKey = Boolean(apiInfo.enabled && apiInfo.hasApiKey);
-            apiDraft.apiKey = '';
-            apiDraft.clearApiKey = false;
-            apiDraft.model = apiInfo.model || '';
-            apiDraft.helperModel = apiInfo.helperModel || '';
-            apiDraft.maxContext = Number(apiInfo.maxContext || DEFAULT_REMOTE_MAX_CONTEXT);
-            apiDraft.storyRoute = apiInfo.enabled ? (apiInfo.storyRoute || 'api') : (derivedMode === 'local' ? 'local' : 'api');
-            apiDraft.helperRoute = apiInfo.enabled ? (apiInfo.helperRoute || 'local') : (derivedMode === 'api' ? 'api' : 'local');
-            apiDraft.remoteTries = apiInfo.remoteTries || 'auto';
+            const derivedMode = apiInfo.enabled ? (cur?.backend === 'none' ? 'api' : 'hybrid') : (initMode || 'local');
+            const prov = apiInfo.provider || 'openrouter';
+            Object.assign(apiDraft, {
+                mode: derivedMode,
+                provider: prov,
+                protocol: apiInfo.protocol || getRemoteProvider(prov).protocol,
+                baseUrl: apiInfo.baseUrl || getRemoteProvider(prov).baseUrl || '',
+                hasSavedKey: Boolean(apiInfo.enabled && apiInfo.hasApiKey),
+                apiKey: '',
+                clearApiKey: false,
+                model: apiInfo.model || '',
+                helperModel: apiInfo.helperModel || '',
+                maxContext: Number(apiInfo.maxContext || DEFAULT_REMOTE_MAX_CONTEXT),
+                storyRoute: apiInfo.enabled ? (apiInfo.storyRoute || 'api') : (derivedMode === 'local' ? 'local' : 'api'),
+                helperRoute: apiInfo.enabled ? (apiInfo.helperRoute || 'local') : (derivedMode === 'api' ? 'api' : 'local'),
+                remoteTries: apiInfo.remoteTries || 'auto',
+            });
         }
 
         const apple = isAppleSilicon(res?.hardware);
@@ -355,19 +387,11 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             if (tts.backend === 'none' && (skipped.has('voices') || voiceDraft.backend === 'none')) {
                 voiceDraft.backend = 'none';
             } else if (tts.backend === 'openai-tts' && tts.endpoint) {
-                voiceDraft.backend = 'openai-tts';
-                voiceDraft.endpoint = tts.endpoint;
-                voiceDraft.model = tts.model || 'kokoro';
-                voiceDraft.defaultVoice = tts.defaultVoice || 'af_heart';
+                Object.assign(voiceDraft, { backend: 'openai-tts', endpoint: tts.endpoint, model: tts.model || 'kokoro', defaultVoice: tts.defaultVoice || 'af_heart' });
             } else if (hitTts) {
-                voiceDraft.backend = 'openai-tts';
-                voiceDraft.endpoint = hitTts.endpoint;
-                voiceDraft.model = hitTts.model || 'kokoro';
-                voiceDraft.defaultVoice = hitTts.voices?.[0] || hitTts.defaultVoice || 'af_heart';
-            } else if (tts.backend === 'mlx' || apple) {
-                voiceDraft.backend = apple ? 'mlx' : 'openai-tts';
+                Object.assign(voiceDraft, { backend: 'openai-tts', endpoint: hitTts.endpoint, model: hitTts.model || 'kokoro', defaultVoice: hitTts.voices?.[0] || hitTts.defaultVoice || 'af_heart' });
             } else {
-                voiceDraft.backend = 'openai-tts';
+                voiceDraft.backend = apple ? 'mlx' : 'openai-tts';
             }
         }
 
@@ -376,118 +400,75 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         if (hitPaint?.models?.length) paintDraft.models = hitPaint.models;
         if (!dirty.painting || reset === 'painting') {
             if (pt.provider === 'none' && (skipped.has('painting') || paintDraft.provider === 'none')) {
-                paintDraft.provider = 'none';
-                paintDraft.preset = 'none';
-                paintDraft.unloadLlm = false;
+                Object.assign(paintDraft, { provider: 'none', preset: 'none', unloadLlm: false });
             } else if (pt.provider === 'sd-webui' || pt.provider === 'openai-images') {
-                paintDraft.provider = pt.provider;
-                paintDraft.endpoint = pt.endpoint || (pt.provider === 'openai-images' ? 'http://127.0.0.1:8080' : 'http://127.0.0.1:7860');
-                paintDraft.preset = pt.provider === 'openai-images'
-                    ? 'openai-images'
-                    : (isSameLoopbackEndpoint(paintDraft.endpoint, storyDraft.host, storyDraft.port, 7860) ? 'koboldcpp-sd' : 'forge');
-                paintDraft.remoteModel = pt.remoteModel || '';
-                paintDraft.unloadLlm = storyDraft.backend === 'koboldcpp' ? Boolean(pt.unloadLlm) : false;
+                const ep = pt.endpoint || (pt.provider === 'openai-images' ? 'http://127.0.0.1:8080' : 'http://127.0.0.1:7860');
+                Object.assign(paintDraft, {
+                    provider: pt.provider, endpoint: ep, preset: resolvePaintPreset(pt.provider, ep),
+                    remoteModel: pt.remoteModel || '', unloadLlm: storyDraft.backend === 'koboldcpp' ? Boolean(pt.unloadLlm) : false,
+                });
             } else if (hitPaint) {
-                paintDraft.provider = hitPaint.provider;
-                paintDraft.endpoint = hitPaint.endpoint;
-                paintDraft.preset = hitPaint.provider === 'openai-images'
-                    ? 'openai-images'
-                    : (isSameLoopbackEndpoint(hitPaint.endpoint, storyDraft.host, storyDraft.port, 7860) ? 'koboldcpp-sd' : 'forge');
-                paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
-            } else if (pt.provider === 'mflux' || apple) {
-                paintDraft.provider = apple ? 'mflux' : 'sd-webui';
-                paintDraft.preset = apple ? 'mflux' : 'forge';
-                paintDraft.endpoint = 'http://127.0.0.1:7860';
-                paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
+                Object.assign(paintDraft, {
+                    provider: hitPaint.provider, endpoint: hitPaint.endpoint,
+                    preset: resolvePaintPreset(hitPaint.provider, hitPaint.endpoint),
+                    unloadLlm: computeDefaultUnload(hitPaint.provider, hitPaint.endpoint),
+                });
             } else {
-                paintDraft.provider = 'sd-webui';
-                paintDraft.preset = 'forge';
-                paintDraft.endpoint = 'http://127.0.0.1:7860';
-                paintDraft.unloadLlm = computeDefaultUnload('sd-webui', paintDraft.endpoint);
+                const provider = apple ? 'mflux' : 'sd-webui';
+                const endpoint = 'http://127.0.0.1:7860';
+                Object.assign(paintDraft, { provider, preset: apple ? 'mflux' : 'forge', endpoint, unloadLlm: computeDefaultUnload(provider, endpoint) });
             }
         }
     }
 
-    function stopDownloadPoll() {
-        if (dlTimer) {
-            clearInterval(dlTimer);
-            dlTimer = null;
+    function createPoller(ms, tick) {
+        let timer = null;
+        const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
+        const start = () => {
+            stop();
+            timer = setInterval(async () => {
+                if (destroyed) { stop(); return; }
+                try { if (await tick() === false) stop(); }
+                catch { stop(); }
+            }, ms);
+        };
+        return { start, stop };
+    }
+
+    const enginePoller = createPoller(1200, async () => {
+        const res = await api.status();
+        if (destroyed) return false;
+        hydrateFromStatus(res);
+        engineLaunch = res?.engineLaunch || null;
+        if (res?.current?.connected || !engineLaunch || engineLaunch.state !== 'starting') {
+            enginePoller.stop();
+            if (res?.current?.connected) stepMsgs.story = { ok: true, text: 'Story AI is running and ready to play!' };
+            render();
+            return false;
         }
-    }
-
-    function updateDownloadBannerOnly() {
-        const slot = rootEl.querySelector?.('[data-download-banner]');
-        if (slot) setHtml(slot, renderDownloadBanner(download));
-    }
-
-    function stopEnginePoll() {
-        if (engineTimer) {
-            clearInterval(engineTimer);
-            engineTimer = null;
-        }
-    }
-
-    function updateEngineBannerOnly() {
         const slot = rootEl.querySelector?.('[data-engine-banner]');
         if (slot) setHtml(slot, renderEngineLaunchBanner(engineLaunch));
-    }
+    });
 
-    function pollEngineLaunch() {
-        stopEnginePoll();
-        engineTimer = setInterval(async () => {
-            if (destroyed) { stopEnginePoll(); return; }
-            try {
-                const res = await api.status();
-                if (destroyed) return;
-                hydrateFromStatus(res);
-                engineLaunch = res?.engineLaunch || null;
-                if (res?.current?.connected || !engineLaunch || engineLaunch.state !== 'starting') {
-                    stopEnginePoll();
-                    if (res?.current?.connected) {
-                        stepMsgs.story = { ok: true, text: 'Story AI is running and ready to play!' };
-                    }
-                    render();
-                    return;
-                }
-                updateEngineBannerOnly();
-            } catch {
-                stopEnginePoll();
+    const downloadPoller = createPoller(700, async () => {
+        const res = await api.downloadStatus();
+        download = res?.download || null;
+        if (!download || download.state !== 'running') {
+            downloadPoller.stop();
+            if (download?.state === 'done') {
+                syncInputs();
+                await refreshStatus({ silent: true, skipRender: true });
+                stepMsgs.story = { ok: true, text: `Downloaded ${download.filename || download.label} into your models folder.` };
             }
-        }, 1200);
-    }
-
-    function pollDownload() {
-        stopDownloadPoll();
-        dlTimer = setInterval(async () => {
-            if (destroyed) { stopDownloadPoll(); return; }
-            try {
-                const res = await api.downloadStatus();
-                download = res?.download || null;
-                if (!download || download.state !== 'running') {
-                    stopDownloadPoll();
-                    if (download?.state === 'done') {
-                        syncInputs();
-                        await refreshStatus({ silent: true, skipRender: true });
-                        stepMsgs.story = { ok: true, text: `Downloaded ${download.filename || download.label} into your models folder.` };
-                        render();
-                        return;
-                    }
-                    render();
-                    return;
-                }
-                updateDownloadBannerOnly();
-            } catch {
-                stopDownloadPoll();
-            }
-        }, 700);
-    }
+            render();
+            return false;
+        }
+        const slot = rootEl.querySelector?.('[data-download-banner]');
+        if (slot) setHtml(slot, renderDownloadBanner(download));
+    });
 
     async function refreshStatus({ silent = false, reset = '', skipRender = false } = {}) {
-        if (!silent) {
-            loading = true;
-            loadError = '';
-            render();
-        }
+        if (!silent) { loading = true; loadError = ''; render(); }
         try {
             if (!gateEnabled && typeof api.checkGate === 'function') {
                 const gate = await api.checkGate().catch(() => null);
@@ -501,10 +482,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 globalThis.location?.replace?.(RECONNECT_URL);
                 return;
             }
-            if (nextHandle) {
-                bootHandle ||= nextHandle;
-                api.setAccountHandle?.(nextHandle);
-            }
+            if (nextHandle) { bootHandle ||= nextHandle; api.setAccountHandle?.(nextHandle); }
             isAdmin = ping?.user?.isAdmin !== false;
             globalThis.document?.body?.classList?.toggle?.('dep-help-member', !isAdmin);
             if (!isAdmin) {
@@ -518,10 +496,10 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             loadError = '';
             hydrateFromStatus(res, { reset });
             engineLaunch = res?.engineLaunch || null;
-            if (engineLaunch?.state === 'starting') pollEngineLaunch();
+            if (engineLaunch?.state === 'starting') enginePoller.start();
             const dl = await api.downloadStatus().catch(() => null);
             download = dl?.download || null;
-            if (download?.state === 'running') pollDownload();
+            if (download?.state === 'running') downloadPoller.start();
         } catch (err) {
             if (err?.code === 'account-changed' || destroyed) return;
             if (err?.status === 403) {
@@ -531,71 +509,55 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 loadError = err?.message || 'Could not reach the Depart host to inspect setup.';
             }
         } finally {
-            if (!destroyed) {
-                loading = false;
-                if (!skipRender) render();
-            }
+            if (!destroyed) { loading = false; if (!skipRender) render(); }
         }
     }
 
     function summarizeRescan(stepId) {
         const at = formatCheckedAt();
-        const tag = at ? `Scan complete (${at}) — ` : 'Scan complete — ';
+        const tag = at ? `Scan complete (${at}) \u2014 ` : 'Scan complete \u2014 ';
         if (loadError) return { ok: false, text: loadError };
         if (stepId === 'story') {
             const activeHit = (data?.detected || []).find(d => d.isCurrent && d.ok) || (data?.detected || []).find(d => d.isCurrent);
-            if (data?.current?.connected) {
-                return { ok: true, text: `${tag}connected to ${activeHit?.label || 'Story AI'}${activeHit?.activeModel ? ` (${activeHit.activeModel})` : ''}.` };
-            }
-            if (activeHit?.authRequired) {
-                return { ok: false, tone: 'warn', text: `${tag}KoboldCpp answered on port ${data?.current?.port || 5011}, but needs its password (check Models folder in Advanced settings).` };
-            }
+            if (data?.current?.connected) return { ok: true, text: `${tag}connected to ${activeHit?.label || 'Story AI'}${activeHit?.activeModel ? ` (${activeHit.activeModel})` : ''}.` };
+            if (activeHit?.authRequired) return warnNotice(`${tag}KoboldCpp answered on port ${data?.current?.port || 5011}, but needs its password (check Models folder in Advanced settings).`);
             if (data?.localFiles?.kcppBinaryFound && (data?.localFiles?.ggufCount || 0) > 0) {
                 const n = data.localFiles.ggufCount;
-                return { ok: false, tone: 'warn', text: `${tag}KoboldCpp and ${n} story model${n === 1 ? '' : 's'} are installed locally, not running yet.` };
+                return warnNotice(`${tag}KoboldCpp and ${n} story model${n === 1 ? '' : 's'} are installed locally, not running yet.`);
             }
             const other = (data?.detected || []).find(d => d.ok);
-            if (other) {
-                return { ok: true, text: `${tag}found ${other.label}${other.activeModel ? ` (${other.activeModel})` : ''} running locally. Select it above.` };
-            }
-            return { ok: false, tone: 'warn', text: `${tag}no running local Story AI answered yet.` };
+            if (other) return { ok: true, text: `${tag}found ${other.label}${other.activeModel ? ` (${other.activeModel})` : ''} running locally. Select it above.` };
+            return warnNotice(`${tag}no running local Story AI answered yet.`);
         }
         if (stepId === 'voices') {
             const hit = data?.tts?.detected?.[0];
-            if (hit) {
-                return { ok: true, text: `${tag}found ${hit.label}${hit.voices?.length ? ` (${hit.voices.length} voices ready!)` : ' — connected and ready'}.` };
-            }
-            if (voiceDraft.backend === 'mlx' && data?.optional?.ttsReady) {
-                return { ok: true, text: `${tag}Apple Silicon Qwen3-TTS is ready!` };
-            }
+            if (hit) return { ok: true, text: `${tag}found ${hit.label}${hit.voices?.length ? ` (${hit.voices.length} voices ready!)` : ' \u2014 connected and ready'}.` };
             if (voiceDraft.backend === 'mlx') {
-                return { ok: false, tone: 'warn', text: `${tag}Qwen3-TTS files weren't found in your tts/ folder yet.` };
+                return data?.optional?.ttsReady
+                    ? { ok: true, text: `${tag}Apple Silicon Qwen3-TTS is ready!` }
+                    : warnNotice(`${tag}Qwen3-TTS files weren't found in your tts/ folder yet.`);
             }
-            return { ok: false, tone: 'warn', text: `${tag}no local speech app answered at ${voiceDraft.endpoint || 'http://127.0.0.1:8880'} yet (normal if Kokoro isn't started).` };
+            return warnNotice(`${tag}no local speech app answered at ${voiceDraft.endpoint || 'http://127.0.0.1:8880'} yet (normal if Kokoro isn't started).`);
         }
         if (stepId === 'painting') {
             const hit = data?.painter?.detected?.[0];
-            if (hit) {
-                return { ok: true, text: `${tag}found ${hit.label}${hit.models?.length ? ` (${hit.models.length} image model(s) ready!)` : ' — connected and ready'}.` };
-            }
-            if (paintDraft.provider === 'mflux' && data?.painter?.mfluxReady) {
-                return { ok: true, text: `${tag}Apple Silicon mflux and image models are ready!` };
-            }
+            if (hit) return { ok: true, text: `${tag}found ${hit.label}${hit.models?.length ? ` (${hit.models.length} image model(s) ready!)` : ' \u2014 connected and ready'}.` };
             if (paintDraft.provider === 'mflux') {
-                return { ok: false, tone: 'warn', text: `${tag}mflux or an image model wasn't found under models/image_models/standard/ yet.` };
+                return data?.painter?.mfluxReady
+                    ? { ok: true, text: `${tag}Apple Silicon mflux and image models are ready!` }
+                    : warnNotice(`${tag}mflux or an image model wasn't found under models/image_models/standard/ yet.`);
             }
-            return { ok: false, tone: 'warn', text: `${tag}no local image app answered yet (normal if Forge or KoboldCpp --sdmodel isn't started).` };
+            return warnNotice(`${tag}no local image app answered yet (normal if Forge or KoboldCpp --sdmodel isn't started).`);
         }
         if (stepId === 'remote') {
             return data?.gate?.enabled
                 ? { ok: true, text: `${tag}Depart Gate is enabled for private phone & tablet access.` }
-                : { ok: false, tone: 'warn', text: `${tag}local browser mode only (Depart Gate is off).` };
+                : warnNotice(`${tag}local browser mode only (Depart Gate is off).`);
         }
         const storyReady = Boolean(data?.current?.connected || (data?.api?.enabled && data?.api?.model));
         return {
-            ok: storyReady,
-            tone: storyReady ? undefined : 'warn',
-            text: `${tag}Story AI: ${stepBadge('story').text} · Read Aloud: ${stepBadge('voices').text} · Scene Painting: ${stepBadge('painting').text}.`,
+            ok: storyReady, tone: storyReady ? undefined : 'warn',
+            text: `${tag}Story AI: ${stepBadge('story').text} \u00b7 Read Aloud: ${stepBadge('voices').text} \u00b7 Scene Painting: ${stepBadge('painting').text}.`,
         };
     }
 
@@ -605,111 +567,48 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             if (data?.localFiles?.kcppBinaryFound && data?.localFiles?.ggufCount > 0) return { cls: 'is-ready', text: 'Installed' };
             return { cls: 'is-needed', text: 'Required' };
         }
-        if (id === 'voices') {
-            if (data?.optional?.ttsReady) return { cls: 'is-ready', text: 'Ready' };
-            if (skipped.has('voices')) return { cls: 'is-skip', text: 'Skipped' };
-            return { cls: '', text: 'Optional' };
-        }
-        if (id === 'painting') {
-            if (data?.optional?.painterReady) return { cls: 'is-ready', text: 'Ready' };
-            if (skipped.has('painting')) return { cls: 'is-skip', text: 'Skipped' };
-            return { cls: '', text: 'Optional' };
-        }
-        if (id === 'remote') {
-            if (data?.gate?.enabled) return { cls: 'is-ready', text: 'On' };
-            if (skipped.has('remote')) return { cls: 'is-skip', text: 'Skipped' };
-            return { cls: '', text: 'Optional' };
-        }
-        return { cls: '', text: '' };
+        const opt = { voices: [data?.optional?.ttsReady, 'Ready'], painting: [data?.optional?.painterReady, 'Ready'], remote: [data?.gate?.enabled, 'On'] }[id];
+        if (!opt) return { cls: '', text: '' };
+        if (opt[0]) return { cls: 'is-ready', text: opt[1] };
+        return skipped.has(id) ? { cls: 'is-skip', text: 'Skipped' } : { cls: '', text: 'Optional' };
     }
 
     function setStep(nextId, { scroll = false } = {}) {
         if (!STEP_IDS.has(nextId)) return;
-        stopVoicePreview();
+        voicePreview.stop();
         step = nextId;
         render();
-        if (scroll) {
-            globalThis.document?.getElementById?.('setup')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-        }
+        if (scroll) globalThis.document?.getElementById?.('setup')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     }
 
-    function friendlyPaintNotice({ saved = false, checkedAt = '' } = {}) {
-        const prefix = saved ? 'Saved your Scene Painting preference. ' : (checkedAt ? `Checked ${checkedAt} — ` : '');
+    function friendlyPaintNotice(opts) {
+        const prefix = noticePrefix('Scene Painting', opts);
         if (paintDraft.provider === 'mflux') {
-            return {
-                ok: false, tone: 'warn',
-                text: `${prefix}mflux or an image model wasn't found yet. Run "uv tool install mflux", add an image model under models/image_models/standard/, and click Rescan — or click Skip for now to play without pictures.`,
-            };
+            return warnNotice(`${prefix}mflux or an image model wasn't found yet. Run "uv tool install mflux", add an image model under models/image_models/standard/, and click Rescan \u2014 or click Skip for now to play without pictures.`);
         }
         if (paintDraft.preset === 'koboldcpp-sd' || isSameLoopbackEndpoint(paintDraft.endpoint, storyDraft.host, storyDraft.port, 7860)) {
-            return {
-                ok: false, tone: 'warn',
-                text: `${prefix}KoboldCpp does not have an image model loaded right now (normal if you only loaded a story model). Start KoboldCpp with --sdmodel, switch to Stable Diffusion WebUI Forge above, or click Skip for now to play without pictures.`,
-            };
+            return warnNotice(`${prefix}KoboldCpp does not have an image model loaded right now (normal if you only loaded a story model). Start KoboldCpp with --sdmodel, switch to Stable Diffusion WebUI Forge above, or click Skip for now to play without pictures.`);
         }
         if (paintDraft.preset === 'forge') {
-            return {
-                ok: false, tone: 'warn',
-                text: `${prefix}Stable Diffusion WebUI Forge isn't running yet (normal if you haven't installed it). Follow the 3 steps above to launch Forge with --api and click Check connection — or click Skip for now to play without pictures.`,
-            };
+            return warnNotice(`${prefix}Stable Diffusion WebUI Forge isn't running yet (normal if you haven't installed it). Follow the 3 steps above to launch Forge with --api and click Check connection \u2014 or click Skip for now to play without pictures.`);
         }
-        return {
-            ok: false, tone: 'warn',
-            text: `${prefix}No local image app answered at ${paintDraft.endpoint} yet. Start your image app with its local API enabled and click Check connection — or click Skip for now to play without pictures.`,
-        };
+        return warnNotice(`${prefix}No local image app answered at ${paintDraft.endpoint} yet. Start your image app with its local API enabled and click Check connection \u2014 or click Skip for now to play without pictures.`);
     }
 
-    function friendlyVoiceNotice({ saved = false, checkedAt = '' } = {}) {
-        const prefix = saved ? 'Saved your Read Aloud preference. ' : (checkedAt ? `Checked ${checkedAt} — ` : '');
-        if (voiceDraft.backend === 'mlx') {
-            return {
-                ok: false, tone: 'warn',
-                text: `${prefix}Qwen3-TTS files weren't found in your local tts/ folder yet. Follow the checklist above and click Rescan — or click Skip for now to play without voices.`,
-            };
-        }
-        return {
-            ok: false, tone: 'warn',
-            text: `${prefix}Your local speech app isn't running yet (normal if you haven't started Kokoro). Start it using Step 1 above and click Check connection — or click Skip for now to play without voices.`,
-        };
+    function friendlyVoiceNotice(opts) {
+        const prefix = noticePrefix('Read Aloud', opts);
+        return warnNotice(voiceDraft.backend === 'mlx'
+            ? `${prefix}Qwen3-TTS files weren't found in your local tts/ folder yet. Follow the checklist above and click Rescan \u2014 or click Skip for now to play without voices.`
+            : `${prefix}Your local speech app isn't running yet (normal if you haven't started Kokoro). Start it using Step 1 above and click Check connection \u2014 or click Skip for now to play without voices.`);
     }
 
     function syncInputs() {
-        const q = (sel) => rootEl.querySelector?.(sel);
-        if (step === 'story') {
-            const h = q('#hsHost'), p = q('#hsPort'), m = q('#hsModel'), d = q('#hsModelsDir'), n = q('#hsPlayerName');
-            if (h && h.value.trim() && h.value.trim() !== storyDraft.host) { storyDraft.host = h.value.trim(); dirty.story = true; }
-            if (p && Number(p.value) && Number(p.value) !== storyDraft.port) { storyDraft.port = Number(p.value); dirty.story = true; }
-            if (m && m.value.trim() !== storyDraft.model) { storyDraft.model = m.value.trim(); dirty.story = true; }
-            if (d && d.value.trim() !== storyDraft.modelsDir) { storyDraft.modelsDir = d.value.trim(); dirty.modelsDir = true; }
-            if (n && n.value.trim() !== storyDraft.playerName) { storyDraft.playerName = n.value.trim(); dirty.playerName = true; }
-            const ap = q('#hsApiProvider'), apr = q('#hsApiProtocol'), ab = q('#hsApiBaseUrl'), ak = q('#hsApiKey'), ack = q('#hsApiClearKey');
-            const am = q('#hsApiModel'), ahm = q('#hsApiHelperModel'), amc = q('#hsApiMaxCtx'), art = q('#hsApiRemoteTries'), asr = q('#hsApiStoryRoute'), ahr = q('#hsApiHelperRoute'), amf = q('#hsApiModelFilter');
-            if (ap && ap.value !== apiDraft.provider) { apiDraft.provider = ap.value; dirty.api = true; }
-            if (apr && apr.value !== apiDraft.protocol) { apiDraft.protocol = apr.value; dirty.api = true; }
-            if (ab && ab.value.trim() !== apiDraft.baseUrl) { apiDraft.baseUrl = ab.value.trim(); dirty.api = true; }
-            if (ak && ak.value !== apiDraft.apiKey) { apiDraft.apiKey = ak.value; dirty.api = true; }
-            if (ack && Boolean(ack.checked) !== apiDraft.clearApiKey) { apiDraft.clearApiKey = Boolean(ack.checked); dirty.api = true; }
-            if (am && am.value.trim() !== apiDraft.model) { apiDraft.model = am.value.trim(); dirty.api = true; }
-            if (ahm && ahm.value.trim() !== apiDraft.helperModel) { apiDraft.helperModel = ahm.value.trim(); dirty.api = true; }
-            if (amc && Number(amc.value) && Number(amc.value) !== apiDraft.maxContext) { apiDraft.maxContext = Number(amc.value); dirty.api = true; }
-            if (art && art.value !== apiDraft.remoteTries) { apiDraft.remoteTries = art.value; dirty.api = true; }
-            if (asr && asr.value !== apiDraft.storyRoute) { apiDraft.storyRoute = asr.value; dirty.api = true; }
-            if (ahr && ahr.value !== apiDraft.helperRoute) { apiDraft.helperRoute = ahr.value; dirty.api = true; }
-            if (amf) apiDraft.modelFilter = amf.value;
-        } else if (step === 'voices') {
-            const ep = q('#hsTtsEndpoint'), mod = q('#hsTtsModel'), v = q('#hsTtsVoice'), am = q('#hsTtsAppleModels');
-            if (ep && ep.value.trim() !== voiceDraft.endpoint) { voiceDraft.endpoint = ep.value.trim(); dirty.voices = true; }
-            if (mod && mod.value.trim() !== voiceDraft.model) { voiceDraft.model = mod.value.trim(); dirty.voices = true; }
-            if (v) {
-                const nextV = v.value.trim() || voiceDraft.defaultVoice;
-                if (nextV !== voiceDraft.defaultVoice) { voiceDraft.defaultVoice = nextV; dirty.voices = true; }
-            }
-            if (am && Boolean(am.checked) !== voiceDraft.appleModels) { voiceDraft.appleModels = Boolean(am.checked); dirty.voices = true; }
-        } else if (step === 'painting') {
-            const ep = q('#hsPaintEndpoint'), mod = q('#hsPaintModel'), un = q('#hsPaintUnload');
-            if (ep && ep.value.trim() !== paintDraft.endpoint) { paintDraft.endpoint = ep.value.trim(); dirty.painting = true; }
-            if (mod && mod.value.trim() !== paintDraft.remoteModel) { paintDraft.remoteModel = mod.value.trim(); dirty.painting = true; }
-            if (un && Boolean(un.checked) !== paintDraft.unloadLlm) { paintDraft.unloadLlm = Boolean(un.checked); dirty.painting = true; }
+        for (const [sel, draft, key, kind, dirtyKey] of INPUT_BINDINGS[step] || []) {
+            const el = rootEl.querySelector?.(sel);
+            if (!el) continue;
+            const val = READ_INPUT[kind](el);
+            if (kind.endsWith('!') && !val) continue;
+            if (val !== draft[key]) { draft[key] = val; if (dirtyKey) dirty[dirtyKey] = true; }
         }
     }
 
@@ -722,42 +621,26 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
     }
 
     function resetApiDraft({ provider, protocol, baseUrl }) {
-        apiDraft.provider = provider;
-        apiDraft.protocol = protocol;
-        apiDraft.baseUrl = baseUrl;
-        apiDraft.apiKey = '';
-        apiDraft.clearApiKey = false;
-        apiDraft.model = '';
-        apiDraft.helperModel = '';
-        apiDraft.modelFilter = '';
-        apiDraft.discoveredModels = [];
-        apiDraft.suggestedPrivateHost = '';
+        Object.assign(apiDraft, {
+            provider, protocol, baseUrl, apiKey: '', clearApiKey: false,
+            model: '', helperModel: '', modelFilter: '', discoveredModels: [], suggestedPrivateHost: '',
+        });
         dirty.api = true;
     }
 
     function buildApiApplyPayload({ disableLocal = false } = {}) {
         return {
-            enabled: true,
-            provider: apiDraft.provider,
-            protocol: apiDraft.protocol,
-            baseUrl: apiDraft.baseUrl,
-            apiKey: apiDraft.apiKey,
-            clearApiKey: apiDraft.clearApiKey,
-            model: apiDraft.model,
-            helperModel: apiDraft.helperModel,
-            maxContext: apiDraft.maxContext,
-            storyRoute: disableLocal ? 'api' : apiDraft.storyRoute,
-            helperRoute: disableLocal ? 'api' : apiDraft.helperRoute,
-            remoteTries: apiDraft.remoteTries,
-            disableLocal,
+            enabled: true, provider: apiDraft.provider, protocol: apiDraft.protocol, baseUrl: apiDraft.baseUrl,
+            apiKey: apiDraft.apiKey, clearApiKey: apiDraft.clearApiKey, model: apiDraft.model, helperModel: apiDraft.helperModel,
+            maxContext: apiDraft.maxContext, storyRoute: disableLocal ? 'api' : apiDraft.storyRoute,
+            helperRoute: disableLocal ? 'api' : apiDraft.helperRoute, remoteTries: apiDraft.remoteTries, disableLocal,
             ...(disableLocal && storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
         };
     }
 
     async function applyApiDraft(opts) {
-        try {
-            await api.applyApi(buildApiApplyPayload(opts));
-        } catch (err) {
+        try { await api.applyApi(buildApiApplyPayload(opts)); }
+        catch (err) {
             if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
             throw err;
         }
@@ -767,16 +650,314 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
 
     function syncSavedApiKeyFlag() {
         const saved = data?.api;
-        if (!saved?.enabled || !saved?.hasApiKey) {
-            apiDraft.hasSavedKey = false;
-            return;
-        }
+        if (!saved?.enabled || !saved?.hasApiKey) { apiDraft.hasSavedKey = false; return; }
         const savedBase = String(saved.baseUrl || '').trim().replace(/\/+$/, '');
         const draftBase = String(apiDraft.baseUrl || '').trim().replace(/\/+$/, '');
         const savedProto = String(saved.protocol || 'openai-chat').trim().toLowerCase();
         const draftProto = String(apiDraft.protocol || 'openai-chat').trim().toLowerCase();
         apiDraft.hasSavedKey = Boolean(savedBase && savedBase === draftBase && savedProto === draftProto);
     }
+
+    const startDownload = async (payload, errLabel) => {
+        syncInputs();
+        stepMsgs.story = null;
+        try {
+            download = (await api.startDownload(payload)).download;
+            downloadPoller.start();
+        } catch (err) {
+            if (err?.code === 'account-changed') return;
+            stepMsgs.story = { ok: false, text: err?.message || `Could not start ${errLabel} download.` };
+        }
+        render();
+    };
+
+    const runAction = async (act, stepId, fallbackErr, fn) => {
+        busyAction = act;
+        stepMsgs[stepId] = null;
+        render();
+        try { await fn(); }
+        catch (err) {
+            if (err?.code === 'account-changed' || err?.name === 'AbortError' || destroyed) return;
+            const errMsg = { ok: false, text: err?.message || fallbackErr };
+            if (err?.status === 409) {
+                const synced = await refreshStatus({ silent: true, reset: stepId, skipRender: true }).then(() => true).catch(() => false);
+                if (synced) {
+                    if (stepId === 'story') dirty.story = dirty.api = dirty.playerName = dirty.modelsDir = false;
+                    else if (Object.hasOwn(dirty, stepId)) dirty[stepId] = false;
+                }
+            }
+            stepMsgs[stepId] = errMsg;
+        } finally {
+            if (!destroyed && busyAction === act) busyAction = '';
+            render();
+        }
+    };
+
+    // Non-destructive inline probe / scan: updates only the clicked button and `[data-setup-msg]`
+    // so checking a connection never wipes the wizard DOM or flashes the screen.
+    const runInlineProbe = async ({ act, stepId, busyLabel, pendingText, fallbackErr, fn }) => {
+        busyAction = act;
+        setActionButtonBusy(act, busyLabel, true);
+        patchStepMsg(stepId, { pending: true, text: pendingText });
+        let needsRender = false;
+        try { needsRender = Boolean(await fn()); }
+        catch (err) {
+            if (err?.code === 'account-changed' || err?.name === 'AbortError' || destroyed) return;
+            patchStepMsg(stepId, { ok: false, text: err?.message || fallbackErr });
+        } finally {
+            if (!destroyed && busyAction === act) busyAction = '';
+            if (!destroyed) {
+                if (needsRender || !rootEl.querySelector?.('[data-setup-msg]')) render();
+                else setActionButtonBusy(act, '', false);
+            }
+        }
+    };
+
+    const probeAddonStep = ({ act, stepId, pendingText, fallbackErr, payload, onOk, onMiss }) => runInlineProbe({
+        act, stepId, busyLabel: 'Checking\u2026', pendingText, fallbackErr,
+        fn: async () => {
+            const r = await api.probeAddon(payload);
+            const at = formatCheckedAt();
+            const stamp = at ? ` (checked ${at})` : '';
+            if (r?.ok) { stepMsgs[stepId] = { ok: true, text: `${onOk(r)}${stamp}` }; return true; }
+            patchStepMsg(stepId, /API key/i.test(r?.error || '') ? { ok: false, text: `${r.error}${stamp}` } : onMiss(at));
+            return false;
+        },
+    });
+
+    const saveAddonStep = ({ act, payload, chosen, skipKey, nextStep, label, getReady, getNotReadyMsg, keepNone }) =>
+        runAction(act, skipKey, `Could not save ${label} settings.`, async () => {
+            const r = await api.applyAddon(payload);
+            if (chosen === 'none') skipped.add(skipKey); else skipped.delete(skipKey);
+            if (skipKey === 'voices' || skipKey === 'painting') dirty[skipKey] = false;
+            await refreshStatus({ silent: true, reset: skipKey, skipRender: true });
+            if (chosen === 'none') { keepNone(); stepMsgs[skipKey] = null; setStep(nextStep); }
+            else if (getReady(r)) { stepMsgs[skipKey] = null; setStep(nextStep); }
+            else stepMsgs[skipKey] = getNotReadyMsg(r);
+        });
+
+    const skipStep = (key, next) => () => { skipped.add(key); setStep(next); };
+
+    const ACTIONS = {
+        rescan: () => {
+            if (!data) return refreshStatus();
+            const activeStep = step;
+            return runInlineProbe({
+                act: 'rescan', stepId: activeStep, busyLabel: 'Scanning\u2026',
+                pendingText: 'Scanning this computer for local AI, speech, and image apps\u2026',
+                fallbackErr: 'Could not rescan local AI apps.',
+                fn: async () => {
+                    await refreshStatus({ silent: true, skipRender: true });
+                    stepMsgs[activeStep] = summarizeRescan(activeStep);
+                    return true;
+                },
+            });
+        },
+        back: (btn) => setStep(btn.dataset.prev || 'story'),
+        'next-story': () => setStep('voices'),
+        'skip-voices': skipStep('voices', 'painting'),
+        'skip-paint': skipStep('painting', 'remote'),
+        'skip-remote': skipStep('remote', 'done'),
+        'finish-remote': () => { skipped.delete('remote'); setStep('done'); },
+        'start-engine': () => {
+            if (typeof api.startEngine !== 'function') return;
+            const activeStep = step;
+            return runInlineProbe({
+                act: 'start-engine', stepId: activeStep, busyLabel: 'Starting\u2026',
+                pendingText: 'Starting KoboldCpp and loading your story model (usually 15\u201360s on first launch)\u2026',
+                fallbackErr: 'Could not start KoboldCpp.',
+                fn: async () => {
+                    const r = await api.startEngine();
+                    engineLaunch = r?.engineLaunch || null;
+                    if (r?.alreadyRunning) {
+                        await refreshStatus({ silent: true, skipRender: true });
+                        stepMsgs[activeStep] = { ok: true, text: 'Story AI is already running and connected!' };
+                        return true;
+                    }
+                    if (engineLaunch?.state === 'starting') enginePoller.start();
+                    stepMsgs[activeStep] = null;
+                    return true;
+                },
+            });
+        },
+        'probe-api': () => runInlineProbe({
+            act: 'probe-api', stepId: 'story', busyLabel: 'Testing\u2026',
+            pendingText: `Testing connection to ${apiDraft.baseUrl || apiDraft.provider}\u2026`,
+            fallbackErr: 'Remote API test failed.',
+            fn: async () => {
+                apiDraft.suggestedPrivateHost = '';
+                try {
+                    const r = await api.probeApi({
+                        provider: apiDraft.provider, protocol: apiDraft.protocol, baseUrl: apiDraft.baseUrl,
+                        apiKey: apiDraft.apiKey, clearApiKey: apiDraft.clearApiKey, model: apiDraft.model, maxContext: apiDraft.maxContext,
+                    });
+                    if (Array.isArray(r?.models) && r.models.length) {
+                        apiDraft.discoveredModels = r.models;
+                        if (!apiDraft.model) apiDraft.model = r.models[0].id;
+                    }
+                    if (r?.suggestedHostPort) apiDraft.suggestedPrivateHost = r.suggestedHostPort;
+                    stepMsgs.story = r?.ok
+                        ? { ok: true, text: `Connected to ${apiDraft.provider}${r.models?.length ? ` (${r.models.length} models loaded)` : ''}.` }
+                        : { ok: false, text: r?.error || 'Could not reach Remote API endpoint.' };
+                    return true;
+                } catch (err) {
+                    if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
+                    stepMsgs.story = { ok: false, text: err?.message || 'Remote API test failed.' };
+                    return true;
+                }
+            },
+        }),
+        'probe-story': () => runInlineProbe({
+            act: 'probe-story', stepId: 'story', busyLabel: 'Testing\u2026',
+            pendingText: `Checking connection to ${storyDraft.host || '127.0.0.1'}:${storyDraft.port || 5011}\u2026`,
+            fallbackErr: 'Connection test failed.',
+            fn: async () => {
+                const r = await api.probeLlm({
+                    backend: storyDraft.backend, host: storyDraft.host, port: storyDraft.port,
+                    ...(storyDraft.backend === 'koboldcpp' && dirty.modelsDir && storyDraft.modelsDir ? { modelsDir: storyDraft.modelsDir } : {}),
+                });
+                const at = formatCheckedAt();
+                const stamp = at ? ` (checked ${at})` : '';
+                patchStepMsg('story', r?.ok
+                    ? { ok: true, text: r.activeModel ? `Connected \u2014 ${r.activeModel}${stamp}` : `Connected \u2014 server is reachable.${stamp}` }
+                    : { ok: false, text: `${r?.error || 'Could not reach a local AI server on that address.'}${stamp}` });
+                return false;
+            },
+        }),
+        'save-story': () => runAction('save-story', 'story', 'Could not save Story AI settings.', async () => {
+            apiDraft.suggestedPrivateHost = '';
+            if (apiDraft.mode === 'api') {
+                await applyApiDraft({ disableLocal: true });
+                dirty.story = dirty.api = dirty.playerName = false;
+                await refreshStatus({ silent: true, reset: 'story', skipRender: true });
+                stepMsgs.story = null;
+                setStep('voices');
+                return;
+            }
+            const sendModelsDir = storyDraft.backend === 'koboldcpp' && dirty.modelsDir && storyDraft.modelsDir && storyDraft.modelsDir !== data?.current?.modelsDir;
+            await api.applyLlm({
+                backend: storyDraft.backend, host: storyDraft.host, port: storyDraft.port,
+                model: storyDraft.backend === 'openai-compat' ? storyDraft.model : '',
+                ...(sendModelsDir ? { modelsDir: storyDraft.modelsDir } : {}),
+                ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
+            });
+            if (apiDraft.mode === 'hybrid') {
+                await applyApiDraft({ disableLocal: false });
+            } else if (data?.api?.enabled) {
+                await api.applyApi({ enabled: false, clearApiKey: false });
+                apiDraft.apiKey = '';
+                apiDraft.clearApiKey = false;
+            }
+            dirty.story = dirty.api = dirty.playerName = dirty.modelsDir = false;
+            await refreshStatus({ silent: true, reset: 'story', skipRender: true });
+            reconcilePainterWithStoryBackend();
+            // If KoboldCpp and a .gguf model are installed locally but not running yet,
+            // start KoboldCpp silently in the background so it warms up during Steps 2-4.
+            if (typeof api.startEngine === 'function' && storyDraft.backend === 'koboldcpp' && !data?.current?.connected
+                && data?.localFiles?.kcppBinaryFound && (data?.localFiles?.ggufCount || 0) > 0
+                && download?.state !== 'running' && engineLaunch?.state !== 'starting') {
+                try {
+                    const started = await api.startEngine();
+                    engineLaunch = started?.engineLaunch || null;
+                    if (engineLaunch?.state === 'starting') enginePoller.start();
+                } catch { /* non-fatal; user can still start manually or via Desktop icon */ }
+            }
+            stepMsgs.story = null;
+            setStep('voices');
+        }),
+        'preview-voice': () => {
+            if (voicePreview.isPlaying) { voicePreview.stop(); patchStepMsg('voices', null); render(); return; }
+            const req = voicePreview.begin();
+            const requestedVoice = voiceDraft.defaultVoice;
+            return runInlineProbe({
+                act: 'preview-voice', stepId: 'voices', busyLabel: 'Loading\u2026',
+                pendingText: `Loading voice sample for ${describeVoiceOption(requestedVoice).label}\u2026`,
+                fallbackErr: 'Could not play a voice sample yet.',
+                fn: async () => {
+                    if (typeof api.previewVoice !== 'function') {
+                        patchStepMsg('voices', friendlyVoiceNotice({ saved: false, checkedAt: formatCheckedAt() }));
+                        return false;
+                    }
+                    const res = await api.previewVoice({ endpoint: voiceDraft.endpoint, model: voiceDraft.model, voice: requestedVoice }, req.signal);
+                    if (destroyed || !req.isCurrent()) return false;
+                    if (!res?.ok) {
+                        const errJson = await res?.json?.().catch(() => null);
+                        const errText = String(errJson?.error || '').trim();
+                        patchStepMsg('voices', (res?.status === 400 || res?.status === 403 || res?.status === 429 || /API key|could not preview|valid audio|size limit/i.test(errText))
+                            ? { ok: false, text: errText || 'Could not preview that voice.' }
+                            : friendlyVoiceNotice({ saved: false, checkedAt: formatCheckedAt() }));
+                        return false;
+                    }
+                    const blob = await res.blob();
+                    if (destroyed || !req.isCurrent()) return false;
+                    const played = await voicePreview.playBlob(blob, () => !destroyed && req.isCurrent());
+                    if (!played.ok) {
+                        if (played.blocked) patchStepMsg('voices', warnNotice('Browser blocked audio playback \u2014 click Hear sample again to play.'));
+                        return false;
+                    }
+                    stepMsgs.voices = { ok: true, text: `Playing sample for ${describeVoiceOption(requestedVoice).label}.` };
+                    return true;
+                },
+            });
+        },
+        'probe-voices': () => probeAddonStep({
+            act: 'probe-voices', stepId: 'voices', fallbackErr: 'Speech server check failed.',
+            pendingText: `Checking local speech app at ${voiceDraft.endpoint || 'http://127.0.0.1:8880'}\u2026`,
+            payload: { kind: 'tts', backend: 'openai-tts', endpoint: voiceDraft.endpoint, model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice },
+            onOk: (r) => {
+                if (Array.isArray(r.voices) && r.voices.length) {
+                    voiceDraft.voices = r.voices;
+                    if (!voiceDraft.defaultVoice) voiceDraft.defaultVoice = r.voices[0];
+                }
+                return r.voices?.length ? `Connected \u2014 ${r.voices.length} voices ready! Try Hear sample above.` : `Connected to ${r.endpoint}.`;
+            },
+            onMiss: (checkedAt) => friendlyVoiceNotice({ saved: false, checkedAt }),
+        }),
+        'save-voices': () => {
+            const chosen = voiceDraft.backend;
+            const apple = isAppleSilicon(data?.hardware);
+            return saveAddonStep({
+                act: 'save-voices', chosen, skipKey: 'voices', nextStep: 'painting', label: 'Read Aloud',
+                payload: {
+                    kind: 'tts', backend: chosen,
+                    ...(chosen === 'openai-tts' ? { endpoint: voiceDraft.endpoint, model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice } : {}),
+                    ...(chosen !== 'none' && apple ? { appleModels: Boolean(voiceDraft.appleModels) } : {}),
+                },
+                getReady: (r) => (r?.probe ? Boolean(r.probe.ok) : (r?.tts?.ready ?? Boolean(data?.optional?.ttsReady))),
+                getNotReadyMsg: () => friendlyVoiceNotice({ saved: true }),
+                keepNone: () => { voiceDraft.backend = 'none'; },
+            });
+        },
+        'probe-paint': () => probeAddonStep({
+            act: 'probe-paint', stepId: 'painting', fallbackErr: 'Image server check failed.',
+            pendingText: `Checking local image app at ${paintDraft.endpoint || 'http://127.0.0.1:7860'}\u2026`,
+            payload: { kind: 'painter', provider: paintDraft.provider, endpoint: paintDraft.endpoint },
+            onOk: (r) => {
+                paintDraft.models = r.models || [];
+                return r.models?.length ? `Connected \u2014 ${r.models.length} image model(s) ready! Click Save & Enable Painting.` : `Connected to ${r.endpoint}.`;
+            },
+            onMiss: (checkedAt) => friendlyPaintNotice({ saved: false, checkedAt }),
+        }),
+        'save-paint': () => {
+            const chosen = paintDraft.provider;
+            const effectiveUnload = storyDraft.backend === 'koboldcpp' ? paintDraft.unloadLlm : false;
+            return saveAddonStep({
+                act: 'save-paint', chosen, skipKey: 'painting', nextStep: 'remote', label: 'Scene Painting',
+                payload: { kind: 'painter', provider: chosen, ...(chosen === 'sd-webui' || chosen === 'openai-images' ? { endpoint: paintDraft.endpoint, remoteModel: paintDraft.remoteModel, unloadLlm: effectiveUnload } : {}) },
+                getReady: (r) => (r?.probe ? Boolean(r.probe.ok) : (r?.painter?.ready ?? Boolean(data?.optional?.painterReady))),
+                getNotReadyMsg: () => friendlyPaintNotice({ saved: true }),
+                keepNone: () => { paintDraft.provider = 'none'; paintDraft.preset = 'none'; },
+            });
+        },
+    };
+
+    const STEP_PANELS = {
+        story: () => renderStoryStep({ data, storyDraft, apiDraft, download, engineLaunch, storyMsg: stepMsgs.story, busyAction }),
+        voices: () => renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg: stepMsgs.voices, busyAction, previewingVoice: voicePreview.isPlaying }),
+        painting: () => renderPaintingStep({ data, storyDraft, paintDraft, paintMsg: stepMsgs.painting, busyAction }),
+        remote: () => renderRemoteStep({ data, remoteMsg: stepMsgs.remote, busyAction }),
+        done: () => renderDoneStep({ data, storyDraft, voiceDraft, dirty, engineLaunch, doneMsg: stepMsgs.done, stepBadge, busyAction }),
+    };
 
     function render() {
         if (destroyed) return;
@@ -791,7 +972,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             return;
         }
         if (loading && !data) {
-            setHtml(rootEl, html`<div class="dep-muted">Checking local AI engines, speech models, and image backends…</div>`);
+            setHtml(rootEl, html`<div class="dep-muted">Checking local AI engines, speech models, and image backends\u2026</div>`);
             return;
         }
         if (loadError && !data) {
@@ -804,11 +985,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         const stepIdx = SETUP_STEPS.findIndex(s => s.id === step);
         const pct = Math.round(((stepIdx + 1) / SETUP_STEPS.length) * 100);
         const navBusy = Boolean(busyAction && busyAction !== 'preview-voice');
-        const panel = step === 'story' ? renderStoryStep({ data, storyDraft, apiDraft, download, engineLaunch, storyMsg: stepMsgs.story, busyAction })
-            : (step === 'voices' ? renderVoicesStep({ data, voiceDraft, voiceInstallTab, voiceMsg: stepMsgs.voices, busyAction, previewingVoice })
-                : (step === 'painting' ? renderPaintingStep({ data, storyDraft, paintDraft, paintMsg: stepMsgs.painting, busyAction })
-                    : (step === 'remote' ? renderRemoteStep({ data, remoteMsg: stepMsgs.remote, busyAction })
-                        : renderDoneStep({ data, storyDraft, voiceDraft, dirty, engineLaunch, doneMsg: stepMsgs.done, stepBadge, busyAction }))));
+        const panel = (STEP_PANELS[step] || STEP_PANELS.done)();
 
         setHtml(rootEl, html`
             <nav class="dep-setup-steps" aria-label="Setup steps">
@@ -831,31 +1008,29 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
     }
 
     function wire() {
-        rootEl.querySelector('#hsStoryAdv')?.addEventListener('toggle', (e) => { storyDraft.advancedOpen = Boolean(e.target.open); });
-        rootEl.querySelectorAll('[data-story-mode]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const prevMode = apiDraft.mode;
-                const nextMode = btn.dataset.storyMode;
-                if (!nextMode || nextMode === prevMode) return;
-                apiDraft.mode = nextMode;
-                if (nextMode === 'local') {
-                    apiDraft.storyRoute = 'local';
-                    apiDraft.helperRoute = 'local';
-                    apiDraft.apiKey = '';
-                    apiDraft.clearApiKey = false;
-                } else if (nextMode === 'api') {
-                    apiDraft.storyRoute = 'api';
-                    apiDraft.helperRoute = 'api';
-                } else if (nextMode === 'hybrid') {
-                    if (prevMode === 'local' || apiDraft.storyRoute !== 'api') apiDraft.storyRoute = 'api';
-                    if (prevMode === 'api') apiDraft.helperRoute = 'local';
-                }
-                dirty.api = true;
-                stepMsgs.story = null;
-                render();
-            });
+        const on = (sel, ev, fn) => rootEl.querySelector(sel)?.addEventListener(ev, fn);
+        const onAll = (sel, fn) => rootEl.querySelectorAll(sel).forEach((el) => el.addEventListener('click', () => fn(el)));
+
+        on('#hsStoryAdv', 'toggle', (e) => { storyDraft.advancedOpen = Boolean(e.target.open); });
+        on('#hsVoiceAdv', 'toggle', (e) => { voiceDraft.advancedOpen = Boolean(e.target.open); });
+        on('#hsPaintAdv', 'toggle', (e) => { paintDraft.advancedOpen = Boolean(e.target.open); });
+
+        onAll('[data-story-mode]', (btn) => {
+            syncInputs();
+            const prevMode = apiDraft.mode, nextMode = btn.dataset.storyMode;
+            if (!nextMode || nextMode === prevMode) return;
+            apiDraft.mode = nextMode;
+            if (nextMode === 'local') Object.assign(apiDraft, { storyRoute: 'local', helperRoute: 'local', apiKey: '', clearApiKey: false });
+            else if (nextMode === 'api') Object.assign(apiDraft, { storyRoute: 'api', helperRoute: 'api' });
+            else if (nextMode === 'hybrid') {
+                if (prevMode === 'local' || apiDraft.storyRoute !== 'api') apiDraft.storyRoute = 'api';
+                if (prevMode === 'api') apiDraft.helperRoute = 'local';
+            }
+            dirty.api = true;
+            stepMsgs.story = null;
+            render();
         });
+
         const apiKeyEl = rootEl.querySelector('#hsApiKey');
         if (apiKeyEl) {
             if (apiDraft.apiKey) apiKeyEl.value = apiDraft.apiKey;
@@ -869,7 +1044,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 dirty.api = true;
             });
         }
-        rootEl.querySelector('#hsApiClearKey')?.addEventListener('change', (e) => {
+        on('#hsApiClearKey', 'change', (e) => {
             apiDraft.clearApiKey = Boolean(e.target.checked);
             if (apiDraft.clearApiKey) {
                 apiDraft.apiKey = '';
@@ -878,15 +1053,9 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             }
             dirty.api = true;
         });
-        rootEl.querySelector('#hsApiBaseUrl')?.addEventListener('change', () => {
-            syncInputs();
-            render();
-        });
-        rootEl.querySelector('#hsApiProtocol')?.addEventListener('change', () => {
-            syncInputs();
-            render();
-        });
-        rootEl.querySelector('#hsApiProvider')?.addEventListener('change', (e) => {
+        on('#hsApiBaseUrl', 'change', () => { syncInputs(); render(); });
+        on('#hsApiProtocol', 'change', () => { syncInputs(); render(); });
+        on('#hsApiProvider', 'change', (e) => {
             syncInputs();
             const nextProv = e.target.value || 'custom';
             const p = getRemoteProvider(nextProv);
@@ -894,53 +1063,29 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             stepMsgs.story = null;
             render();
         });
-        rootEl.querySelector('#hsApiModelFilter')?.addEventListener('input', (e) => {
+        on('#hsApiModelFilter', 'input', (e) => {
             const caretStart = e.target.selectionStart ?? e.target.value.length;
             const caretEnd = e.target.selectionEnd ?? caretStart;
             syncInputs();
             apiDraft.modelFilter = e.target.value;
             render();
             const nextInp = rootEl.querySelector('#hsApiModelFilter');
-            if (nextInp) {
-                nextInp.focus();
-                nextInp.setSelectionRange?.(caretStart, caretEnd);
-            }
+            if (nextInp) { nextInp.focus(); nextInp.setSelectionRange?.(caretStart, caretEnd); }
         });
-        rootEl.querySelectorAll('[data-pick-private-host]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const ph = btn.dataset.pickPrivateHost || '';
-                if (!ph) return;
-                const hasPort = ph.startsWith('[') ? ph.includes(']:') : ph.includes(':');
-                resetApiDraft({
-                    provider: 'custom',
-                    protocol: 'openai-chat',
-                    baseUrl: hasPort ? `http://${ph}/v1` : `https://${ph}/v1`,
-                });
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-pick-api-story]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                apiDraft.model = btn.dataset.pickApiStory || '';
-                dirty.api = true;
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-pick-api-helper]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                apiDraft.helperModel = btn.dataset.pickApiHelper || '';
-                dirty.api = true;
-                render();
-            });
-        });
-        rootEl.querySelector('#hsVoiceAdv')?.addEventListener('toggle', (e) => { voiceDraft.advancedOpen = Boolean(e.target.open); });
-        rootEl.querySelector('#hsPaintAdv')?.addEventListener('toggle', (e) => { paintDraft.advancedOpen = Boolean(e.target.open); });
-        rootEl.querySelector('#hsTtsVoicePick')?.addEventListener('change', (e) => {
+        onAll('[data-pick-private-host]', (btn) => {
             syncInputs();
-            stopVoicePreview();
+            const ph = btn.dataset.pickPrivateHost || '';
+            if (!ph) return;
+            const hasPort = ph.startsWith('[') ? ph.includes(']:') : ph.includes(':');
+            resetApiDraft({ provider: 'custom', protocol: 'openai-chat', baseUrl: hasPort ? `http://${ph}/v1` : `https://${ph}/v1` });
+            render();
+        });
+        onAll('[data-pick-api-story]', (btn) => { syncInputs(); apiDraft.model = btn.dataset.pickApiStory || ''; dirty.api = true; render(); });
+        onAll('[data-pick-api-helper]', (btn) => { syncInputs(); apiDraft.helperModel = btn.dataset.pickApiHelper || ''; dirty.api = true; render(); });
+
+        on('#hsTtsVoicePick', 'change', (e) => {
+            syncInputs();
+            voicePreview.stop();
             voiceDraft.defaultVoice = e.target.value;
             dirty.voices = true;
             const inp = rootEl.querySelector('#hsTtsVoice');
@@ -948,20 +1093,17 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             stepMsgs.voices = null;
             render();
         });
-        rootEl.querySelector('#hsTtsVoice')?.addEventListener('change', (e) => {
+        on('#hsTtsVoice', 'change', (e) => {
             const v = e.target.value.trim();
             if (!v || v === voiceDraft.defaultVoice) return;
             syncInputs();
-            stopVoicePreview();
+            voicePreview.stop();
             voiceDraft.defaultVoice = v;
             dirty.voices = true;
             render();
         });
-        rootEl.querySelector('#hsTtsAppleModels')?.addEventListener('change', (e) => {
-            voiceDraft.appleModels = Boolean(e.target.checked);
-            dirty.voices = true;
-        });
-        rootEl.querySelector('#hsPaintProviderSel')?.addEventListener('change', (e) => {
+        on('#hsTtsAppleModels', 'change', (e) => { voiceDraft.appleModels = Boolean(e.target.checked); dirty.voices = true; });
+        on('#hsPaintProviderSel', 'change', (e) => {
             syncInputs();
             const nextProv = e.target.value === 'openai-images' ? 'openai-images' : 'sd-webui';
             paintDraft.provider = nextProv;
@@ -974,7 +1116,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 if (!paintDraft.endpoint || isSameLoopbackEndpoint(paintDraft.endpoint, '127.0.0.1', 8080, 8080)) {
                     paintDraft.endpoint = 'http://127.0.0.1:7860';
                 }
-                paintDraft.preset = isSameLoopbackEndpoint(paintDraft.endpoint, storyDraft.host, storyDraft.port, 7860) ? 'koboldcpp-sd' : 'forge';
+                paintDraft.preset = resolvePaintPreset('sd-webui', paintDraft.endpoint);
             }
             paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
             dirty.painting = true;
@@ -982,494 +1124,93 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             render();
         });
 
-        rootEl.querySelectorAll('[data-step-nav]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                if (busyAction && busyAction !== 'preview-voice') return;
-                syncInputs();
-                setStep(btn.dataset.stepNav);
-            });
-        });
-        rootEl.querySelectorAll('[data-pick-llm]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const hit = data?.detected?.[Number(btn.dataset.pickLlm)];
-                if (!hit) return;
-                storyDraft.backend = hit.backend;
-                storyDraft.host = hit.host || '127.0.0.1';
-                storyDraft.port = hit.port;
-                storyDraft.preset = resolveLlmPreset(data?.presets, hit.backend, hit.port, storyDraft.preset);
-                if (hit.backend === 'openai-compat' && hit.activeModel) storyDraft.model = hit.activeModel;
-                dirty.story = true;
-                reconcilePainterWithStoryBackend();
-                stepMsgs.story = { ok: true, text: hit.activeModel ? `Selected ${hit.label} (${hit.activeModel}). Click Save & Continue.` : `Selected ${hit.label}.` };
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-preset-llm]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const p = (data?.presets || LOCAL_LLM_PRESETS).find(x => x.id === btn.dataset.presetLlm);
-                if (!p || storyDraft.preset === p.id) return;
-                storyDraft.preset = p.id;
-                storyDraft.backend = p.backend;
-                storyDraft.host = p.host || '127.0.0.1';
-                storyDraft.port = p.port;
-                dirty.story = true;
-                reconcilePainterWithStoryBackend();
-                stepMsgs.story = null;
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-pick-tts]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const hit = data?.tts?.detected?.[Number(btn.dataset.pickTts)];
-                if (!hit) return;
-                voiceDraft.backend = 'openai-tts';
-                voiceDraft.endpoint = hit.endpoint;
-                voiceDraft.model = hit.model || 'kokoro';
-                voiceDraft.voices = hit.voices || [];
-                voiceDraft.defaultVoice = hit.voices?.[0] || hit.defaultVoice || 'af_heart';
-                dirty.voices = true;
-                stepMsgs.voices = { ok: true, text: `Selected ${hit.label}. Click Save & Enable Read Aloud.` };
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-tts-backend]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                stopVoicePreview();
-                voiceDraft.backend = btn.dataset.ttsBackend;
-                dirty.voices = true;
-                stepMsgs.voices = null;
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-voice-tab]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                voiceInstallTab = btn.dataset.voiceTab;
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-pick-paint]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const hit = data?.painter?.detected?.[Number(btn.dataset.pickPaint)];
-                if (!hit) return;
-                paintDraft.provider = hit.provider;
-                paintDraft.endpoint = hit.endpoint;
-                paintDraft.preset = hit.provider === 'openai-images'
-                    ? 'openai-images'
-                    : (isSameLoopbackEndpoint(hit.endpoint, storyDraft.host, storyDraft.port, 7860) ? 'koboldcpp-sd' : 'forge');
-                paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
-                paintDraft.models = hit.models || [];
-                dirty.painting = true;
-                stepMsgs.painting = { ok: true, text: `Selected ${hit.label}. Click Save & Enable Painting.` };
-                render();
-            });
-        });
-        rootEl.querySelectorAll('[data-paint-preset]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                syncInputs();
-                const preset = btn.dataset.paintPreset;
-                paintDraft.preset = preset;
-                if (preset === 'mflux' || preset === 'none') {
-                    paintDraft.provider = preset;
-                } else if (preset === 'koboldcpp-sd') {
-                    paintDraft.provider = 'sd-webui';
-                    const kPort = storyDraft.backend === 'koboldcpp' ? (storyDraft.port || 5011) : 5011;
-                    paintDraft.endpoint = `http://${formatHostForUrl(storyDraft.host || '127.0.0.1')}:${kPort}`;
-                } else if (preset === 'openai-images') {
-                    paintDraft.provider = 'openai-images';
-                    paintDraft.endpoint = 'http://127.0.0.1:8080';
-                } else {
-                    paintDraft.provider = 'sd-webui';
-                    paintDraft.endpoint = 'http://127.0.0.1:7860';
-                }
-                paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
-                dirty.painting = true;
-                stepMsgs.painting = null;
-                render();
-            });
-        });
-
-        const startDownload = async (payload, errLabel) => {
+        onAll('[data-step-nav]', (btn) => { if (!busyAction || busyAction === 'preview-voice') { syncInputs(); setStep(btn.dataset.stepNav); } });
+        onAll('[data-pick-llm]', (btn) => {
             syncInputs();
-            stepMsgs.story = null;
-            try {
-                download = (await api.startDownload(payload)).download;
-                pollDownload();
-            } catch (err) {
-                if (err?.code === 'account-changed') return;
-                stepMsgs.story = { ok: false, text: err?.message || `Could not start ${errLabel} download.` };
-            }
-            render();
-        };
-        rootEl.querySelector('[data-dl-kcpp]')?.addEventListener('click', () => startDownload({ target: 'koboldcpp' }, 'KoboldCpp'));
-        rootEl.querySelectorAll('[data-dl-model]').forEach(btn => {
-            btn.addEventListener('click', () => startDownload({ target: 'model', modelId: btn.dataset.dlModel }, 'model'));
-        });
-
-        const runAction = async (act, stepId, fallbackErr, fn) => {
-            busyAction = act;
-            stepMsgs[stepId] = null;
-            render();
-            try { await fn(); }
-            catch (err) {
-                if (err?.code === 'account-changed' || err?.name === 'AbortError' || destroyed) return;
-                const errMsg = { ok: false, text: err?.message || fallbackErr };
-                if (err?.status === 409) {
-                    const synced = await refreshStatus({ silent: true, reset: stepId, skipRender: true }).then(() => true).catch(() => false);
-                    if (synced) {
-                        if (stepId === 'story') { dirty.story = false; dirty.api = false; dirty.playerName = false; dirty.modelsDir = false; }
-                        else if (Object.hasOwn(dirty, stepId)) dirty[stepId] = false;
-                    }
-                }
-                stepMsgs[stepId] = errMsg;
-            } finally {
-                if (!destroyed && busyAction === act) busyAction = '';
-                render();
-            }
-        };
-        // Non-destructive inline probe / scan: updates only the clicked button and `[data-setup-msg]`
-        // so checking a connection never wipes the wizard DOM or flashes the screen.
-        const runInlineProbe = async ({ act, stepId, busyLabel, pendingText, fallbackErr, fn }) => {
-            busyAction = act;
-            setActionButtonBusy(act, busyLabel, true);
-            patchStepMsg(stepId, { pending: true, text: pendingText });
-            let needsRender = false;
-            try {
-                needsRender = Boolean(await fn());
-            } catch (err) {
-                if (err?.code === 'account-changed' || err?.name === 'AbortError' || destroyed) return;
-                patchStepMsg(stepId, { ok: false, text: err?.message || fallbackErr });
-            } finally {
-                if (!destroyed && busyAction === act) busyAction = '';
-                if (!destroyed) {
-                    if (needsRender || !rootEl.querySelector?.('[data-setup-msg]')) render();
-                    else setActionButtonBusy(act, '', false);
-                }
-            }
-        };
-        const saveAddonStep = ({ act, payload, chosen, skipKey, nextStep, label, getReady, getNotReadyMsg, keepNone }) =>
-            runAction(act, skipKey, `Could not save ${label} settings.`, async () => {
-                const r = await api.applyAddon(payload);
-                if (chosen === 'none') skipped.add(skipKey); else skipped.delete(skipKey);
-                if (skipKey === 'voices') dirty.voices = false;
-                if (skipKey === 'painting') dirty.painting = false;
-                await refreshStatus({ silent: true, reset: skipKey, skipRender: true });
-                if (chosen === 'none') {
-                    keepNone();
-                    stepMsgs[skipKey] = null;
-                    setStep(nextStep);
-                } else if (getReady(r)) {
-                    stepMsgs[skipKey] = null;
-                    setStep(nextStep);
-                } else {
-                    stepMsgs[skipKey] = getNotReadyMsg(r);
-                }
+            const hit = data?.detected?.[Number(btn.dataset.pickLlm)];
+            if (!hit) return;
+            Object.assign(storyDraft, {
+                backend: hit.backend, host: hit.host || '127.0.0.1', port: hit.port,
+                preset: resolveLlmPreset(data?.presets, hit.backend, hit.port, storyDraft.preset),
+                ...(hit.backend === 'openai-compat' && hit.activeModel ? { model: hit.activeModel } : {}),
             });
+            dirty.story = true;
+            reconcilePainterWithStoryBackend();
+            stepMsgs.story = { ok: true, text: hit.activeModel ? `Selected ${hit.label} (${hit.activeModel}). Click Save & Continue.` : `Selected ${hit.label}.` };
+            render();
+        });
+        onAll('[data-preset-llm]', (btn) => {
+            syncInputs();
+            const p = (data?.presets || LOCAL_LLM_PRESETS).find(x => x.id === btn.dataset.presetLlm);
+            if (!p || storyDraft.preset === p.id) return;
+            Object.assign(storyDraft, { preset: p.id, backend: p.backend, host: p.host || '127.0.0.1', port: p.port });
+            dirty.story = true;
+            reconcilePainterWithStoryBackend();
+            stepMsgs.story = null;
+            render();
+        });
+        onAll('[data-pick-tts]', (btn) => {
+            syncInputs();
+            const hit = data?.tts?.detected?.[Number(btn.dataset.pickTts)];
+            if (!hit) return;
+            Object.assign(voiceDraft, {
+                backend: 'openai-tts', endpoint: hit.endpoint, model: hit.model || 'kokoro',
+                voices: hit.voices || [], defaultVoice: hit.voices?.[0] || hit.defaultVoice || 'af_heart',
+            });
+            dirty.voices = true;
+            stepMsgs.voices = { ok: true, text: `Selected ${hit.label}. Click Save & Enable Read Aloud.` };
+            render();
+        });
+        onAll('[data-tts-backend]', (btn) => {
+            syncInputs();
+            voicePreview.stop();
+            voiceDraft.backend = btn.dataset.ttsBackend;
+            dirty.voices = true;
+            stepMsgs.voices = null;
+            render();
+        });
+        onAll('[data-voice-tab]', (btn) => { syncInputs(); voiceInstallTab = btn.dataset.voiceTab; render(); });
+        onAll('[data-pick-paint]', (btn) => {
+            syncInputs();
+            const hit = data?.painter?.detected?.[Number(btn.dataset.pickPaint)];
+            if (!hit) return;
+            Object.assign(paintDraft, {
+                provider: hit.provider, endpoint: hit.endpoint, preset: resolvePaintPreset(hit.provider, hit.endpoint),
+                unloadLlm: computeDefaultUnload(hit.provider, hit.endpoint), models: hit.models || [],
+            });
+            dirty.painting = true;
+            stepMsgs.painting = { ok: true, text: `Selected ${hit.label}. Click Save & Enable Painting.` };
+            render();
+        });
+        onAll('[data-paint-preset]', (btn) => {
+            syncInputs();
+            const preset = btn.dataset.paintPreset;
+            paintDraft.preset = preset;
+            if (preset === 'mflux' || preset === 'none') {
+                paintDraft.provider = preset;
+            } else if (preset === 'koboldcpp-sd') {
+                paintDraft.provider = 'sd-webui';
+                const kPort = storyDraft.backend === 'koboldcpp' ? (storyDraft.port || 5011) : 5011;
+                paintDraft.endpoint = `http://${formatHostForUrl(storyDraft.host || '127.0.0.1')}:${kPort}`;
+            } else {
+                paintDraft.provider = preset === 'openai-images' ? 'openai-images' : 'sd-webui';
+                paintDraft.endpoint = preset === 'openai-images' ? 'http://127.0.0.1:8080' : 'http://127.0.0.1:7860';
+            }
+            paintDraft.unloadLlm = computeDefaultUnload(paintDraft.provider, paintDraft.endpoint);
+            dirty.painting = true;
+            stepMsgs.painting = null;
+            render();
+        });
+        on('[data-dl-kcpp]', 'click', () => startDownload({ target: 'koboldcpp' }, 'KoboldCpp'));
+        onAll('[data-dl-model]', (btn) => startDownload({ target: 'model', modelId: btn.dataset.dlModel }, 'model'));
 
-        rootEl.querySelectorAll('[data-act]').forEach(btn => {
+        // Keep per-button querySelectorAll('[data-act]') listeners (makeFakeRoot compatibility).
+        rootEl.querySelectorAll('[data-act]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const act = btn.dataset.act;
-                if (busyAction && !(act === 'preview-voice' && previewingVoice)) return;
+                if (busyAction && !(act === 'preview-voice' && voicePreview.isPlaying)) return;
                 syncInputs();
-                if (act === 'rescan') {
-                    if (!data) return refreshStatus();
-                    const activeStep = step;
-                    return runInlineProbe({
-                        act,
-                        stepId: activeStep,
-                        busyLabel: 'Scanning…',
-                        pendingText: 'Scanning this computer for local AI, speech, and image apps…',
-                        fallbackErr: 'Could not rescan local AI apps.',
-                        fn: async () => {
-                            await refreshStatus({ silent: true, skipRender: true });
-                            stepMsgs[activeStep] = summarizeRescan(activeStep);
-                            return true;
-                        },
-                    });
-                }
-                if (act === 'back') return setStep(btn.dataset.prev || 'story');
-                if (act === 'next-story') return setStep('voices');
-                if (act === 'skip-voices') { skipped.add('voices'); return setStep('painting'); }
-                if (act === 'skip-paint') { skipped.add('painting'); return setStep('remote'); }
-                if (act === 'skip-remote') { skipped.add('remote'); return setStep('done'); }
-                if (act === 'finish-remote') { skipped.delete('remote'); return setStep('done'); }
-
-                if (act === 'start-engine') {
-                    if (typeof api.startEngine !== 'function') return;
-                    const activeStep = step;
-                    await runInlineProbe({
-                        act,
-                        stepId: activeStep,
-                        busyLabel: 'Starting…',
-                        pendingText: 'Starting KoboldCpp and loading your story model (usually 15–60s on first launch)…',
-                        fallbackErr: 'Could not start KoboldCpp.',
-                        fn: async () => {
-                            const r = await api.startEngine();
-                            engineLaunch = r?.engineLaunch || null;
-                            if (r?.alreadyRunning) {
-                                await refreshStatus({ silent: true, skipRender: true });
-                                stepMsgs[activeStep] = { ok: true, text: 'Story AI is already running and connected!' };
-                                return true;
-                            }
-                            if (engineLaunch?.state === 'starting') pollEngineLaunch();
-                            stepMsgs[activeStep] = null;
-                            return true;
-                        },
-                    });
-                } else if (act === 'probe-api') {
-                    await runInlineProbe({
-                        act,
-                        stepId: 'story',
-                        busyLabel: 'Testing…',
-                        pendingText: `Testing connection to ${apiDraft.baseUrl || apiDraft.provider}…`,
-                        fallbackErr: 'Remote API test failed.',
-                        fn: async () => {
-                            apiDraft.suggestedPrivateHost = '';
-                            try {
-                                const r = await api.probeApi({
-                                    provider: apiDraft.provider,
-                                    protocol: apiDraft.protocol,
-                                    baseUrl: apiDraft.baseUrl,
-                                    apiKey: apiDraft.apiKey,
-                                    clearApiKey: apiDraft.clearApiKey,
-                                    model: apiDraft.model,
-                                    maxContext: apiDraft.maxContext,
-                                });
-                                if (Array.isArray(r?.models) && r.models.length) {
-                                    apiDraft.discoveredModels = r.models;
-                                    if (!apiDraft.model) apiDraft.model = r.models[0].id;
-                                }
-                                if (r?.suggestedHostPort) apiDraft.suggestedPrivateHost = r.suggestedHostPort;
-                                stepMsgs.story = r?.ok
-                                    ? { ok: true, text: `Connected to ${apiDraft.provider}${r.models?.length ? ` (${r.models.length} models loaded)` : ''}.` }
-                                    : { ok: false, text: r?.error || 'Could not reach Remote API endpoint.' };
-                                return true;
-                            } catch (err) {
-                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
-                                stepMsgs.story = { ok: false, text: err?.message || 'Remote API test failed.' };
-                                return true;
-                            }
-                        },
-                    });
-                } else if (act === 'probe-story') {
-                    await runInlineProbe({
-                        act,
-                        stepId: 'story',
-                        busyLabel: 'Testing…',
-                        pendingText: `Checking connection to ${storyDraft.host || '127.0.0.1'}:${storyDraft.port || 5011}…`,
-                        fallbackErr: 'Connection test failed.',
-                        fn: async () => {
-                            const r = await api.probeLlm({
-                                backend: storyDraft.backend, host: storyDraft.host, port: storyDraft.port,
-                                ...(storyDraft.backend === 'koboldcpp' && dirty.modelsDir && storyDraft.modelsDir ? { modelsDir: storyDraft.modelsDir } : {}),
-                            });
-                            const at = formatCheckedAt();
-                            const stamp = at ? ` (checked ${at})` : '';
-                            patchStepMsg('story', r?.ok
-                                ? { ok: true, text: r.activeModel ? `Connected — ${r.activeModel}${stamp}` : `Connected — server is reachable.${stamp}` }
-                                : { ok: false, text: `${r?.error || 'Could not reach a local AI server on that address.'}${stamp}` });
-                            return false;
-                        },
-                    });
-                } else if (act === 'save-story') {
-                    await runAction(act, 'story', 'Could not save Story AI settings.', async () => {
-                        apiDraft.suggestedPrivateHost = '';
-                        if (apiDraft.mode === 'api') {
-                            await applyApiDraft({ disableLocal: true });
-                            dirty.story = false;
-                            dirty.api = false;
-                            dirty.playerName = false;
-                            await refreshStatus({ silent: true, reset: 'story', skipRender: true });
-                            stepMsgs.story = null;
-                            setStep('voices');
-                            return;
-                        }
-
-                        const sendModelsDir = storyDraft.backend === 'koboldcpp'
-                            && dirty.modelsDir
-                            && storyDraft.modelsDir
-                            && storyDraft.modelsDir !== data?.current?.modelsDir;
-                        await api.applyLlm({
-                            backend: storyDraft.backend, host: storyDraft.host, port: storyDraft.port,
-                            model: storyDraft.backend === 'openai-compat' ? storyDraft.model : '',
-                            ...(sendModelsDir ? { modelsDir: storyDraft.modelsDir } : {}),
-                            ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
-                        });
-                        if (apiDraft.mode === 'hybrid') {
-                            await applyApiDraft({ disableLocal: false });
-                        } else if (data?.api?.enabled) {
-                            await api.applyApi({ enabled: false, clearApiKey: false });
-                            apiDraft.apiKey = '';
-                            apiDraft.clearApiKey = false;
-                        }
-                        dirty.story = false;
-                        dirty.api = false;
-                        dirty.playerName = false;
-                        dirty.modelsDir = false;
-                        await refreshStatus({ silent: true, reset: 'story', skipRender: true });
-                        reconcilePainterWithStoryBackend();
-                        // If KoboldCpp and a .gguf model are installed locally but not running yet,
-                        // start KoboldCpp silently in the background so it warms up during Steps 2-4.
-                        if (typeof api.startEngine === 'function'
-                            && storyDraft.backend === 'koboldcpp'
-                            && !data?.current?.connected
-                            && data?.localFiles?.kcppBinaryFound
-                            && (data?.localFiles?.ggufCount || 0) > 0
-                            && download?.state !== 'running'
-                            && engineLaunch?.state !== 'starting') {
-                            try {
-                                const started = await api.startEngine();
-                                engineLaunch = started?.engineLaunch || null;
-                                if (engineLaunch?.state === 'starting') pollEngineLaunch();
-                            } catch { /* non-fatal; user can still start manually or via Desktop icon */ }
-                        }
-                        stepMsgs.story = null;
-                        setStep('voices');
-                    });
-                } else if (act === 'preview-voice') {
-                    if (previewingVoice) {
-                        stopVoicePreview();
-                        patchStepMsg('voices', null);
-                        render();
-                        return;
-                    }
-                    const seq = ++previewSeq;
-                    const requestedVoice = voiceDraft.defaultVoice;
-                    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-                    previewAbortCtl = ctl;
-                    await runInlineProbe({
-                        act,
-                        stepId: 'voices',
-                        busyLabel: 'Loading…',
-                        pendingText: `Loading voice sample for ${describeVoiceOption(requestedVoice).label}…`,
-                        fallbackErr: 'Could not play a voice sample yet.',
-                        fn: async () => {
-                            if (typeof api.previewVoice !== 'function') {
-                                patchStepMsg('voices', friendlyVoiceNotice({ saved: false, checkedAt: formatCheckedAt() }));
-                                return false;
-                            }
-                            const res = await api.previewVoice({
-                                endpoint: voiceDraft.endpoint,
-                                model: voiceDraft.model,
-                                voice: requestedVoice,
-                            }, ctl?.signal);
-                            if (destroyed || seq !== previewSeq) return false;
-                            if (!res?.ok) {
-                                const errJson = await res?.json?.().catch(() => null);
-                                const errText = String(errJson?.error || '').trim();
-                                const at = formatCheckedAt();
-                                if (res?.status === 400 || res?.status === 403 || res?.status === 429 || /API key|could not preview|valid audio|size limit/i.test(errText)) {
-                                    patchStepMsg('voices', { ok: false, text: errText || 'Could not preview that voice.' });
-                                } else {
-                                    patchStepMsg('voices', friendlyVoiceNotice({ saved: false, checkedAt: at }));
-                                }
-                                return false;
-                            }
-                            const blob = await res.blob();
-                            if (destroyed || seq !== previewSeq) return false;
-                            if (typeof globalThis.Audio === 'function' && typeof globalThis.URL?.createObjectURL === 'function') {
-                                const nextUrl = globalThis.URL.createObjectURL(blob);
-                                const audio = new globalThis.Audio(nextUrl);
-                                previewUrl = nextUrl;
-                                previewAudio = audio;
-                                previewingVoice = true;
-                                const done = () => { if (previewAudio === audio) { stopVoicePreview(); render(); } };
-                                audio.addEventListener?.('ended', done);
-                                audio.addEventListener?.('error', done);
-                                try {
-                                    await audio.play();
-                                } catch {
-                                    stopVoicePreview();
-                                    patchStepMsg('voices', { ok: false, tone: 'warn', text: 'Browser blocked audio playback — click Hear sample again to play.' });
-                                    return false;
-                                }
-                                if (destroyed || seq !== previewSeq) { stopVoicePreview(); return false; }
-                            }
-                            stepMsgs.voices = { ok: true, text: `Playing sample for ${describeVoiceOption(requestedVoice).label}.` };
-                            return true;
-                        },
-                    });
-                } else if (act === 'probe-voices') {
-                    await runInlineProbe({
-                        act,
-                        stepId: 'voices',
-                        busyLabel: 'Checking…',
-                        pendingText: `Checking local speech app at ${voiceDraft.endpoint || 'http://127.0.0.1:8880'}…`,
-                        fallbackErr: 'Speech server check failed.',
-                        fn: async () => {
-                            const r = await api.probeAddon({
-                                kind: 'tts', backend: 'openai-tts', endpoint: voiceDraft.endpoint,
-                                model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice,
-                            });
-                            const at = formatCheckedAt();
-                            const stamp = at ? ` (checked ${at})` : '';
-                            if (r?.ok) {
-                                if (Array.isArray(r.voices) && r.voices.length) {
-                                    voiceDraft.voices = r.voices;
-                                    if (!voiceDraft.defaultVoice) voiceDraft.defaultVoice = r.voices[0];
-                                }
-                                stepMsgs.voices = { ok: true, text: r.voices?.length ? `Connected — ${r.voices.length} voices ready! Try Hear sample above.${stamp}` : `Connected to ${r.endpoint}.${stamp}` };
-                                return true;
-                            }
-                            patchStepMsg('voices', /API key/i.test(r?.error || '')
-                                ? { ok: false, text: `${r.error}${stamp}` }
-                                : friendlyVoiceNotice({ saved: false, checkedAt: at }));
-                            return false;
-                        },
-                    });
-                } else if (act === 'save-voices') {
-                    const chosen = voiceDraft.backend;
-                    const apple = isAppleSilicon(data?.hardware);
-                    await saveAddonStep({
-                        act, chosen, skipKey: 'voices', nextStep: 'painting', label: 'Read Aloud',
-                        payload: {
-                            kind: 'tts',
-                            backend: chosen,
-                            ...(chosen === 'openai-tts' ? { endpoint: voiceDraft.endpoint, model: voiceDraft.model, defaultVoice: voiceDraft.defaultVoice } : {}),
-                            ...(chosen !== 'none' && apple ? { appleModels: Boolean(voiceDraft.appleModels) } : {}),
-                        },
-                        getReady: (r) => (r?.probe ? Boolean(r.probe.ok) : (r?.tts?.ready ?? Boolean(data?.optional?.ttsReady))),
-                        getNotReadyMsg: () => friendlyVoiceNotice({ saved: true }),
-                        keepNone: () => { voiceDraft.backend = 'none'; },
-                    });
-                } else if (act === 'probe-paint') {
-                    await runInlineProbe({
-                        act,
-                        stepId: 'painting',
-                        busyLabel: 'Checking…',
-                        pendingText: `Checking local image app at ${paintDraft.endpoint || 'http://127.0.0.1:7860'}…`,
-                        fallbackErr: 'Image server check failed.',
-                        fn: async () => {
-                            const r = await api.probeAddon({ kind: 'painter', provider: paintDraft.provider, endpoint: paintDraft.endpoint });
-                            const at = formatCheckedAt();
-                            const stamp = at ? ` (checked ${at})` : '';
-                            if (r?.ok) {
-                                paintDraft.models = r.models || [];
-                                stepMsgs.painting = { ok: true, text: r.models?.length ? `Connected — ${r.models.length} image model(s) ready! Click Save & Enable Painting.${stamp}` : `Connected to ${r.endpoint}.${stamp}` };
-                                return true;
-                            }
-                            patchStepMsg('painting', /API key/i.test(r?.error || '')
-                                ? { ok: false, text: `${r.error}${stamp}` }
-                                : friendlyPaintNotice({ saved: false, checkedAt: at }));
-                            return false;
-                        },
-                    });
-                } else if (act === 'save-paint') {
-                    const chosen = paintDraft.provider;
-                    const effectiveUnload = storyDraft.backend === 'koboldcpp' ? paintDraft.unloadLlm : false;
-                    await saveAddonStep({
-                        act, chosen, skipKey: 'painting', nextStep: 'remote', label: 'Scene Painting',
-                        payload: { kind: 'painter', provider: chosen, ...(chosen === 'sd-webui' || chosen === 'openai-images' ? { endpoint: paintDraft.endpoint, remoteModel: paintDraft.remoteModel, unloadLlm: effectiveUnload } : {}) },
-                        getReady: (r) => (r?.probe ? Boolean(r.probe.ok) : (r?.painter?.ready ?? Boolean(data?.optional?.painterReady))),
-                        getNotReadyMsg: () => friendlyPaintNotice({ saved: true }),
-                        keepNone: () => { paintDraft.provider = 'none'; paintDraft.preset = 'none'; },
-                    });
-                }
+                await ACTIONS[act]?.(btn);
             });
         });
     }
@@ -1482,9 +1223,9 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             destroyed = true;
             apiDraft.apiKey = '';
             apiDraft.clearApiKey = false;
-            stopVoicePreview();
-            stopDownloadPoll();
-            stopEnginePoll();
+            voicePreview.stop();
+            downloadPoller.stop();
+            enginePoller.stop();
             stopAccountWatch();
             globalThis.document?.removeEventListener?.('visibilitychange', checkForeground);
             globalThis.window?.removeEventListener?.('pageshow', onPageShow);

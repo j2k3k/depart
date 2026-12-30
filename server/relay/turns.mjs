@@ -40,6 +40,11 @@ function validId(id) {
     return typeof id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(id);
 }
 
+function terminalStateFor(job, fallback = 'error') {
+    if (!job.stopping) return fallback;
+    return job.stopping === 'error' ? 'error' : 'aborted';
+}
+
 function publicJob(job) {
     return {
         id: job.id,
@@ -92,13 +97,17 @@ export function createTurnRelay({
     }
 
     function sendTextError(response, status, message, code = '') {
-        if (!response || response.headersSent) return;
+        if (!response || response.headersSent) return null;
         if (code) {
             response.status(status).set('Cache-Control', 'no-store').json({ error: String(message || ''), code });
-            return;
+            return null;
         }
         response.status(status).type('text/plain; charset=utf-8').send(String(message || ''));
+        return null;
     }
+
+    const sendRouteChanged = (response) => sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+    const sendStatus = (response, status) => { response.sendStatus(status); return null; };
 
     function sendQueued(job, response) {
         if (!response || response.headersSent) return;
@@ -123,29 +132,24 @@ export function createTurnRelay({
             if (a[1].delivered !== b[1].delivered) return a[1].delivered ? -1 : 1;
             return a[1].createdAt - b[1].createdAt;
         };
+        const evictExcess = (entries, limit) => {
+            if (entries.length <= limit) return;
+            const candidates = entries.filter(([, j]) => !isLiveJobState(j.state)).sort(rankEviction);
+            let excess = entries.length - limit;
+            for (const [key, job] of candidates) {
+                if (excess <= 0) break;
+                evictJob(key, job);
+                excess--;
+            }
+        };
         const byUser = new Map();
         for (const entry of jobs.entries()) {
             const list = byUser.get(entry[1].user) || [];
             list.push(entry);
             byUser.set(entry[1].user, list);
         }
-        for (const list of byUser.values()) {
-            if (list.length <= TENANT_LIMITS.jobsPerUser) continue;
-            const candidates = list.filter(([, j]) => !isLiveJobState(j.state)).sort(rankEviction);
-            let excess = list.length - TENANT_LIMITS.jobsPerUser;
-            for (const [key, job] of candidates) {
-                if (excess <= 0) break;
-                evictJob(key, job);
-                excess--;
-            }
-        }
-        if (jobs.size > TENANT_LIMITS.jobsGlobal) {
-            const candidates = [...jobs.entries()].filter(([, j]) => !isLiveJobState(j.state)).sort(rankEviction);
-            for (const [key, job] of candidates) {
-                if (jobs.size <= TENANT_LIMITS.jobsGlobal) break;
-                evictJob(key, job);
-            }
-        }
+        for (const list of byUser.values()) evictExcess(list, TENANT_LIMITS.jobsPerUser);
+        evictExcess([...jobs.entries()], TENANT_LIMITS.jobsGlobal);
     }
 
     function cancelAudio(job) {
@@ -246,7 +250,7 @@ export function createTurnRelay({
         if (job.stopPromise) return job.stopPromise;
         if (!isLiveJobState(job.state)) return Promise.resolve();
         job.stopping = why;
-        const terminalState = why === 'error' ? 'error' : 'aborted';
+        const terminalState = terminalStateFor(job, 'aborted');
         job.stopPromise = (async () => {
             if (job.upstreamStarted) await abortModel(job);
             job.controller.abort();
@@ -295,7 +299,7 @@ export function createTurnRelay({
         router.post('/predict', (request, response) => start(request, response, true));
         router.post('/start', (request, response) => start(request, response, false));
 
-        async function start(request, response, predicting) {
+        function resolveTurnRequest(request, response, predicting) {
             const rawBody = predicting ? request.body?.data : request.body;
             const fields = predicting ? request.body : request.query;
             const key = predicting ? fields?.key : request.headers['x-depart-prediction'];
@@ -307,8 +311,7 @@ export function createTurnRelay({
             }
             delete body.api_server;
             delete body.genkey;
-            const tenant = tenantContext(request);
-            const role = tenant.role;
+            const { role } = tenantContext(request);
             const user = userKey(request);
             const avatar = String(fields.avatar || '');
             const chat = String(fields.chat || '');
@@ -316,10 +319,10 @@ export function createTurnRelay({
             const chatLength = Number(fields.len) || 0;
             const type = String(fields.type || '');
             const mode = predicting ? fields.audio : request.headers['x-depart-read'];
-            const optedIn = audioAhead && type === 'normal' && ['full', 'dialogue', 'narrator'].includes(mode);
+            const optedIn = Boolean(audioAhead && type === 'normal' && ['full', 'dialogue', 'narrator'].includes(mode));
             const held = memory?.get(user, chat, avatar || undefined);
-            if (request.headers['x-depart-try'] === '1' && !held) return response.sendStatus(409);
-            if ((body.depart_try_id || held?.isolated) && body.depart_try_id !== held?.id) return response.sendStatus(409);
+            if (request.headers['x-depart-try'] === '1' && !held) return sendStatus(response, 409);
+            if ((body.depart_try_id || held?.isolated) && body.depart_try_id !== held?.id) return sendStatus(response, 409);
             if (held) {
                 memory?.touch?.(held);
                 body.depart_try_id = held.id;
@@ -329,17 +332,15 @@ export function createTurnRelay({
                 : (engine
                     ? { ok: true, mode: 'local', isRemote: false, engine, model: '', routeEpoch: 0 }
                     : { ok: false, status: 503, code: 'no_engine', error: 'Story engine unavailable.' });
-            if (!route.ok) {
-                return sendTextError(response, route.status || 503, route.error, route.code || '');
-            }
-            if (predicting && route.isRemote) return response.sendStatus(409);
+            if (!route.ok) return sendTextError(response, route.status || 503, route.error, route.code || '');
+            if (predicting && route.isRemote) return sendStatus(response, 409);
 
             let tokenResolved = false;
             if (typeof body.depart_prompt_token === 'string' && body.depart_prompt_token) {
                 const hit = cache.get(body.depart_prompt_token, { user, avatar, chat, tryId: held?.id || '' });
                 if (!hit) return sendTextError(response, 410, 'Prompt expired', 'prompt_expired');
                 if (llm && ((hit.routeEpoch && hit.routeEpoch !== route.routeEpoch) || hit.routeMode !== route.mode)) {
-                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+                    return sendRouteChanged(response);
                 }
                 if (hit.routeMode === 'api' && Array.isArray(hit.messages)) {
                     body.messages = hit.messages;
@@ -355,177 +356,166 @@ export function createTurnRelay({
                 tokenResolved = true;
             }
             if (route.isRemote) {
-                if (!tokenResolved && body.api_type !== 'remote-api') {
-                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
-                }
-                if (!tokenResolved && !Array.isArray(body.messages) && !body.prompt) {
-                    return sendTextError(response, 400, 'Missing prompt messages for remote turn.');
-                }
                 if (!tokenResolved) {
+                    if (body.api_type !== 'remote-api') return sendRouteChanged(response);
+                    if (!Array.isArray(body.messages) && !body.prompt) {
+                        return sendTextError(response, 400, 'Missing prompt messages for remote turn.');
+                    }
                     const maxAllowed = role === 'admin' ? 8192 : 4096;
                     const requestedMax = Number(body.max_tokens || body.max_new_tokens || 2048) || 2048;
                     body.max_tokens = Math.max(16, Math.min(maxAllowed, requestedMax));
-                    const rawSize = JSON.stringify(body.messages || body.prompt || '').length;
-                    if (rawSize > 2 * 1024 * 1024) {
+                    if (JSON.stringify(body.messages || body.prompt || '').length > 2 * 1024 * 1024) {
                         return sendTextError(response, 413, 'Prompt payload is too large for remote turn.');
                     }
                 }
                 body.api_type = 'remote-api';
                 body.model = route.model;
             } else if (body.api_type === 'remote-api') {
-                return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
+                return sendRouteChanged(response);
             }
             const scope = scopeKey(user, avatar, chat);
-            const hash = createHash('sha256').update(JSON.stringify({ ...body, depart_user: user, depart_avatar: avatar, depart_chat: chat })).digest('hex');
+            const hash = createHash('sha256')
+                .update(JSON.stringify({ ...body, depart_user: user, depart_avatar: avatar, depart_chat: chat }))
+                .digest('hex');
+            return {
+                predicting, id, key, after: fields.after, body, role, user, avatar, chat,
+                device, chatLength, type, mode, optedIn, held, route, scope, hash,
+            };
+        }
 
-            let releaseGate = null;
-            if (!predicting) {
-                const prev = startGates.get(user);
-                let done;
-                const gate = new Promise(resolve => { done = resolve; });
-                startGates.set(user, gate);
-                releaseGate = () => {
-                    if (startGates.get(user) === gate) startGates.delete(user);
-                    done();
-                };
-                if (prev) await prev;
+        function prepareJobLaunch(req, response, now) {
+            if (req.held && memory.get(req.user, req.chat, req.avatar || undefined) !== req.held) return sendStatus(response, 409);
+            if (llm && req.route.routeEpoch !== llm.routeEpoch) return sendRouteChanged(response);
+            const controller = new AbortController();
+            const jobGenkey = (!req.predicting && !req.held && req.id) ? `dep_${req.id}` : '';
+            const args = {
+                body: req.body,
+                ctx: { user: req.user, role: req.role, avatar: req.avatar, chat: req.chat, tryId: req.held?.id || '' },
+                idleKey: req.predicting ? req.key : '',
+                genkey: jobGenkey,
+                signal: controller.signal,
+            };
+            let resolveEnded = () => {};
+            const ended = new Promise(resolve => { resolveEnded = resolve; });
+            const job = {
+                id: req.predicting ? null : req.id,
+                genkey: jobGenkey,
+                predicting: req.predicting,
+                audio: req.optedIn ? {
+                    mode: req.mode, id: req.predicting ? null : req.id,
+                    user: req.user, avatar: req.avatar, chat: req.chat,
+                    tryId: req.held?.id || '', abort: new AbortController(),
+                } : null,
+                user: req.user, avatar: req.avatar, chat: req.chat, scope: req.scope, hash: req.hash,
+                privateTry: !!req.held, type: req.type, chatLength: req.chatLength, device: req.device,
+                createdAt: now, endedAt: 0, state: 'running', status: 0, errorText: '', errorCode: '',
+                targetEngine: req.route.engine, isRemote: req.route.isRemote,
+                chunks: [], bytes: 0, delivered: false, stopping: '', upstreamStarted: false,
+                listeners: new Set(), controller, ended, resolveEnded,
+            };
+            return { job, args };
+        }
+
+        function handlePredict(req, response) {
+            const now = Date.now();
+            const prior = jobs.get(jobKey(req.user, req.after));
+            if (!prior || !req.device || !req.avatar || !req.chat || !req.chatLength || req.type !== 'normal'
+                || prior.scope !== req.scope || prior.device !== req.device || prior.privateTry !== !!req.held
+                || prior.state !== 'done' || !prior.delivered || prior.offered
+                || now - prior.endedAt > PREDICTION_MS || !req.body.prompt
+                || startGates.size > 0 || prediction || cancelling || !canPredict()
+                || [...jobs.values()].some(j => isLiveJobState(j.state) || (j.scope === req.scope && j.createdAt > prior.createdAt))) {
+                return sendStatus(response, 409);
             }
+            prior.offered = true;
+            const built = prepareJobLaunch(req, response, now);
+            if (!built) return null;
+            const { job, args } = built;
+            prediction = job;
+            job.key = req.key;
+            job.after = req.after;
+            job.workTimer = setTimeout(() => {
+                if (prediction === job && job.state === 'running') cancelPrediction();
+            }, job.audio ? AUDIO_IDLE_WORK_MS : IDLE_WORK_MS);
+            job.workTimer.unref?.();
+            job.expiry = setTimeout(() => { if (prediction === job) cancelPrediction(); }, PREDICTION_MS);
+            job.expiry.unref?.();
+            response.status(202).end();
+            return { job, args, response: null };
+        }
 
-            let launch = null;
+        async function handleStart(req, response) {
+            const prev = startGates.get(req.user);
+            let done;
+            const gate = new Promise(resolve => { done = resolve; });
+            startGates.set(req.user, gate);
+            const releaseGate = () => {
+                if (startGates.get(req.user) === gate) startGates.delete(req.user);
+                done();
+            };
             try {
+                if (prev) await prev;
                 const now = Date.now();
-                const known = !predicting && jobs.get(jobKey(user, id));
+                const known = jobs.get(jobKey(req.user, req.id));
                 if (known) {
-                    if (known.user !== user || known.scope !== scope) return sendTextError(response, 409, 'Turn id in use');
-                    if (known.state === 'queued') return sendQueued(known, response);
+                    if (known.user !== req.user || known.scope !== req.scope) return void sendTextError(response, 409, 'Turn id in use');
+                    if (known.state === 'queued') return void sendQueued(known, response);
                     if (known.state === 'error' && known.bytes === 0) {
-                        return sendTextError(response, known.status >= 400 ? known.status : 502, known.errorText, known.errorCode || '');
+                        return void sendTextError(response, known.status >= 400 ? known.status : 502, known.errorText, known.errorCode || '');
                     }
-                    return sendFrom(known, response, 0);
+                    return void sendFrom(known, response, 0);
                 }
 
-                if (predicting) {
-                    const prior = jobs.get(jobKey(user, fields.after));
-                    if (!prior || !device || !avatar || !chat || !chatLength || type !== 'normal'
-                        || prior.scope !== scope || prior.device !== device || prior.privateTry !== !!held
-                        || prior.state !== 'done' || !prior.delivered || prior.offered
-                        || now - prior.endedAt > PREDICTION_MS || !body.prompt
-                        || startGates.size > 0 || prediction || cancelling || !canPredict()
-                        || [...jobs.values()].some(j => isLiveJobState(j.state) || (j.scope === scope && j.createdAt > prior.createdAt))) {
-                        return response.sendStatus(409);
+                const slot = prediction;
+                if (slot && slot.key === req.key && slot.scope === req.scope && slot.device === req.device
+                    && slot.chatLength === req.chatLength && req.type === 'normal' && slot.hash === req.hash
+                    && now < slot.createdAt + PREDICTION_MS && slot.status === 200 && slot.upstreamStarted
+                    && !slot.stopping && (slot.state === 'running' || slot.state === 'done')) {
+                    clearTimeout(slot.expiry);
+                    clearTimeout(slot.workTimer);
+                    delete slot.workTimer;
+                    prediction = null;
+                    Object.assign(slot, { predicting: false, id: req.id, createdAt: now, endedAt: slot.endedAt ? now : 0 });
+                    if (slot.audio) {
+                        if (slot.audio.mode === req.mode) slot.audio.id = req.id;
+                        else cancelAudio(slot);
                     }
-                    prior.offered = true;
-                } else {
-                    const slot = prediction;
-                    if (slot && slot.key === key && slot.scope === scope && slot.device === device
-                        && slot.chatLength === chatLength && type === 'normal' && slot.hash === hash
-                        && now < slot.createdAt + PREDICTION_MS && slot.status === 200 && slot.upstreamStarted
-                        && !slot.stopping && (slot.state === 'running' || slot.state === 'done')) {
-                        clearTimeout(slot.expiry);
-                        clearTimeout(slot.workTimer);
-                        delete slot.workTimer;
-                        prediction = null;
-                        Object.assign(slot, { predicting: false, id, createdAt: now, endedAt: slot.endedAt ? now : 0 });
-                        if (slot.audio) {
-                            if (slot.audio.mode === mode) slot.audio.id = id;
-                            else cancelAudio(slot);
-                        }
-                        delete slot.key;
-                        delete slot.after;
-                        delete slot.expiry;
-                        jobs.set(jobKey(user, id), slot);
-                        prune();
-                        response.set('X-Depart-Prepared', '1');
-                        return sendFrom(slot, response, 0);
-                    }
-                    if (prediction || cancelling) await cancelPrediction();
-                    for (const job of jobs.values()) {
-                        if (job.scope !== scope || job.hash !== hash || job.delivered) continue;
-                        if (!isLiveJobState(job.state) && job.state !== 'done') continue;
-                        if (job.state === 'done' && job.bytes === 0) continue;
-                        if (now - job.createdAt > REPLAY_MS) continue;
-                        if (!job.privateTry) console.info(`[depart-relay] Sending turn ${job.id} again (it hadn't reached the phone)`);
-                        if (job.state === 'queued') return sendQueued(job, response);
-                        return sendFrom(job, response, 0);
-                    }
-
-                    for (const job of [...jobs.values()]) {
-                        if (job.user === user && (isLiveJobState(job.state) || job.stopPromise)) await stopJob(job, 'replaced');
-                    }
-                }
-                if (held && memory.get(user, chat, avatar || undefined) !== held) return response.sendStatus(409);
-                if (llm && route.routeEpoch !== llm.routeEpoch) {
-                    return sendTextError(response, 410, 'AI route changed — rebuilding turn.', 'prompt_expired');
-                }
-
-                const controller = new AbortController();
-                const jobGenkey = (!predicting && !held && id) ? `dep_${id}` : '';
-                const reqArgs = {
-                    body,
-                    ctx: { user, role, avatar, chat, tryId: held?.id || '' },
-                    idleKey: predicting ? key : '',
-                    genkey: jobGenkey,
-                    signal: controller.signal,
-                };
-
-                let resolveEnded = () => {};
-                const ended = new Promise(resolve => { resolveEnded = resolve; });
-                const job = {
-                    id: predicting ? null : id,
-                    genkey: jobGenkey,
-                    predicting,
-                    audio: optedIn ? {
-                        mode, id: predicting ? null : id, user, avatar, chat,
-                        tryId: held?.id || '', abort: new AbortController(),
-                    } : null,
-                    user,
-                    avatar,
-                    chat,
-                    scope,
-                    hash,
-                    privateTry: !!held,
-                    type,
-                    chatLength,
-                    device,
-                    createdAt: now,
-                    endedAt: 0,
-                    state: 'running',
-                    status: 0,
-                    errorText: '',
-                    errorCode: '',
-                    targetEngine: route.engine,
-                    isRemote: route.isRemote,
-                    chunks: [],
-                    bytes: 0,
-                    delivered: false,
-                    stopping: '',
-                    upstreamStarted: false,
-                    listeners: new Set(),
-                    controller,
-                    ended,
-                    resolveEnded,
-                };
-                if (predicting) {
-                    prediction = job;
-                    job.key = key;
-                    job.after = fields.after;
-                    job.workTimer = setTimeout(() => {
-                        if (prediction === job && job.state === 'running') cancelPrediction();
-                    }, job.audio ? AUDIO_IDLE_WORK_MS : IDLE_WORK_MS);
-                    job.workTimer.unref?.();
-                    job.expiry = setTimeout(() => { if (prediction === job) cancelPrediction(); }, PREDICTION_MS);
-                    job.expiry.unref?.();
-                    response.status(202).end();
-                    launch = { job, args: reqArgs, response: null };
-                } else {
-                    jobs.set(jobKey(user, id), job);
+                    delete slot.key;
+                    delete slot.after;
+                    delete slot.expiry;
+                    jobs.set(jobKey(req.user, req.id), slot);
                     prune();
-                    if (!job.privateTry) console.info(`[depart-relay] Turn ${id} started (${job.type || 'turn'})`);
-                    launch = { job, args: reqArgs, response };
+                    response.set('X-Depart-Prepared', '1');
+                    return void sendFrom(slot, response, 0);
                 }
+                if (prediction || cancelling) await cancelPrediction();
+                for (const job of jobs.values()) {
+                    if (job.scope !== req.scope || job.hash !== req.hash || job.delivered
+                        || (!isLiveJobState(job.state) && job.state !== 'done')
+                        || (job.state === 'done' && job.bytes === 0)
+                        || now - job.createdAt > REPLAY_MS) continue;
+                    if (!job.privateTry) console.info(`[depart-relay] Sending turn ${job.id} again (it hadn't reached the phone)`);
+                    return void (job.state === 'queued' ? sendQueued(job, response) : sendFrom(job, response, 0));
+                }
+
+                for (const job of [...jobs.values()]) {
+                    if (job.user === req.user && (isLiveJobState(job.state) || job.stopPromise)) await stopJob(job, 'replaced');
+                }
+                const built = prepareJobLaunch(req, response, now);
+                if (!built) return null;
+                jobs.set(jobKey(req.user, req.id), built.job);
+                prune();
+                if (!built.job.privateTry) console.info(`[depart-relay] Turn ${req.id} started (${built.job.type || 'turn'})`);
+                return { job: built.job, args: built.args, response };
             } finally {
-                releaseGate?.();
+                releaseGate();
             }
+        }
+
+        async function start(request, response, predicting) {
+            const req = resolveTurnRequest(request, response, predicting);
+            if (!req) return;
+            const launch = predicting ? handlePredict(req, response) : await handleStart(req, response);
             if (launch) return runJob(launch.job, launch.args, launch.response);
         }
 
@@ -580,13 +570,13 @@ export function createTurnRelay({
                 upstream = await pending;
             } catch (error) {
                 clearStall();
-                const stoppedAsAbort = !!job.stopping && job.stopping !== 'error';
-                const errStatus = stoppedAsAbort ? 499 : 502;
+                const state = terminalStateFor(job, 'error');
+                const errStatus = state === 'aborted' ? 499 : 502;
                 job.status = errStatus;
                 if (!job.errorText || !job.stopping) {
                     job.errorText = job.privateTry ? 'Story model unavailable' : String(error?.message || error);
                 }
-                finish(job, stoppedAsAbort ? 'aborted' : 'error');
+                finish(job, state);
                 if (!sentAccepted) sendTextError(response, errStatus, job.errorText, job.errorCode || '');
                 return;
             }
@@ -594,7 +584,7 @@ export function createTurnRelay({
             job.status = upstream.status;
             if (!upstream.ok) {
                 clearStall();
-                const stoppedAsAbort = !!job.stopping && job.stopping !== 'error';
+                const state = terminalStateFor(job, 'error');
                 let errCode = String(upstream.code || '');
                 let cleanErr = '';
                 if (job.isRemote) {
@@ -611,18 +601,16 @@ export function createTurnRelay({
                         ? 'This Try is no longer open'
                         : (job.isRemote ? (cleanErr || 'Story model error') : 'Story model error'))
                     : (cleanErr || upstream.statusText || 'Unknown error occurred');
-                const errStatus = stoppedAsAbort ? 499 : (upstream.status === 401 ? 502 : upstream.status);
+                const errStatus = state === 'aborted' ? 499 : (upstream.status === 401 ? 502 : upstream.status);
                 job.status = errStatus;
-                finish(job, stoppedAsAbort ? 'aborted' : 'error');
+                finish(job, state);
                 if (!sentAccepted) sendTextError(response, errStatus, job.errorText, job.errorCode);
                 return;
             }
 
             if (!upstream.body) {
                 clearStall();
-                const stoppedState = job.stopping
-                    ? (job.stopping === 'error' ? 'error' : 'aborted')
-                    : (!job.predicting ? 'error' : 'done');
+                const stoppedState = terminalStateFor(job, job.predicting ? 'done' : 'error');
                 if (stoppedState === 'error' && !job.errorText) {
                     job.errorText = 'Story model returned an empty reply';
                 }
@@ -665,7 +653,7 @@ export function createTurnRelay({
             });
             stream.on('end', () => {
                 clearStall();
-                let stoppedState = job.stopping ? (job.stopping === 'error' ? 'error' : 'aborted') : 'done';
+                let stoppedState = terminalStateFor(job, 'done');
                 const remoteStreamErr = upstream.streamError || null;
                 if (stoppedState === 'done' && remoteStreamErr) {
                     stoppedState = 'error';
@@ -679,16 +667,14 @@ export function createTurnRelay({
             });
             stream.on('error', (error) => {
                 clearStall();
-                const stoppedAsAbort = !!job.stopping && job.stopping !== 'error';
                 if (!job.stopping) {
                     job.errorText = job.privateTry ? 'Story model connection interrupted' : String(error?.message || error);
                 }
-                finish(job, stoppedAsAbort ? 'aborted' : 'error');
+                finish(job, terminalStateFor(job, 'error'));
             });
             stream.on('close', () => {
                 clearStall();
-                const stoppedAsAbort = !!job.stopping && job.stopping !== 'error';
-                finish(job, stoppedAsAbort ? 'aborted' : 'error');
+                finish(job, terminalStateFor(job, 'error'));
             });
             if (response && !sentAccepted) {
                 if (job.state === 'error' && job.bytes === 0) {

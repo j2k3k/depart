@@ -320,6 +320,86 @@ async function readNarratorAudio(entry, signal) {
     }
 }
 
+const findChoice = (choices, allChoices, id) => choices.find(c => c.id === id) || allChoices?.find(c => c.id === id);
+const presetRef = (p, withTranscript = false) => ({
+    audio: p.read(),
+    ...(withTranscript ? { transcript: p.transcript } : {}),
+    preset: p.id,
+    recipe: { seed: p.seed },
+});
+
+function zeroDeliveryTakes(reference) {
+    if (!reference?.deliveryTakes) return;
+    for (const dt of Object.values(reference.deliveryTakes)) dt?.audio?.fill?.(0);
+    reference.deliveryTakes = null;
+}
+
+function getOrCreateNarratorEntry(ctx, narrSpec, worker, anchors) {
+    const cache = getNarratorCache(ctx);
+    let entry = cache.get(narrSpec.key);
+    if (entry) return entry;
+    if (ctx.lifetime.signal.aborted) throw ctx.lifetime.signal.reason;
+    evictOldestNarrators(cache, 3);
+    const controller = new AbortController();
+    const task = worker.directTts ? silentRefWav()
+        : (narrSpec.isDefault
+            ? (anchors.readStorybook('narrator') || renderTagged(worker, ctx, narrSpec.request || narration, controller.signal))
+            : ctx.render(narrSpec.request, controller.signal));
+    entry = { controller, promise: null, audio: null, waiters: 0, disposed: false };
+    entry.promise = Promise.resolve(task).then(buf => {
+        if (entry.disposed && entry.waiters === 0) { buf?.fill?.(0); return null; }
+        entry.audio = buf;
+        return buf;
+    }, error => {
+        if (cache.get(narrSpec.key) === entry) cache.delete(narrSpec.key);
+        throw error;
+    });
+    entry.promise.catch(() => {});
+    cache.set(narrSpec.key, entry);
+    return entry;
+}
+
+function applyClipPronunciations(line, rows, choices, session, preferred) {
+    for (const row of rows) {
+        if (row.entry.disable || !line.toLowerCase().includes(row.entry.comment.toLowerCase())) continue;
+        const pronunciation = session.info(session.speakerId(row.entry.comment)).pronunciation;
+        line = pronounce(line, row.entry.comment, pronunciation);
+    }
+    for (const p of choices) {
+        if (!p.defaultFor || !p.pronunciation) continue;
+        const match = lookup(p.defaultFor, rows);
+        if (!match) continue;
+        const id = session.speakerId(match.identity);
+        if (preferred(id) !== p || session.info(id).attached) continue;
+        line = pronounce(line, p.defaultFor, p.pronunciation);
+    }
+    return line;
+}
+
+function buildDirectTtsVoiceHint(worker, { ctx, session, worldRules, anchors, chunk, reference, archSpec, preset, style, getNarrSpec }) {
+    if (!worker.directTts) return undefined;
+    let instruct = '';
+    if (reference.recipe?.version) {
+        try { instruct = synthesisRequest(reference.recipe, archSpec, anchors).instruct || ''; } catch { instruct = ''; }
+    }
+    if (!instruct && (!chunk.speaker || !reference.preset)) instruct = getNarrSpec().request?.instruct || '';
+    const { moodHint, speedNudge } = resolveDirectTtsDelivery(style, worldRules, { mapAlias: true });
+    if (moodHint) instruct = [instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
+    const baseSpeed = Number.isFinite(reference.recipe?.speed) ? reference.recipe.speed : 1.0;
+    const effectiveSpeed = Math.round(Math.min(1.35, Math.max(0.75, baseSpeed * speedNudge)) * 100) / 100;
+    return {
+        instruct,
+        ttsVoice: reference.recipe?.ttsVoice || '',
+        speed: effectiveSpeed,
+        autoVariety: session.getAutoVariety?.() !== false,
+        seed: reference.recipe?.seed,
+        preset: preset?.id || reference.preset || '',
+        speaker: chunk.speaker && chunk.speaker !== PLAYER ? (ctx.labels.get(chunk.speaker) || '') : '',
+        ...(reference.recipe?.archetype ? { archetype: reference.recipe.archetype } : {}),
+        ...(reference.recipe?.subtype ? { subtype: reference.recipe.subtype } : {}),
+    };
+}
+
 /* ================================================================== */
 /* Passage Planning (`planPassage`) & Synthesis (`speakChunk`)        */
 /* ================================================================== */
@@ -544,30 +624,17 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
     async function renderClip(clipSignal) {
         const clipLive = () => { clipSignal.throwIfAborted(); check(ctx.current()); };
         if (!draft) cancelPreseed?.(chunk.speaker || '');
-        let reference = null;
-        let audio = null;
-        let wav = null;
-        let identity = null;
-        let line = reactionLine?.text ?? chunk.text;
-        try {
+        const owned = { reference: null, audio: null, identity: null, wav: null };
+        const getNarrSpec = () => narrSpec;
+
+        async function resolveClipReference() {
             if (chunk.speaker === PLAYER) {
                 if (playerMode !== 'off') {
                     const storyPlayer = session.readSpecial?.('@player', { includeTakes: true });
-                    if (storyPlayer) {
-                        reference = storyPlayer;
-                    } else {
-                        const userDef = typeof readPlayerDefault === 'function' ? readPlayerDefault({ includeAudio: true }) : null;
-                        if (userDef) {
-                            reference = {
-                                audio: userDef.audio || (worker.directTts ? silentRefWav() : null),
-                                recipe: userDef.recipe,
-                                transcript: userDef.transcript || '',
-                                attached: true,
-                            };
-                        } else if (player) {
-                            reference = { audio: player.read(), preset: player.id, recipe: { seed: player.seed } };
-                        }
-                    }
+                    const userDef = !storyPlayer && typeof readPlayerDefault === 'function' ? readPlayerDefault({ includeAudio: true }) : null;
+                    if (storyPlayer) owned.reference = storyPlayer;
+                    else if (userDef) owned.reference = { audio: userDef.audio || (worker.directTts ? silentRefWav() : null), recipe: userDef.recipe, transcript: userDef.transcript || '', attached: true };
+                    else if (player) owned.reference = presetRef(player);
                 }
             } else if (chunk.speaker) {
                 const id = chunk.speaker;
@@ -577,116 +644,72 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                     const preset = !previous.attached && preferred(id);
                     const prevRecipe = options.recipes.find(r => r.id === id)?.recipe;
                     try {
-                        if (preset) {
-                            reference = { audio: preset.read(), preset: preset.id, recipe: { seed: preset.seed } };
-                        } else if (draft) {
-                            reference = session.listen(id);
-                        } else {
+                        if (preset) owned.reference = presetRef(preset);
+                        else if (draft) owned.reference = session.listen(id);
+                        else {
                             ctx.hasVoices = true;
                             const label = ctx.labels.get(id);
                             const auto = !previous.attached && automaticArchetype(label, row?.entry, chat, plan.index, prevRecipe, worldRules);
-                            reference = await session.forPlayback(id, design(row?.entry, '', label + ' speaking. ' + source.mes.slice(0, 480)), auto);
+                            owned.reference = await session.forPlayback(id, design(row?.entry, '', label + ' speaking. ' + source.mes.slice(0, 480)), auto);
                         }
                     } catch { /* fall back to narration */ }
                     clipLive();
-                    if (!draft && !preset && reference && !reference.attached && (!previous.remembered ||
-                        reference.recipe.archetype !== prevRecipe?.archetype ||
-                        reference.recipe.subtype !== prevRecipe?.subtype)) store?.checkpoint();
+                    if (!draft && !preset && owned.reference && !owned.reference.attached && (!previous.remembered ||
+                        owned.reference.recipe.archetype !== prevRecipe?.archetype ||
+                        owned.reference.recipe.subtype !== prevRecipe?.subtype)) store?.checkpoint();
                 }
             } else {
                 // Narrator chunk: check per-story custom `@narrator` override first.
                 const customNarr = session.readSpecial?.('@narrator', { includeTakes: true });
-                if (customNarr) reference = customNarr;
+                if (customNarr) owned.reference = customNarr;
             }
             const combined = anySignal([ctx.lifetime.signal, clipSignal]);
-            const keep = !!reference || !chunk.speaker;
-            if (!draft && reference && !reference.attached && !reference.preset && chunk.speaker) meta.temporary = chunk.speaker;
-            if (!reference && !narrSpec.isDefault && narrSpec.preset) {
-                const np = choices.find(c => c.id === narrSpec.preset) || allChoices?.find(c => c.id === narrSpec.preset);
-                if (np) reference = { audio: np.read(), transcript: np.transcript, preset: np.id, recipe: { seed: np.seed } };
-            }
-            if (draft && !reference) {
-                if (chunk.speaker) return;
-                if (narrSpec.isDefault) {
-                    const sbAudio = anchors.readStorybook('narrator');
-                    if (!sbAudio) return;
-                    reference = { audio: sbAudio, transcript: narrSpec.request.text, recipe: narrator };
-                } else {
-                    const cachedNarr = ctx.narratorCache?.get(narrSpec.key);
-                    if (!cachedNarr) return;
-                    reference = { audio: await readNarratorAudio(cachedNarr, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
+            const keep = !!owned.reference || !chunk.speaker;
+            if (!draft && owned.reference && !owned.reference.attached && !owned.reference.preset && chunk.speaker) meta.temporary = chunk.speaker;
+            if (!owned.reference) {
+                const spec = getNarrSpec();
+                if (!spec.isDefault && spec.preset) {
+                    const np = findChoice(choices, allChoices, spec.preset);
+                    if (np) owned.reference = presetRef(np, true);
                 }
-            }
-            if (!reference) {
-                const cache = getNarratorCache(ctx);
-                let entry = cache.get(narrSpec.key);
-                if (!entry) {
-                    if (ctx.lifetime.signal.aborted) throw ctx.lifetime.signal.reason;
-                    evictOldestNarrators(cache, 3);
-                    const controller = new AbortController();
-                    const narrSignal = controller.signal;
-                    const task = worker.directTts
-                        ? silentRefWav()
-                        : (narrSpec.isDefault
-                            ? (anchors.readStorybook('narrator') || renderTagged(worker, ctx, narrSpec.request || narration, narrSignal))
-                            : ctx.render(narrSpec.request, narrSignal));
-                    entry = { controller, promise: null, audio: null, waiters: 0, disposed: false };
-                    entry.promise = Promise.resolve(task).then(buf => {
-                        if (entry.disposed && entry.waiters === 0) {
-                            buf?.fill?.(0);
-                            return null;
-                        }
-                        entry.audio = buf;
-                        return buf;
-                    }, error => {
-                        if (cache.get(narrSpec.key) === entry) cache.delete(narrSpec.key);
-                        throw error;
-                    });
-                    entry.promise.catch(() => {});
-                    cache.set(narrSpec.key, entry);
+                if (draft && !owned.reference) {
+                    if (chunk.speaker) return null;
+                    if (spec.isDefault) {
+                        const sbAudio = anchors.readStorybook('narrator');
+                        if (!sbAudio) return null;
+                        owned.reference = { audio: sbAudio, transcript: spec.request.text, recipe: narrator };
+                    } else {
+                        const cachedNarr = ctx.narratorCache?.get(spec.key);
+                        if (!cachedNarr) return null;
+                        owned.reference = { audio: await readNarratorAudio(cachedNarr, combined), transcript: spec.request.text, recipe: spec.recipe };
+                    }
                 }
-                reference = { audio: await readNarratorAudio(entry, combined), transcript: narrSpec.request.text, recipe: narrSpec.recipe };
+                if (!owned.reference) {
+                    const entry = getOrCreateNarratorEntry(ctx, spec, worker, anchors);
+                    owned.reference = { audio: await readNarratorAudio(entry, combined), transcript: spec.request.text, recipe: spec.recipe };
+                }
             }
             // Handle WAV-less OpenAI-TTS custom recipes safely on MLX/OpenAI-TTS.
-            if (!reference.audio) {
-                if (worker.directTts) {
-                    reference.audio = silentRefWav();
-                } else if (reference.recipe) {
-                    reference.audio = await ctx.render(synthesisRequest(reference.recipe, null, anchors), combined);
-                }
+            if (!owned.reference.audio) {
+                if (worker.directTts) owned.reference.audio = silentRefWav();
+                else if (owned.reference.recipe) owned.reference.audio = await ctx.render(synthesisRequest(owned.reference.recipe, null, anchors), combined);
             }
             clipLive();
-            for (const row of rows) {
-                if (row.entry.disable || !line.toLowerCase().includes(row.entry.comment.toLowerCase())) continue;
-                const pronunciation = session.info(session.speakerId(row.entry.comment)).pronunciation;
-                line = pronounce(line, row.entry.comment, pronunciation);
+            return { keep, combined };
+        }
+
+        async function prepareClipJob(line, combined) {
+            const { reference } = owned;
+            owned.audio = reference.audio;
+            const preset = reference.preset ? check(findChoice(choices, allChoices, reference.preset)) : null;
+            if (reference.attached && preset?.referenceHash && createHash('sha256').update(owned.audio).digest('hex') !== preset.referenceHash) {
+                owned.audio.fill(0);
+                owned.audio = preset.read();
             }
-            for (const p of choices) {
-                if (!p.defaultFor || !p.pronunciation) continue;
-                const match = lookup(p.defaultFor, rows);
-                if (!match) continue;
-                const id = session.speakerId(match.identity);
-                if (preferred(id) !== p || session.info(id).attached) continue;
-                line = pronounce(line, p.defaultFor, p.pronunciation);
-            }
-            audio = reference.audio;
-            const preset = reference.preset
-                ? check(choices.find(p => p.id === reference.preset) || allChoices?.find(p => p.id === reference.preset))
-                : null;
-            if (reference.attached && preset?.referenceHash && createHash('sha256').update(audio).digest('hex') !== preset.referenceHash) {
-                audio.fill(0);
-                audio = preset.read();
-            }
-            const archSpec = !preset && isArchetypeRecipe(reference.recipe)
-                ? resolveArchetypeSpec(reference.recipe, worldRules?.voiceArchetypes)
-                : null;
-            const inheritedPreset = archSpec?.dramaticPreset
-                ? choices.find(p => p.id === archSpec.dramaticPreset && p.styles)
-                : null;
-            const cueSource = preset || inheritedPreset;
+            const archSpec = !preset && isArchetypeRecipe(reference.recipe) ? resolveArchetypeSpec(reference.recipe, worldRules?.voiceArchetypes) : null;
+            const cueSource = preset || (archSpec?.dramaticPreset ? choices.find(p => p.id === archSpec.dramaticPreset && p.styles) : null);
             let take = preset;
-            const exprId = plan.expressive.get(chunk.speaker);
-            const eligible = cueSource && exprId === cueSource.id;
+            const eligible = cueSource && plan.expressive.get(chunk.speaker) === cueSource.id;
             let style = chunk.style;
             if (eligible && !style && plan.prior && !plan.tone?.signal.aborted && priorStamp(chat, plan.index) === plan.prior) {
                 if (plan.tone && !plan.styles.has(body.part)) {
@@ -704,9 +727,9 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
             if (alternate && (preset || alternate.performance?.delivery)) {
                 try {
                     const checked = alternate.read();
-                    if (alternate.performance?.delivery) identity = audio;
-                    else audio.fill(0);
-                    audio = checked;
+                    if (alternate.performance?.delivery) owned.identity = owned.audio;
+                    else owned.audio.fill(0);
+                    owned.audio = checked;
                     take = alternate;
                 } catch { /* fallback to normal take */ }
             } else if (style && reference.deliveryTakes) {
@@ -718,8 +741,8 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                     ? reference.deliveryTakes[mappedSlot]
                     : null;
                 if (customTake?.audio) {
-                    audio.fill(0);
-                    audio = Buffer.from(customTake.audio);
+                    owned.audio.fill(0);
+                    owned.audio = Buffer.from(customTake.audio);
                     take = {
                         transcript: customTake.transcript || '',
                         seed: customTake.seed ?? reference.recipe.seed,
@@ -732,68 +755,34 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                     usedCustomTake = true;
                 }
             }
-            // Zero any unused cloned deliveryTakes buffers immediately.
-            if (reference.deliveryTakes) {
-                for (const dt of Object.values(reference.deliveryTakes)) dt?.audio?.fill?.(0);
-                reference.deliveryTakes = null;
-            }
+            zeroDeliveryTakes(reference);
 
             // Build Layer A performance parameters when style is active without an explicit take.
-            let performance = take?.performance
-                ? { ...take.performance }
-                : (reference.recipe === narrator || isArchetypeRecipe(reference.recipe)
-                    ? { ...storybookPerformance }
-                    : undefined);
+            let performance = take?.performance ? { ...take.performance }
+                : (reference.recipe === narrator || isArchetypeRecipe(reference.recipe) ? { ...storybookPerformance } : undefined);
             if (style) {
-                const layerATemp = style === 'whisper' || style === 'shy' ? 0.70
-                    : style === 'angry' || style === 'excited' ? 0.86
-                    : 0.78;
-                performance = {
-                    ...(performance || { temperature: layerATemp, top_p: 0.95 }),
-                    delivery: style,
-                };
+                const layerATemp = style === 'whisper' || style === 'shy' ? 0.70 : style === 'angry' || style === 'excited' ? 0.86 : 0.78;
+                performance = { ...(performance || { temperature: layerATemp, top_p: 0.95 }), delivery: style };
             }
             const targetPeak = style === 'whisper' ? (usedCustomTake ? 0.68 : 0.62) : undefined;
-            const language = reference.recipe?.language || 'english';
-
-            let voiceHint;
-            if (worker.directTts) {
-                let instruct = '';
-                if (reference.recipe?.version) {
-                    try { instruct = synthesisRequest(reference.recipe, archSpec, anchors).instruct || ''; } catch { instruct = ''; }
-                }
-                if (!instruct && (!chunk.speaker || !reference.preset)) {
-                    instruct = narrSpec.request?.instruct || '';
-                }
-                const { moodHint, speedNudge } = resolveDirectTtsDelivery(style, worldRules, { mapAlias: true });
-                if (moodHint) {
-                    instruct = [instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
-                }
-                const baseSpeed = Number.isFinite(reference.recipe?.speed) ? reference.recipe.speed : 1.0;
-                const effectiveSpeed = Math.round(Math.min(1.35, Math.max(0.75, baseSpeed * speedNudge)) * 100) / 100;
-                voiceHint = {
-                    instruct,
-                    ttsVoice: reference.recipe?.ttsVoice || '',
-                    speed: effectiveSpeed,
-                    autoVariety: session.getAutoVariety?.() !== false,
-                    seed: reference.recipe?.seed,
-                    preset: preset?.id || reference.preset || '',
-                    speaker: chunk.speaker && chunk.speaker !== PLAYER ? (ctx.labels.get(chunk.speaker) || '') : '',
-                    ...(reference.recipe?.archetype ? { archetype: reference.recipe.archetype } : {}),
-                    ...(reference.recipe?.subtype ? { subtype: reference.recipe.subtype } : {}),
-                };
-            }
+            const voiceHint = buildDirectTtsVoiceHint(worker, {
+                ctx, session, worldRules, anchors, chunk, reference, archSpec, preset, style, getNarrSpec,
+            });
             const job = {
-                audio,
+                audio: owned.audio,
                 transcript: take?.transcript ?? reference.transcript,
-                language,
-                ...(identity && { identity }),
+                language: reference.recipe?.language || 'english',
+                ...(owned.identity && { identity: owned.identity }),
                 ...(reactionLine ?? spokenLine(take, line.slice(0, 450), reference.recipe.seed)),
                 ...(performance ? { performance } : {}),
                 ...(targetPeak !== undefined ? { target_peak: targetPeak } : {}),
                 ...(voiceHint && { voiceHint }),
             };
             const progressive = !body.part && job.text.length >= 32 && Boolean(job.transcript) && !(style === 'sob' && take?.readBreath);
+            return { job, progressive, preset, style, take, alternate };
+        }
+
+        async function synthesizeClipAudio({ keep, combined, job, progressive, preset, style, take, alternate }) {
             if (draft) {
                 clipLive();
                 if (!busy()) ahead.stage(draft.owner, draft.turn, plan.stamp, tagJob(draft.owner, job), progressive);
@@ -825,39 +814,45 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
             try {
                 if (!body.part && plan.turn) {
                     const opening = await ahead.take(ctx, plan.turn, plan.stamp, job, combined, piece);
-                    wav = opening?.audio;
-                    prepared = !!wav;
+                    owned.wav = opening?.audio;
+                    prepared = !!owned.wav;
                     readyAtTap = !!opening?.readyAtTap;
                 }
-                if (!wav) {
+                if (!owned.wav) {
                     if (sent) throw new SpeechError('voice_stopped');
                     ahead.interrupt();
-                    wav = await renderTagged(worker, ctx, job, combined, piece);
+                    owned.wav = await renderTagged(worker, ctx, job, combined, piece);
                 }
             } catch (error) {
                 if (sent || !(error instanceof SpeechError) || !['worker_audio', 'worker_exit'].includes(error.code)) throw error;
                 clipLive();
                 const again = ctx.read(plan.index)[plan.index + 1];
                 if (!again || again.is_system || passageStamp(again) !== plan.stamp) throw new SpeechError('voice_passage');
-                wav = await renderTagged(worker, ctx, { ...job, seed: error.code === 'worker_audio' ? (job.seed + 1) >>> 0 : job.seed }, combined);
+                owned.wav = await renderTagged(worker, ctx, { ...job, seed: error.code === 'worker_audio' ? (job.seed + 1) >>> 0 : job.seed }, combined);
             }
             checkPassage();
             if (preset && style === 'sob' && take === alternate && take?.readBreath
                 && !parts.slice(0, body.part).some((prev, i) => prev.speaker === chunk.speaker
                     && (prev.style || plan.styles.get(i)) === 'sob')) {
-                wav = withBreath(wav, take);
+                owned.wav = withBreath(owned.wav, take);
             }
-            const rendered = { audio: wav, keep, prepared, readyAtTap, missingVoice: !keep };
-            wav = null;
+            const rendered = { audio: owned.wav, keep, prepared, readyAtTap, missingVoice: !keep };
+            owned.wav = null;
             return rendered;
+        }
+
+        try {
+            const resolved = await resolveClipReference();
+            if (!resolved) return;
+            const line = applyClipPronunciations(reactionLine?.text ?? chunk.text, rows, choices, session, preferred);
+            const prepared = await prepareClipJob(line, resolved.combined);
+            return await synthesizeClipAudio({ ...resolved, ...prepared });
         } finally {
-            if (reference?.deliveryTakes) {
-                for (const dt of Object.values(reference.deliveryTakes)) dt?.audio?.fill?.(0);
-            }
-            if (reference?.audio && reference.audio !== audio) reference.audio.fill(0);
-            audio?.fill?.(0);
-            identity?.fill?.(0);
-            wav?.fill?.(0);
+            zeroDeliveryTakes(owned.reference);
+            if (owned.reference?.audio && owned.reference.audio !== owned.audio) owned.reference.audio.fill(0);
+            owned.audio?.fill?.(0);
+            owned.identity?.fill?.(0);
+            owned.wav?.fill?.(0);
         }
     }
 }

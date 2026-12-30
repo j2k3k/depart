@@ -71,12 +71,14 @@ export function createTurnSlot(store, { isSwipe = false, isExtend = false, retry
     return { targetMsgIdx: session.lines.length - 2, msg, existingPrefix: '', prevSwipeId: null, isSwipe: false, isExtend: false, pushedUndo: Boolean(pushUndo) };
 }
 
+function setMessageText(msg, text) {
+    msg.mes = text;
+    if (Array.isArray(msg.swipes)) msg.swipes[msg.swipe_id ?? 0] = text;
+}
+
 export function applyTurnDelta(slot, text) {
     const combined = slot.isExtend ? `${slot.existingPrefix}\n\n${text}` : text;
-    if (slot.msg) {
-        slot.msg.mes = combined;
-        if (Array.isArray(slot.msg.swipes)) slot.msg.swipes[slot.msg.swipe_id ?? 0] = combined;
-    }
+    if (slot.msg) setMessageText(slot.msg, combined);
     return combined;
 }
 
@@ -89,10 +91,7 @@ export function rollbackTurnSlot(session, slot, { restoreExtend = false } = {}) 
     const target = session.lines[slot.targetMsgIdx + 1] || slot.msg;
     if (!target) return;
     if (slot.isExtend) {
-        if (restoreExtend) {
-            target.mes = slot.existingPrefix;
-            if (Array.isArray(target.swipes)) target.swipes[target.swipe_id ?? 0] = slot.existingPrefix;
-        }
+        if (restoreExtend) setMessageText(target, slot.existingPrefix);
         return;
     }
     if (slot.isSwipe && Array.isArray(target.swipes) && target.swipes.length > 1) {
@@ -115,32 +114,20 @@ export async function finalizeTurnOnError(session, slot, { renderer, persistCurr
         return;
     }
     const target = session.lines[slot.targetMsgIdx + 1] || slot.msg;
-    if (slot.isExtend && target) {
-        const fullRaw = String(target.mes || '');
-        const addedRaw = fullRaw.startsWith(slot.existingPrefix)
-            ? fullRaw.slice(slot.existingPrefix.length).trim()
-            : fullRaw.trim();
-        if (!addedRaw) {
-            rollbackTurnSlot(session, slot, { restoreExtend: true });
-        } else {
-            const cleaned = `${slot.existingPrefix}\n\n${trimToLastSentence(addedRaw) || addedRaw}`;
-            target.mes = cleaned;
-            if (Array.isArray(target.swipes)) target.swipes[target.swipe_id ?? 0] = cleaned;
-            renderer?.finishLiveReveal?.(cleaned);
-            await persistCurrentStory?.().catch(() => {});
-        }
+    if (!target) return;
+    const raw = String(target.mes || '');
+    const partial = slot.isExtend
+        ? (raw.startsWith(slot.existingPrefix) ? raw.slice(slot.existingPrefix.length) : raw).trim()
+        : raw.trim();
+    if (!partial) {
+        rollbackTurnSlot(session, slot, { restoreExtend: slot.isExtend });
         return;
     }
-    const rawMes = String(target?.mes || '').trim();
-    if (!slot.isExtend && target && !rawMes) {
-        rollbackTurnSlot(session, slot);
-    } else if (target && rawMes) {
-        const cleaned = trimToLastSentence(rawMes) || rawMes;
-        target.mes = cleaned;
-        if (Array.isArray(target.swipes)) target.swipes[target.swipe_id ?? 0] = cleaned;
-        renderer?.finishLiveReveal?.(cleaned);
-        await persistCurrentStory?.().catch(() => {});
-    }
+    const trimmed = trimToLastSentence(partial) || partial;
+    const cleaned = slot.isExtend ? `${slot.existingPrefix}\n\n${trimmed}` : trimmed;
+    setMessageText(target, cleaned);
+    renderer?.finishLiveReveal?.(cleaned);
+    await persistCurrentStory?.().catch(() => {});
 }
 
 export function createTurnRunner({
@@ -161,9 +148,10 @@ export function createTurnRunner({
     let inMemoryPendingTurn = null;
     const activeHelpers = new Set();
 
+    const currentHandle = () => String(store.state.account?.handle || 'default-user').trim() || 'default-user';
+
     function pendingTurnStorageKey() {
-        const handle = String(store.state.account?.handle || 'default-user').trim() || 'default-user';
-        return `${PENDING_TURN_PREFIX}${handle}`;
+        return `${PENDING_TURN_PREFIX}${currentHandle()}`;
     }
 
     function recordPendingUserTurn(userMsg) {
@@ -173,7 +161,7 @@ export function createTurnRunner({
         const mesIndex = msgs.lastIndexOf(userMsg);
         if (mesIndex < 0) return;
         const rec = {
-            handle: String(store.state.account?.handle || 'default-user').trim() || 'default-user',
+            handle: currentHandle(),
             avatar: session.avatar,
             file: session.file,
             tryId: session.tryId || '',
@@ -213,7 +201,7 @@ export function createTurnRunner({
         const lastMsg = lastIdx >= 0 ? msgs[lastIdx] : null;
         if (!lastMsg?.is_user) return false;
 
-        const handle = String(store.state.account?.handle || 'default-user').trim() || 'default-user';
+        const handle = currentHandle();
         let rec = null;
         if (inMemoryPendingTurn && inMemoryPendingTurn.handle === handle) {
             rec = inMemoryPendingTurn;
@@ -313,20 +301,37 @@ export function createTurnRunner({
         return "Waiting for the host's GPU…";
     }
 
+    function handleStaleTryError(session, err) {
+        if (!session?.tryId || err?.status !== 409) return false;
+        const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
+        store.state.ui.offlineMessage = msg;
+        toast(msg, 'error', 6000);
+        return true;
+    }
+
+    function buildModelContextPayload(emptyFallback = false) {
+        const { session, models } = store.state;
+        return {
+            tryId: session.tryId || (emptyFallback ? '' : undefined),
+            avatar: emptyFallback ? (session.avatar || '') : session.avatar,
+            file: emptyFallback ? (session.file || '') : session.file,
+            modelName: models.loadedName || models.current || '',
+            ...(models.capabilities && !models.switching ? { capabilities: models.capabilities } : {}),
+            apiType: models.backend === 'openai-compat' ? 'openai-compat' : 'koboldcpp',
+        };
+    }
+
     async function buildTurnPromptPayload({ chatForPrompt, generationType, retryNote = '', signal, coldStoryOverride = null, includeChat = false }) {
         if (!includeChat) {
             await flushPersist();
         }
         const { session } = store.state;
         const s = store.activeSettings();
-        const modelName = store.state.models.loadedName || store.state.models.current || '';
         const bookCtx = getActiveBookContext();
         const coldStory = coldStoryOverride !== null ? !!coldStoryOverride : !!session.coldOpen;
 
         return api.buildPrompt({
-            tryId: session.tryId || undefined,
-            avatar: session.avatar,
-            file: session.file,
+            ...buildModelContextPayload(),
             ...(includeChat ? {
                 chat: chatForPrompt,
                 chatMetadata: store.getHeader().chat_metadata,
@@ -339,18 +344,101 @@ export function createTurnRunner({
             coldStory,
             settings: s,
             nCtx: store.state.nCtx,
-            modelName,
-            ...(store.state.models.capabilities && !store.state.models.switching ? { capabilities: store.state.models.capabilities } : {}),
             nameBreakers: session.nameBreakers,
             retryNote,
             windowStats: session.windowStats,
             memorizedThrough: deps().continuity.memorizedThrough(),
             previousCardPosition: session.cardPosition,
             storyGeneration: session.generation,
-            apiType: store.state.models.backend === 'openai-compat' ? 'openai-compat' : 'koboldcpp',
             usePromptToken: true,
             stream: true,
         }, signal);
+    }
+
+    async function settleActiveHelpers(signal) {
+        const runningHelpers = [...activeHelpers];
+        for (const h of runningHelpers) {
+            if (h.ctrl) {
+                try { h.ctrl.abort(); } catch { /* ignore */ }
+            }
+        }
+        if (!runningHelpers.length || signal.aborted) return;
+        let onAbort = null;
+        try {
+            await Promise.race([
+                Promise.allSettled(runningHelpers.map(h => h.promise)),
+                new Promise((resolve) => {
+                    onAbort = resolve;
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }),
+            ]);
+        } finally {
+            if (onAbort) signal.removeEventListener('abort', onAbort);
+        }
+    }
+
+    async function checkPendingOnWake(session, signal) {
+        if (typeof api.pendingTurn !== 'function') return null;
+        try {
+            return await api.pendingTurn(session.avatar, session.file, signal);
+        } catch (pendingErr) {
+            if (signal.aborted || pendingErr?.code === 'account-changed') throw pendingErr;
+            await sleep(300, signal);
+            if (signal.aborted) return null;
+            return api.pendingTurn(session.avatar, session.file, signal).catch(() => null);
+        }
+    }
+
+    function applyBuiltPromptMeta(session, built, chatForPrompt) {
+        session.coldOpen = false;
+        session.cardPosition = built.cardPosition;
+        if (built.promptToken) {
+            session.lastStoryPromptToken = built.promptToken;
+            session.lastStoryText = lastNonSystemText(chatForPrompt);
+        }
+        const meta = store.getMeta();
+        if (built.windowStats) {
+            session.windowStats = built.windowStats;
+            meta.windowStats = built.windowStats;
+        }
+        if (built.steady?.updatedPin != null) meta.windowPin = built.steady.updatedPin;
+        if (built.steady?.updatedPromptSummary != null) meta.promptSummary = built.steady.updatedPromptSummary;
+    }
+
+    async function handleGenerationError(err, session, gen, slot, combinedSignal, renderer) {
+        if (err?.alreadyDelivered) {
+            clearPendingUserTurn();
+            if (!combinedSignal.aborted) toast('Turn finished on another device — syncing…', 'info');
+            if (slot && store.isCurrent(gen)) {
+                await finalizeTurnOnError(session, slot, { alreadyDelivered: true });
+                if (!session.tryId) return true;
+            }
+            return false;
+        }
+        if (!globalThis.document?.hidden && !isAppLocked()) clearPendingUserTurn();
+        if (!combinedSignal.aborted) {
+            const errCode = err?.code || err?.data?.code || '';
+            if (errCode === 'no_engine') {
+                toast(
+                    store.state.account?.isAdmin !== false
+                        ? 'Connect an AI in More -> Setup & Help before generating.'
+                        : 'Ask the host to finish setup.',
+                    'error',
+                    6000,
+                );
+            } else if (errCode === 'remote-tries-blocked') {
+                toast(err.message || 'Tries are disabled while using a remote API.', 'error', 6000);
+            } else if (!handleStaleTryError(session, err)) {
+                toast(err.message || 'Generation failed', 'error');
+                if (err?.status === 503 && store.state.account?.isAdmin !== false && !isEffectiveStoryRemote()) {
+                    void deps().chrome?.checkRelayRecovery?.();
+                }
+            }
+        }
+        if (slot && store.isCurrent(gen)) {
+            await finalizeTurnOnError(session, slot, { renderer, persistCurrentStory });
+        }
+        return false;
     }
 
     async function runGeneration({ type = 'normal', retryNote = '', extend = false, fromContinue = false } = {}) {
@@ -360,17 +448,10 @@ export function createTurnRunner({
         const msgsBefore = store.getMessages();
         const isSwipe = type === 'swipe';
         const isExtend = extend && msgsBefore.length > 0;
-        if (isSwipe) {
+        if (isSwipe || isExtend) {
             const last = msgsBefore.at(-1);
             if (!last || last.is_user || last.is_system) {
-                toast('Retry works on the last narrator passage.', 'info');
-                return;
-            }
-        }
-        if (isExtend) {
-            const last = msgsBefore.at(-1);
-            if (!last || last.is_user || last.is_system) {
-                toast('Extend works on the last narrator passage.', 'info');
+                toast(`${isSwipe ? 'Retry' : 'Extend'} works on the last narrator passage.`, 'info');
                 return;
             }
         }
@@ -390,9 +471,7 @@ export function createTurnRunner({
         activeRunPromise = runDone;
 
         let sawBackground = Boolean(globalThis.document?.hidden || isAppLocked());
-        const onVisTrack = () => {
-            if (globalThis.document?.hidden || isAppLocked()) sawBackground = true;
-        };
+        const onVisTrack = () => { if (globalThis.document?.hidden || isAppLocked()) sawBackground = true; };
         const onPageHideTrack = () => { sawBackground = true; };
         globalThis.document?.addEventListener?.('visibilitychange', onVisTrack);
         globalThis.window?.addEventListener?.('pagehide', onPageHideTrack);
@@ -402,66 +481,18 @@ export function createTurnRunner({
         beginProgress('Reading…');
         if (s.keepAwake !== false) api.acquireWakeLock();
 
-        try {
-            turnWork?.cancel();
-            voices?.stop();
-            const runningHelpers = [...activeHelpers];
-            for (const h of runningHelpers) {
-                if (h.ctrl) {
-                    try { h.ctrl.abort(); } catch { /* ignore */ }
-                }
-            }
-            if (runningHelpers.length && !combinedSignal.aborted) {
-                let onAbort = null;
-                try {
-                    await Promise.race([
-                        Promise.allSettled(runningHelpers.map(h => h.promise)),
-                        new Promise((resolve) => {
-                            onAbort = resolve;
-                            combinedSignal.addEventListener('abort', onAbort, { once: true });
-                        }),
-                    ]);
-                } finally {
-                    if (onAbort) combinedSignal.removeEventListener('abort', onAbort);
-                }
-            }
-            if (!store.isCurrent(gen) || combinedSignal.aborted) return;
+        const bindJob = (jobId, relayStarted) => {
+            activeJobId = jobId;
+            store.state.generating.jobId = jobId;
+            if (relayStarted !== undefined) store.state.generating.relayStarted = relayStarted;
+            voices?.bindTurn(jobId);
+        };
 
-            // Flush any queued persistence BEFORE mutating session.lines with a blank placeholder
-            // so a pending save never writes an empty assistant turn to disk before buildPrompt reads it.
-            await flushPersist().catch(() => {});
-            if (!store.isCurrent(gen) || combinedSignal.aborted) return;
-
-            voices?.bindTurn(activeJobId);
-
-            const owner = { avatar: session.avatar, file: session.file, tryId: session.tryId || '', generation: gen };
-            let predictionKey = '';
-            if (fromContinue && type === 'normal' && !extend) {
-                continueBuf?.bind(combinedSignal, owner);
-                predictionKey = continueBuf?.take(combinedSignal) || '';
-            } else {
-                continueBuf?.cancel();
-            }
-
-            slot = createTurnSlot(store, { isSwipe, isExtend, retryNote, jobId: activeJobId, pushUndo: true });
-            if (!slot) {
-                toast(isSwipe ? 'Retry works on the last narrator passage.' : 'Extend works on the last narrator passage.', 'info');
-                return;
-            }
-
-            const followBottom = renderer.isNearBottom ? renderer.isNearBottom(80) : true;
-            store.state.generating.liveIndex = slot.targetMsgIdx;
-            renderAll();
-            if (followBottom) renderer.scrollToBottom(false);
-            const chatForPrompt = isSwipe
-                ? session.lines.slice(1)
-                : (isExtend ? session.lines.slice(1) : session.lines.slice(1, -1));
-
-            const echoFilter = s.freshPhrasing !== false && !retryNote ? openingFilter(chatForPrompt, isExtend ? 'continue' : type) : null;
+        async function streamWithRecovery(chatForPrompt, echoFilter, initialPredictionKey) {
+            let predictionKey = initialPredictionKey;
             let gotFirstToken = false;
             let reconnecting = false;
             let announcedQueued = false;
-
             const onQueued = () => {
                 if (!store.isCurrent(gen) || gotFirstToken) return;
                 const waitMsg = waitingLabelForCurrentRoute();
@@ -489,27 +520,16 @@ export function createTurnRunner({
                 beginProgress(`Reconnecting (${attempt})…`);
             };
 
-            const checkPendingOnWake = async () => {
-                if (typeof api.pendingTurn !== 'function') return null;
-                try {
-                    return await api.pendingTurn(session.avatar, session.file, combinedSignal);
-                } catch (pendingErr) {
-                    if (combinedSignal.aborted || pendingErr?.code === 'account-changed') throw pendingErr;
-                    await sleep(300, combinedSignal);
-                    if (combinedSignal.aborted) return null;
-                    return api.pendingTurn(session.avatar, session.file, combinedSignal).catch(() => null);
-                }
+            const metaBefore = store.getMeta();
+            const prev = {
+                coldOpen: session.coldOpen,
+                cardPosition: session.cardPosition,
+                windowPin: metaBefore.windowPin,
+                promptSummary: metaBefore.promptSummary,
+                windowStats: session.windowStats,
             };
-
-            let result = null;
             let recoveryAttempt = 0;
             let routeRebuildAttempt = 0;
-            const prevColdOpen = session.coldOpen;
-            const prevCardPosition = session.cardPosition;
-            const metaBeforeAttempt = store.getMeta();
-            const prevWindowPin = metaBeforeAttempt.windowPin;
-            const prevPromptSummary = metaBeforeAttempt.promptSummary;
-            const prevWindowStats = session.windowStats;
             while (true) {
                 try {
                     const built = await buildTurnPromptPayload({
@@ -519,27 +539,11 @@ export function createTurnRunner({
                         signal: combinedSignal,
                         includeChat: isSwipe,
                     });
-
-                    if (!store.isCurrent(gen)) return;
-                    session.coldOpen = false;
-                    session.cardPosition = built.cardPosition;
-                    if (built.promptToken) {
-                        session.lastStoryPromptToken = built.promptToken;
-                        session.lastStoryText = lastNonSystemText(chatForPrompt);
-                    }
-
-                    const meta = store.getMeta();
-                    if (built.windowStats) {
-                        session.windowStats = built.windowStats;
-                        meta.windowStats = built.windowStats;
-                    }
-                    if (built.steady?.updatedPin != null) meta.windowPin = built.steady.updatedPin;
-                    if (built.steady?.updatedPromptSummary != null) meta.promptSummary = built.steady.updatedPromptSummary;
-
+                    if (!store.isCurrent(gen)) return null;
+                    applyBuiltPromptMeta(session, built, chatForPrompt);
                     if (combinedSignal.aborted) throw new DOMException('Aborted', 'AbortError');
                     store.state.generating.relayStarted = true;
-
-                    result = await streamRelayTurn({
+                    return await streamRelayTurn({
                         api,
                         id: activeJobId,
                         avatar: session.avatar,
@@ -552,35 +556,28 @@ export function createTurnRunner({
                         params: built.params,
                         signal: combinedSignal,
                         onJobId: (serverJobId) => {
-                            if (store.isCurrent(gen) && store.state.generating.active) {
-                                activeJobId = serverJobId;
-                                store.state.generating.jobId = serverJobId;
-                                voices?.bindTurn(serverJobId);
-                            }
+                            if (store.isCurrent(gen) && store.state.generating.active) bindJob(serverJobId);
                         },
                         onQueued,
                         onToken,
                         onReconnecting,
                     });
-                    break;
                 } catch (err) {
                     // Seamless 1x silent rebuild when an admin toggled AI route in the 100ms window between build-prompt and /start.
                     if (!gotFirstToken && routeRebuildAttempt < 1 && (err?.status === 410 || err?.code === 'prompt_expired')) {
                         routeRebuildAttempt++;
-                        session.coldOpen = prevColdOpen;
-                        session.cardPosition = prevCardPosition;
-                        session.windowStats = prevWindowStats;
+                        session.coldOpen = prev.coldOpen;
+                        session.cardPosition = prev.cardPosition;
+                        session.windowStats = prev.windowStats;
                         const metaRestore = store.getMeta();
-                        metaRestore.windowPin = prevWindowPin;
-                        metaRestore.promptSummary = prevPromptSummary;
-                        metaRestore.windowStats = prevWindowStats;
+                        metaRestore.windowPin = prev.windowPin;
+                        metaRestore.promptSummary = prev.promptSummary;
+                        metaRestore.windowStats = prev.windowStats;
                         predictionKey = '';
                         store.state.generating.relayStarted = false;
                         await refreshModels().catch(() => {});
                         if (combinedSignal.aborted || !store.isCurrent(gen)) throw err;
-                        activeJobId = makeTurnJobId();
-                        store.state.generating.jobId = activeJobId;
-                        voices?.bindTurn(activeJobId);
+                        bindJob(makeTurnJobId());
                         continue;
                     }
                     const interruptedByBackground = Boolean(
@@ -600,19 +597,16 @@ export function createTurnRunner({
                     reconnecting = true;
                     beginProgress('Waiting to reconnect…');
                     await waitForForeground(combinedSignal);
-                    if (!store.isCurrent(gen)) return;
+                    if (!store.isCurrent(gen)) return null;
                     if (combinedSignal.aborted) throw new DOMException('Aborted', 'AbortError');
 
                     // Deduplicate before retrying: if /api/relay/start already landed on the host,
                     // attach to that exact job instead of starting a second generation.
-                    const pending = await checkPendingOnWake();
-                    if (!store.isCurrent(gen)) return;
+                    const pending = await checkPendingOnWake(session, combinedSignal);
+                    if (!store.isCurrent(gen)) return null;
                     if (combinedSignal.aborted) throw new DOMException('Aborted', 'AbortError');
                     if (pending?.id && ['queued', 'running', 'done'].includes(pending.state)) {
-                        activeJobId = pending.id;
-                        store.state.generating.jobId = pending.id;
-                        store.state.generating.relayStarted = true;
-                        voices?.bindTurn(pending.id);
+                        bindJob(pending.id, true);
                         beginProgress(pending.state === 'queued' ? waitingLabelForCurrentRoute() : 'Catching up…');
                         const resumed = await resumePendingTurn({
                             api,
@@ -622,26 +616,84 @@ export function createTurnRunner({
                             onToken,
                             onReconnecting,
                         });
-                        result = { ...resumed, prepared: false, relayJobId: pending.id };
-                        break;
+                        return { ...resumed, prepared: false, relayJobId: pending.id };
                     }
-                    activeJobId = makeTurnJobId();
-                    store.state.generating.jobId = activeJobId;
-                    store.state.generating.relayStarted = false;
-                    voices?.bindTurn(activeJobId);
+                    bindJob(makeTurnJobId(), false);
                     beginProgress('Reconnecting…');
                 }
             }
+        }
 
-            if (!store.isCurrent(gen) || !result) return;
+        function schedulePostTurn(combinedLength) {
+            session.kvDirty = false;
+            const isIdle = () => store.isCurrent(gen) && !store.state.generating.active && !painter.isPainting;
+            turnWork?.schedule({
+                current: isIdle,
+                refresh: async () => {
+                    if (!isEffectiveStoryRemote()) await refreshNameBreakers();
+                },
+                remember: async () => {
+                    await continuity.runAutoMemory({ maxBlocks: 2, isLive: isIdle, background: true });
+                },
+                preRead: async () => {
+                    if (isEffectiveStoryRemote() || !session.lastStoryPromptToken) return;
+                    const res = await api.preRead({
+                        promptToken: session.lastStoryPromptToken,
+                        lastStoryText: session.lastStoryText || '',
+                        lastReplyLength: combinedLength,
+                        windowStats: session.windowStats,
+                        memorizedThrough: continuity.memorizedThrough(),
+                        steadyWindow: s.steadyWindow !== false,
+                        kvDirty: !!session.kvDirty,
+                        respectSkipWarm: true,
+                        tryId: session.tryId || '',
+                        avatar: session.avatar,
+                        file: session.file,
+                    }, session.controller.signal);
+                    if (res?.jumped && store.isCurrent(gen)) {
+                        const curMeta = store.getMeta();
+                        if (res.windowPin != null) curMeta.windowPin = res.windowPin;
+                        if (res.promptSummary != null) curMeta.promptSummary = res.promptSummary;
+                        if (res.windowStats) {
+                            session.windowStats = res.windowStats;
+                            curMeta.windowStats = res.windowStats;
+                        }
+                        void persistCurrentStory().catch(() => {});
+                    }
+                },
+                settle: async () => { await Promise.allSettled([...activeHelpers].map(h => h.promise)); },
+                predict: async (live) => {
+                    if (isEffectiveStoryRemote()) return;
+                    const eligible = (o) => live()
+                        && !isEffectiveStoryRemote()
+                        && !store.state.generating.active
+                        && !painter.isPainting
+                        && (!store.state.composerOpen || store.activeSettings().mode === '')
+                        && !store.state.draftText.trim()
+                        && !document.hidden
+                        && store.state.session.generation === o.generation;
+                    await continueBuf?.prepare(async (still) => {
+                        if (!still() || isEffectiveStoryRemote()) return null;
+                        const nextBuilt = await buildTurnPromptPayload({
+                            chatForPrompt: store.state.session.lines.slice(1),
+                            generationType: 'normal',
+                            signal: session.controller.signal,
+                            coldStoryOverride: false,
+                            includeChat: false,
+                        }).catch(() => null);
+                        return nextBuilt?.params || null;
+                    }, eligible, store.getMessages().length);
+                },
+            });
+        }
+
+        async function completeTurn(result, owner, echoFilter) {
             let finalText = echoFilter ? echoFilter(result.text, true) : result.text;
             finalText = (trimToLastSentence(finalText) || finalText).trim();
             if (!finalText) {
                 rollbackTurnSlot(session, slot, { restoreExtend: true });
                 clearPendingUserTurn();
-                if (!combinedSignal.aborted) {
-                    toast('The story model returned an empty reply — try again.', 'error');
-                }
+                if (!combinedSignal.aborted) toast('The story model returned an empty reply — try again.', 'error');
                 return;
             }
             const combined = applyTurnDelta(slot, finalText);
@@ -666,113 +718,52 @@ export function createTurnRunner({
             if (canSchedulePostTurn && !remoteStoryNow) {
                 continueBuf?.completed(result.relayJobId || activeJobId, owner, combinedSignal, result.prepared, 'normal');
             }
-            if (voiceOwner && voiceTag && store.isCurrent(gen)) {
-                voices?.onStorySaved(voiceOwner, voiceTag);
-            }
+            if (voiceOwner && voiceTag && store.isCurrent(gen)) voices?.onStorySaved(voiceOwner, voiceTag);
             await revealDone;
+            if (canSchedulePostTurn) schedulePostTurn(combined.length);
+        }
 
-            if (canSchedulePostTurn) {
-                session.kvDirty = false;
-                turnWork?.schedule({
-                    current: () => store.isCurrent(gen) && !store.state.generating.active && !painter.isPainting,
-                    refresh: async () => {
-                        if (!isEffectiveStoryRemote()) await refreshNameBreakers();
-                    },
-                    remember: async () => {
-                        await continuity.runAutoMemory({
-                            maxBlocks: 2,
-                            isLive: () => store.isCurrent(gen) && !store.state.generating.active && !painter.isPainting,
-                            background: true,
-                        });
-                    },
-                    preRead: async () => {
-                        if (isEffectiveStoryRemote() || !session.lastStoryPromptToken) return;
-                        const res = await api.preRead({
-                            promptToken: session.lastStoryPromptToken,
-                            lastStoryText: session.lastStoryText || '',
-                            lastReplyLength: combined.length,
-                            windowStats: session.windowStats,
-                            memorizedThrough: continuity.memorizedThrough(),
-                            steadyWindow: s.steadyWindow !== false,
-                            kvDirty: !!session.kvDirty,
-                            respectSkipWarm: true,
-                            tryId: session.tryId || '',
-                            avatar: session.avatar,
-                            file: session.file,
-                        }, session.controller.signal);
-                        if (res?.jumped && store.isCurrent(gen)) {
-                            const curMeta = store.getMeta();
-                            if (res.windowPin != null) curMeta.windowPin = res.windowPin;
-                            if (res.promptSummary != null) curMeta.promptSummary = res.promptSummary;
-                            if (res.windowStats) {
-                                session.windowStats = res.windowStats;
-                                curMeta.windowStats = res.windowStats;
-                            }
-                            void persistCurrentStory().catch(() => {});
-                        }
-                    },
-                    settle: async () => { await Promise.allSettled([...activeHelpers].map(h => h.promise)); },
-                    predict: async (live) => {
-                        if (isEffectiveStoryRemote()) return;
-                        const eligible = (o) => live()
-                            && !isEffectiveStoryRemote()
-                            && !store.state.generating.active
-                            && !painter.isPainting
-                            && (!store.state.composerOpen || store.activeSettings().mode === '')
-                            && !store.state.draftText.trim()
-                            && !document.hidden
-                            && store.state.session.generation === o.generation;
-                        await continueBuf?.prepare(async (still) => {
-                            if (!still() || isEffectiveStoryRemote()) return null;
-                            const nextBuilt = await buildTurnPromptPayload({
-                                chatForPrompt: store.state.session.lines.slice(1),
-                                generationType: 'normal',
-                                signal: session.controller.signal,
-                                coldStoryOverride: false,
-                                includeChat: false,
-                            }).catch(() => null);
-                            return nextBuilt?.params || null;
-                        }, eligible, store.getMessages().length);
-                    },
-                });
-            }
-        } catch (err) {
-            if (err?.alreadyDelivered) {
-                clearPendingUserTurn();
-                if (!combinedSignal.aborted) toast('Turn finished on another device — syncing…', 'info');
-                if (slot && store.isCurrent(gen)) {
-                    await finalizeTurnOnError(session, slot, { alreadyDelivered: true });
-                    if (!session.tryId) alreadyDeliveredReload = true;
-                }
+        try {
+            turnWork?.cancel();
+            voices?.stop();
+            await settleActiveHelpers(combinedSignal);
+            if (!store.isCurrent(gen) || combinedSignal.aborted) return;
+
+            // Flush any queued persistence BEFORE mutating session.lines with a blank placeholder
+            // so a pending save never writes an empty assistant turn to disk before buildPrompt reads it.
+            await flushPersist().catch(() => {});
+            if (!store.isCurrent(gen) || combinedSignal.aborted) return;
+
+            voices?.bindTurn(activeJobId);
+
+            const owner = { avatar: session.avatar, file: session.file, tryId: session.tryId || '', generation: gen };
+            let predictionKey = '';
+            if (fromContinue && type === 'normal' && !extend) {
+                continueBuf?.bind(combinedSignal, owner);
+                predictionKey = continueBuf?.take(combinedSignal) || '';
             } else {
-                if (!globalThis.document?.hidden && !isAppLocked()) clearPendingUserTurn();
-                if (!combinedSignal.aborted) {
-                    const errCode = err?.code || err?.data?.code || '';
-                    if (errCode === 'no_engine') {
-                        toast(
-                            store.state.account?.isAdmin !== false
-                                ? 'Connect an AI in More -> Setup & Help before generating.'
-                                : 'Ask the host to finish setup.',
-                            'error',
-                            6000,
-                        );
-                    } else if (errCode === 'remote-tries-blocked') {
-                        toast(err.message || 'Tries are disabled while using a remote API.', 'error', 6000);
-                    } else if (session.tryId && err?.status === 409) {
-                        const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
-                        store.state.ui.offlineMessage = msg;
-                        toast(msg, 'error', 6000);
-                    } else {
-                        toast(err.message || 'Generation failed', 'error');
-                        if (err?.status === 503 && store.state.account?.isAdmin !== false && !isEffectiveStoryRemote()) {
-                            void deps().chrome?.checkRelayRecovery?.();
-                        }
-                    }
-                }
-                if (slot && store.isCurrent(gen)) {
-                    await finalizeTurnOnError(session, slot, { renderer, persistCurrentStory });
-                }
+                continueBuf?.cancel();
             }
+
+            slot = createTurnSlot(store, { isSwipe, isExtend, retryNote, jobId: activeJobId, pushUndo: true });
+            if (!slot) {
+                toast(`${isSwipe ? 'Retry' : 'Extend'} works on the last narrator passage.`, 'info');
+                return;
+            }
+
+            const followBottom = renderer.isNearBottom ? renderer.isNearBottom(80) : true;
+            store.state.generating.liveIndex = slot.targetMsgIdx;
+            renderAll();
+            if (followBottom) renderer.scrollToBottom(false);
+
+            const chatForPrompt = (isSwipe || isExtend) ? session.lines.slice(1) : session.lines.slice(1, -1);
+            const echoFilter = s.freshPhrasing !== false && !retryNote ? openingFilter(chatForPrompt, isExtend ? 'continue' : type) : null;
+
+            const result = await streamWithRecovery(chatForPrompt, echoFilter, predictionKey);
+            if (!store.isCurrent(gen) || !result) return;
+            await completeTurn(result, owner, echoFilter);
+        } catch (err) {
+            alreadyDeliveredReload = await handleGenerationError(err, session, gen, slot, combinedSignal, renderer);
         } finally {
             globalThis.document?.removeEventListener?.('visibilitychange', onVisTrack);
             globalThis.window?.removeEventListener?.('pagehide', onPageHideTrack);
@@ -843,11 +834,7 @@ export function createTurnRunner({
             if (store.isCurrent(gen)) store.state.generating.submitting = false;
         }
         if (out.status !== 'saved') {
-            if (session.tryId && out.error?.status === 409) {
-                const msg = 'This Try expired after a server restart — discard it to return to your saved story.';
-                store.state.ui.offlineMessage = msg;
-                toast(msg, 'error', 6000);
-            } else if (out.status === 'error' && store.isCurrent(gen)) {
+            if (!handleStaleTryError(session, out.error) && out.status === 'error' && store.isCurrent(gen)) {
                 toast(`Could not save turn: ${out.error?.message || String(out.error || 'Could not save story')}`, 'error');
             }
             if (store.isCurrent(gen)) renderAll();
@@ -866,13 +853,8 @@ export function createTurnRunner({
             systemPrompt,
             prompt,
             responseLength,
-            avatar: session.avatar || '',
-            file: session.file || '',
-            tryId: session.tryId || '',
-            modelName: store.state.models.loadedName || store.state.models.current || '',
+            ...buildModelContextPayload(true),
             ...(schema ? { schema } : {}),
-            ...(store.state.models.capabilities && !store.state.models.switching ? { capabilities: store.state.models.capabilities } : {}),
-            apiType: store.state.models.backend === 'openai-compat' ? 'openai-compat' : 'koboldcpp',
         }, signal).then((res) => {
             if (res?.restored !== true && !isEffectiveHelperRemote()) session.kvDirty = true;
             return String(res?.text || '').trim();
