@@ -40,9 +40,8 @@ import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js
 import { findKoboldBinary, parseLoopbackUrl, safeKill } from '../platform.mjs';
 import {
     chooseDefaultModel,
-    detectKcppStartupStage,
-    readFileSliceUtf8,
     spawnManagedKoboldCpp,
+    waitForManagedKoboldReady,
 } from '../kcpp-launcher.mjs';
 import { downloadKoboldCpp, downloadRecommendedModel } from '../cli/download-ai.mjs';
 
@@ -154,13 +153,13 @@ export function registerSetupRoutes(app, {
         error: '',
     };
     let managedKcppProc = null;
-    let enginePollTimer = null;
+    let enginePollAbort = null;
     let closed = false;
 
     const clearEnginePoll = () => {
-        if (enginePollTimer) {
-            clearInterval(enginePollTimer);
-            enginePollTimer = null;
+        if (enginePollAbort) {
+            enginePollAbort.abort();
+            enginePollAbort = null;
         }
     };
 
@@ -777,85 +776,60 @@ export function registerSetupRoutes(app, {
             return res.status(500).json({ error: safeMsg, engineLaunch });
         }
 
-        const startedAt = Date.now();
         engineLaunch = {
             state: 'starting',
             model: launched.modelBase || path.basename(gguf),
             pct: 12,
-            stage: 'Unpacking KoboldCpp runtime…',
+            stage: 'Unpacking KoboldCpp runtime...',
             error: '',
         };
-        if (launched.proc && !launched.detached) managedKcppProc = launched.proc;
-
-        let exitedEarly = null;
-        launched.proc?.once?.('error', (err) => {
-            if (engineLaunch.state === 'starting') {
-                exitedEarly = err?.message || 'Failed to start KoboldCpp.';
-            }
-        });
-        launched.proc?.once?.('exit', (code, sig) => {
-            if (managedKcppProc === launched.proc) managedKcppProc = null;
-            if (engineLaunch.state === 'starting') {
-                exitedEarly = `KoboldCpp exited before becoming ready (${sig ? `signal ${sig}` : `code ${code ?? 'unknown'}`}). Check depart.log for details.`;
-            }
-        });
+        if (launched.proc && !launched.detached) {
+            managedKcppProc = launched.proc;
+            launched.proc.once?.('exit', () => {
+                if (managedKcppProc === launched.proc) managedKcppProc = null;
+            });
+        }
 
         clearEnginePoll();
-        const deadline = startedAt + 180_000;
-        let polling = false;
-        const pollOnce = async () => {
-            if (polling || closed || engineLaunch.state !== 'starting') return;
-            polling = true;
-            try {
-                if (exitedEarly) {
-                    clearEnginePoll();
-                    engineLaunch = { ...engineLaunch, state: 'error', error: exitedEarly };
-                    return;
-                }
-                const freshLog = launchCfg.logFile ? readFileSliceUtf8(launchCfg.logFile, launched.logStartOffset || 0) : '';
-                const stage = detectKcppStartupStage(freshLog);
-                const elapsedSec = (Date.now() - startedAt) / 1000;
-                const nudge = Math.min(12, Math.floor(elapsedSec / 3));
+        const pollAbort = new AbortController();
+        enginePollAbort = pollAbort;
+        void waitForManagedKoboldReady(launchCfg, {
+            proc: launched.proc,
+            logFile: launchCfg.logFile || '',
+            logStartOffset: launched.logStartOffset || 0,
+            apiPassword: launched.apiPassword || '',
+            timeoutMs: 180_000,
+            pollIntervalMs: 1200,
+            probeTimeoutMs: 1800,
+            probeImmediate: true,
+            unrefTimer: true,
+            signal: pollAbort.signal,
+            ...(setupFetch ? { fetchImpl: setupFetch } : {}),
+            onProgress: ({ pct, label }) => {
+                if (closed || engineLaunch.state !== 'starting') return;
+                engineLaunch = { ...engineLaunch, pct, stage: label };
+            },
+        }).then((res) => {
+            if (enginePollAbort === pollAbort) enginePollAbort = null;
+            if (closed || engineLaunch.state !== 'starting' || res.state === 'aborted') return;
+            if (res.ready) {
                 engineLaunch = {
-                    ...engineLaunch,
-                    pct: Math.min(96, stage.pct + nudge),
-                    stage: stage.label,
+                    state: 'ready',
+                    model: res.model || engineLaunch.model,
+                    pct: 100,
+                    stage: 'Connected and ready',
+                    error: '',
                 };
-                const probe = await probeLocalEndpoint({
-                    backend: 'koboldcpp',
-                    host: launchCfg.kcpp.host,
-                    port: launchCfg.kcpp.port,
-                    apiKey: launched.apiPassword || '',
-                    timeoutMs: 1800,
-                    ...(setupFetch ? { fetchImpl: setupFetch } : {}),
-                });
-                if (probe.ok) {
-                    clearEnginePoll();
-                    engineLaunch = {
-                        state: 'ready',
-                        model: probe.activeModel || engineLaunch.model,
-                        pct: 100,
-                        stage: 'Connected and ready',
-                        error: '',
-                    };
-                    eventBus?.publish('model-changed', { action: 'engine-started' });
-                    return;
-                }
-                if (Date.now() >= deadline) {
-                    clearEnginePoll();
-                    engineLaunch = {
-                        ...engineLaunch,
-                        state: 'error',
-                        error: 'KoboldCpp is taking longer than expected to load. Check depart.log or restart Depart.',
-                    };
-                }
-            } finally {
-                polling = false;
+                eventBus?.publish('model-changed', { action: 'engine-started' });
+                return;
             }
-        };
-        enginePollTimer = setInterval(() => { void pollOnce(); }, 1200);
-        enginePollTimer.unref?.();
-        void pollOnce();
+            const error = res.state === 'spawn-error'
+                ? (res.error?.message || 'Failed to start KoboldCpp.')
+                : res.state === 'exited'
+                    ? `KoboldCpp exited before becoming ready (${res.signal ? `signal ${res.signal}` : `code ${res.code ?? 'unknown'}`}). Check depart.log for details.`
+                    : 'KoboldCpp is taking longer than expected to load. Check depart.log or restart Depart.';
+            engineLaunch = { ...engineLaunch, state: 'error', error };
+        });
 
         return res.status(202).json({ ok: true, engineLaunch });
     }));

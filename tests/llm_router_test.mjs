@@ -1376,3 +1376,286 @@ test('setup routes Gate reauth, concurrent lock 409, and persistApiRouting error
     assert.equal(inMem.routing.helperModel, 'openai/gpt-4.1-mini');
     assert.equal(inMem.routing.remoteTries, 'allow');
 });
+
+test('B-STORY-1: isEffectiveRouteRemote unifies turn-runner & session-flow with server createLlmRouter semantics', async () => {
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createTurnRunner } = await import('../web/js/turn-runner.js');
+    const { createLlmRouter } = await import('../server/relay/llm-router.mjs');
+    const providers = await import('../shared/lib/remote-providers.js');
+
+    // 1. Live session-flow warmUpColdStory regression:
+    //    Hybrid Try where story stays local (storyRoute: 'local', helperRoute: 'api', remoteTries: 'allow'
+    //    -> server sets effectiveTryMode: 'api-warn' due to helper; OR remoteTries: false with storyRoute: 'api')
+    //    MUST NOT treat story route as remote and MUST run local KV warm-up!
+    const runWarmUpCase = async (routing, { tryId = 'try-hyb-1', tryLocalOnly = false } = {}) => {
+        let preReadCalls = 0;
+        let buildPromptCalls = 0;
+        const msgs = [
+            { is_user: true, mes: 'One' },
+            { is_user: false, mes: 'Two' },
+            { is_user: true, mes: 'Three' },
+            { is_user: false, mes: 'Four' },
+        ];
+        const session = {
+            generation: 1,
+            avatar: 'Depart Narrator.png',
+            file: 'Depart Try hybrid-warm',
+            tryId,
+            tryLocalOnly,
+            controller: new AbortController(),
+            lines: [{ chat_metadata: {} }, ...msgs],
+        };
+        const store = {
+            state: {
+                session,
+                generating: { active: false, submitting: false },
+                models: { routing },
+            },
+            isCurrent: (g) => g === session.generation,
+            getMessages: () => msgs,
+        };
+        const flow = createSessionFlow({
+            ctx: {
+                store,
+                api: {
+                    preRead: async () => { preReadCalls++; return { ok: true }; },
+                },
+                toast() {},
+                openModal() {},
+                applyAppearance() {},
+                renderAll() {},
+                renderHeader() {},
+                cleanupTransientStudios() {},
+                persistCurrentStory: async () => ({}),
+                flushPersist: async () => {},
+                saveLastOpenedStory() {},
+                lastNonSystemText: () => 'Four',
+                refreshNameBreakers: async () => {},
+                onReloadCurrentStory: async () => {},
+            },
+            getDeps: () => ({
+                painter: { isPainting: false },
+                turnRunner: {
+                    buildTurnPromptPayload: async () => {
+                        buildPromptCalls++;
+                        return { promptToken: 'tok-warm-1', cardPosition: 1 };
+                    },
+                },
+            }),
+            storyListEl: { innerHTML: '' },
+        });
+        await flow.warmUpColdStory(1);
+        return { buildPromptCalls, preReadCalls };
+    };
+
+    // 1a. Hybrid Try with storyRoute='local', helperRoute='api', remoteTries='allow' (effectiveTryMode='api-warn')
+    const hybStoryLocalTry = await runWarmUpCase({
+        apiEnabled: true,
+        localAvailable: true,
+        storyRoute: 'local',
+        helperRoute: 'api',
+        remoteTries: 'allow',
+        effectiveTryMode: 'api-warn',
+        providerLabel: 'OpenRouter',
+    });
+    assert.equal(hybStoryLocalTry.buildPromptCalls, 1, 'Hybrid Try with local storyRoute must build warm-up prompt');
+    assert.equal(hybStoryLocalTry.preReadCalls, 1, 'Hybrid Try with local storyRoute must run local KV warm-up');
+
+    // 1b. Hybrid Try with remoteTries: false (or 'block'/'auto') even if storyRoute='api'
+    const hybFalseTries = await runWarmUpCase({
+        apiEnabled: true,
+        localAvailable: true,
+        storyRoute: 'api',
+        helperRoute: 'local',
+        remoteTries: false,
+        effectiveTryMode: 'api-warn',
+        providerLabel: 'OpenRouter',
+    });
+    assert.equal(hybFalseTries.preReadCalls, 1, 'Hybrid Try with remoteTries: false must stay local and run KV warm-up');
+
+    // 1c. API-only Try with remoteTries='allow' MUST skip local KV warm-up
+    const apiOnlyTry = await runWarmUpCase({
+        apiEnabled: true,
+        localAvailable: false,
+        storyRoute: 'api',
+        helperRoute: 'api',
+        remoteTries: 'allow',
+        effectiveTryMode: 'api-warn',
+        providerLabel: 'OpenRouter',
+    });
+    assert.equal(apiOnlyTry.preReadCalls, 0, 'API-only Try on remote route must skip local KV warm-up');
+
+    // 2. Live session-flow recoverPendingTurn wait-label regression:
+    //    Hybrid Try with remoteTries='auto' (even if effectiveTryMode is absent) must wait on host GPU, not OpenRouter
+    const seenLabels = [];
+    const recSession = {
+        generation: 1,
+        avatar: 'Depart Narrator.png',
+        file: 'Depart Try rec-1',
+        tryId: 'try-rec-1',
+        tryLocalOnly: false,
+        controller: new AbortController(),
+        lines: [{ chat_metadata: {} }, { is_user: true, mes: 'Hi' }],
+    };
+    const recFlow = createSessionFlow({
+        ctx: {
+            store: {
+                state: {
+                    session: recSession,
+                    generating: { active: false, submitting: false },
+                    models: {
+                        routing: {
+                            apiEnabled: true,
+                            localAvailable: true,
+                            storyRoute: 'api',
+                            helperRoute: 'local',
+                            remoteTries: 'auto',
+                            providerLabel: 'OpenRouter',
+                        },
+                    },
+                },
+                isCurrent: () => true,
+                getMessages: () => recSession.lines.slice(1),
+                pushUndoSnapshot() {},
+            },
+            api: {
+                pendingTurn: async () => ({ id: 'job-rec-1', state: 'queued', type: 'normal', chatLength: 1 }),
+                statusTurn: async () => ({ state: 'done', bytes: 60 }),
+                streamTurn: async () => ({ ok: true, status: 200, headers: new Headers(), body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Done."}}]}\n\ndata: [DONE]\n\n')); c.close(); } }) }),
+                ackTurn: async () => {},
+            },
+            toast() {},
+            openModal() {},
+            applyAppearance() {},
+            renderAll() {},
+            renderHeader() {},
+            cleanupTransientStudios() {},
+            persistCurrentStory: async () => ({}),
+            flushPersist: async () => {},
+            saveLastOpenedStory() {},
+            lastNonSystemText: () => '',
+            refreshNameBreakers: async () => {},
+            onReloadCurrentStory: async () => {},
+        },
+        getDeps: () => ({
+            renderer: { scrollToBottom() {}, updateLiveText() {}, finishLiveReveal: async () => {} },
+            turnRunner: {
+                beginProgress(label) { seenLabels.push(label); },
+                endProgress() {},
+                clearPendingUserTurn() {},
+            },
+        }),
+        storyListEl: { innerHTML: '' },
+    });
+    await recFlow.recoverPendingTurn();
+    assert.ok(seenLabels.some(l => /host's GPU/i.test(l)), `Hybrid Try recoverPendingTurn must wait on local GPU, got ${JSON.stringify(seenLabels)}`);
+    assert.ok(!seenLabels.some(l => /OpenRouter/i.test(l)), `Hybrid Try recoverPendingTurn must NOT show remote provider, got ${JSON.stringify(seenLabels)}`);
+
+    // 3. Live turn-runner helper kvDirty check matches server routing in Hybrid Try
+    const trSession = {
+        generation: 1,
+        avatar: 'Depart Narrator.png',
+        file: 'Depart Try tr-1',
+        tryId: 'try-tr-1',
+        tryLocalOnly: false,
+        kvDirty: false,
+        controller: new AbortController(),
+        lines: [{ chat_metadata: {} }],
+    };
+    const runner = createTurnRunner({
+        ctx: {
+            store: {
+                state: {
+                    session: trSession,
+                    account: { handle: 'admin', isAdmin: true },
+                    generating: { active: false, submitting: false },
+                    models: {
+                        backend: 'koboldcpp',
+                        routing: {
+                            apiEnabled: true,
+                            localAvailable: false,
+                            storyRoute: 'api',
+                            helperRoute: 'api',
+                            remoteTries: 'block',
+                        },
+                    },
+                },
+                isCurrent: () => true,
+                getMessages: () => [],
+            },
+            api: {
+                helper: async () => ({ text: 'ok', restored: false }),
+            },
+            toast() {},
+            renderAll() {},
+            persistCurrentStory: async () => ({}),
+            flushPersist: async () => {},
+            getActiveBookContext: () => ({ characterBooks: [], wiSettings: {} }),
+            lastNonSystemText: () => '',
+            refreshNameBreakers: async () => {},
+            onReloadCurrentStory: async () => {},
+        },
+        readProgressEl: { hidden: true },
+        readProgressLabelEl: { textContent: '' },
+        readProgressTimeEl: { textContent: '' },
+    });
+    await runner.runFaithfulHelper({ systemPrompt: 's', prompt: 'p' });
+    assert.equal(trSession.kvDirty, true, 'remoteTries: block must not be misclassified as remote in turn-runner');
+
+    // 4. Exhaustive parity matrix: shared/lib/remote-providers.js isEffectiveRouteRemote === createLlmRouter.resolve()
+    assert.equal(typeof providers.isEffectiveRouteRemote, 'function', 'shared/lib/remote-providers.js must export isEffectiveRouteRemote');
+    const { isEffectiveRouteRemote } = providers;
+
+    const fakeLocal = { capabilities: { backend: 'koboldcpp' } };
+    const fakeRemote = {
+        model: 'anthropic/claude-sonnet-4.6',
+        helperModel: 'openai/gpt-4.1-mini',
+        capabilities: { provider: 'openrouter', protocol: 'openai-chat', isPrivateEndpoint: false, providerHost: 'openrouter.ai' },
+        effectiveContextFor: () => 32768,
+    };
+
+    for (const hasLocal of [false, true]) {
+        for (const apiEnabled of [false, true]) {
+            for (const storyRoute of ['local', 'api']) {
+                for (const helperRoute of ['local', 'api']) {
+                    for (const remoteTries of ['auto', 'allow', 'block']) {
+                        const router = createLlmRouter({
+                            localEngine: hasLocal ? fakeLocal : null,
+                            remoteEngine: apiEnabled ? fakeRemote : null,
+                            hasLocal,
+                            apiConfig: { enabled: apiEnabled, storyRoute, helperRoute, remoteTries },
+                        });
+                        const status = router.getStatus({ isAdmin: true });
+                        for (const purpose of ['story', 'helper']) {
+                            for (const isTry of [false, true]) {
+                                for (const tryLocalOnly of [false, true]) {
+                                    const resolved = router.resolve(purpose, {
+                                        isTry,
+                                        heldStory: tryLocalOnly ? { localOnly: true } : null,
+                                    });
+                                    const expectedRemote = Boolean(resolved.ok && resolved.isRemote);
+                                    const actualRemote = isEffectiveRouteRemote(status, { purpose, isTry, tryLocalOnly });
+                                    assert.equal(
+                                        actualRemote,
+                                        expectedRemote,
+                                        `Mismatch for hasLocal=${hasLocal} api=${apiEnabled} story=${storyRoute} helper=${helperRoute} remoteTries=${remoteTries} purpose=${purpose} isTry=${isTry} tryLocalOnly=${tryLocalOnly}`,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Additional edge shapes: boolean remoteTries, pre-resolved { effective / mode / isRemote }, null/disabled
+    assert.equal(isEffectiveRouteRemote(null), false);
+    assert.equal(isEffectiveRouteRemote({ effective: 'api' }), true);
+    assert.equal(isEffectiveRouteRemote({ effective: 'local' }), false);
+    assert.equal(isEffectiveRouteRemote({ mode: 'api' }), true);
+    assert.equal(isEffectiveRouteRemote({ mode: 'api' }, { isTry: true, tryLocalOnly: true }), false);
+    assert.equal(isEffectiveRouteRemote({ mode: 'local' }), false);
+    assert.equal(isEffectiveRouteRemote({ apiEnabled: true, localAvailable: true, storyRoute: 'api', remoteTries: false }, { isTry: true }), false);
+    assert.equal(isEffectiveRouteRemote({ apiEnabled: true, localAvailable: true, storyRoute: 'api', remoteTries: true }, { isTry: true }), true);
+});

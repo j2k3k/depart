@@ -9,6 +9,7 @@
 import { escapeHtml, trimToLastSentence } from '../../shared/lib/text.js';
 import { CARD_EXTRA_FIELDS, createDefaultCardEntry } from '../../shared/lib/cards.js';
 import { forkMetadata } from '../../shared/lib/memory.js';
+import { isEffectiveRouteRemote } from '../../shared/lib/remote-providers.js';
 import { anySignal } from './api.js';
 import { resumePendingTurn } from './stream.js';
 import { createTurnSlot, applyTurnDelta, rollbackTurnSlot, finalizeTurnOnError } from './turn-runner.js';
@@ -71,8 +72,12 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
             renderer.scrollToBottom(false);
             const pendingWaitLabel = () => {
                 const r = store.state.models?.routing;
-                const lockedLocal = Boolean(session.tryId && (session.tryLocalOnly || r?.effectiveTryMode === 'local'));
-                return (r?.apiEnabled && r.storyRoute === 'api' && !lockedLocal)
+                const remoteStory = isEffectiveRouteRemote(r, {
+                    purpose: 'story',
+                    isTry: Boolean(session.tryId),
+                    tryLocalOnly: Boolean(session.tryLocalOnly),
+                });
+                return remoteStory
                     ? `Waiting for ${r.providerLabel || 'remote API'}…`
                     : "Waiting for the host's GPU…";
             };
@@ -140,12 +145,11 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
         const { session } = store.state;
         const { painter, turnRunner } = deps();
         const routing = store.state.models?.routing;
-        const remoteStory = Boolean(
-            routing?.apiEnabled
-            && (session.tryId
-                ? (!session.tryLocalOnly && routing.effectiveTryMode === 'api-warn')
-                : routing.storyRoute === 'api'),
-        );
+        const remoteStory = isEffectiveRouteRemote(routing, {
+            purpose: 'story',
+            isTry: Boolean(session.tryId),
+            tryLocalOnly: Boolean(session.tryLocalOnly),
+        });
         if (remoteStory) return;
         if (!store.isCurrent(gen) || store.state.generating.active || painter.isPainting) return;
         const msgs = store.getMessages();

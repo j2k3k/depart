@@ -4,6 +4,7 @@
  */
 import { formatInput, trimToLastSentence } from '../../shared/lib/text.js';
 import { openingFilter, ideasPrompt, expandRequest, readExpansion, parseMoves } from '../../shared/lib/gameplay.js';
+import { isEffectiveRouteRemote } from '../../shared/lib/remote-providers.js';
 import { transactLines } from './persistence.js';
 import { anySignal, sleep } from './api.js';
 import { isAppLocked } from './gate-ui.js';
@@ -274,23 +275,19 @@ export function createTurnRunner({
     }
 
     function isEffectiveStoryRemote() {
-        const r = store.state.models?.routing;
-        if (!r?.apiEnabled) return false;
-        if (store.state.session?.tryId) {
-            if (store.state.session.tryLocalOnly) return false;
-            return r.remoteTries === 'allow' ? r.storyRoute === 'api' : !r.localAvailable;
-        }
-        return r.storyRoute === 'api';
+        return isEffectiveRouteRemote(store.state.models?.routing, {
+            purpose: 'story',
+            isTry: Boolean(store.state.session?.tryId),
+            tryLocalOnly: Boolean(store.state.session?.tryLocalOnly),
+        });
     }
 
     function isEffectiveHelperRemote() {
-        const r = store.state.models?.routing;
-        if (!r?.apiEnabled) return false;
-        if (store.state.session?.tryId) {
-            if (store.state.session.tryLocalOnly) return false;
-            return r.remoteTries === 'allow' ? r.helperRoute === 'api' : !r.localAvailable;
-        }
-        return r.helperRoute === 'api';
+        return isEffectiveRouteRemote(store.state.models?.routing, {
+            purpose: 'helper',
+            isTry: Boolean(store.state.session?.tryId),
+            tryLocalOnly: Boolean(store.state.session?.tryLocalOnly),
+        });
     }
 
     function waitingLabelForCurrentRoute() {
@@ -894,7 +891,7 @@ export function createTurnRunner({
             const data = await api.listModels();
             applyModelsPayload(data);
             const skipProps = data.backend === 'none'
-                || Boolean(data.routing?.apiEnabled && data.routing.storyRoute === 'api');
+                || isEffectiveRouteRemote(data.routing, { purpose: 'story', isTry: false });
             if (!data.nCtx && !skipProps) {
                 const p = await api.props().catch(() => null);
                 if (p?.default_generation_settings?.n_ctx) store.state.nCtx = p.default_generation_settings.n_ctx;

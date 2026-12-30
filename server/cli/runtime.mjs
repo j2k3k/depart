@@ -17,13 +17,12 @@ import {
 import { fetchJsonQuiet } from '../util.mjs';
 import {
     chooseDefaultModel,
-    detectKcppStartupStage,
     readFileSliceUtf8,
     spawnManagedKoboldCpp,
+    waitForManagedKoboldReady,
 } from '../kcpp-launcher.mjs';
 import { RESTART_EXIT_CODE } from '../updater.mjs';
 import { PROJECT_ROOT, loadCliConfig, parseCommandArgs, readOrCreateSecret } from './prompts.mjs';
-export { detectKcppStartupStage };
 import {
     discoverTailscaleHost,
     gateHostDriftWarning,
@@ -323,23 +322,16 @@ export async function runStart(argv) {
                 const kcppProc = launched.proc;
                 const logStartOffset = launched.logStartOffset;
                 if (!detachKcpp) foregroundKcppProc = kcppProc;
-                let kcppSpawnError = null;
-                let kcppExitInfo = null;
-                let notifyKcppEnded;
-                const kcppEnded = new Promise((resolve) => { notifyKcppEnded = resolve; });
-                kcppProc.once('error', (err) => { kcppSpawnError = err; notifyKcppEnded(); });
-                kcppProc.once('exit', (code, signal) => { kcppExitInfo = { code, signal }; notifyKcppEnded(); });
 
                 const isTty = Boolean(process.stdout.isTTY);
                 const startedAt = Date.now();
                 let lastLoggedStage = '';
-                let kcppReady = false;
-                let tick = 0;
+                let lastTick = 0;
                 const drawProgress = (pct, label, done = false) => {
                     const elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
                     if (isTty) {
-                        const frame = done ? 'OK' : SPINNER_FRAMES[tick % SPINNER_FRAMES.length];
-                        const suffix = done ? `(${elapsed}s)` : `(${elapsed}s — please wait)`;
+                        const frame = done ? 'OK' : SPINNER_FRAMES[lastTick % SPINNER_FRAMES.length];
+                        const suffix = done ? `(${elapsed}s)` : `(${elapsed}s - please wait)`;
                         process.stdout.write(`\r   ${formatStartupBar(pct, frame)}  ${label} ${suffix}      `);
                         if (done) process.stdout.write('\n');
                     } else if (done || label !== lastLoggedStage) {
@@ -349,43 +341,35 @@ export async function runStart(argv) {
                 };
 
                 drawProgress(10, 'Unpacking KoboldCpp runtime...');
-                const deadline = startedAt + 180_000;
-                while (Date.now() < deadline) {
-                    if (kcppSpawnError || kcppExitInfo) break;
-                    let timer;
-                    await Promise.race([
-                        new Promise((r) => { timer = setTimeout(r, 750); }),
-                        kcppEnded,
-                    ]);
-                    clearTimeout(timer);
-                    tick++;
-                    if (kcppSpawnError || kcppExitInfo) break;
-
-                    const freshLog = readFileSliceUtf8(cfg.logFile, logStartOffset);
-                    const stage = detectKcppStartupStage(freshLog);
-                    const elapsedSec = (Date.now() - startedAt) / 1000;
-                    const nudge = Math.min(12, Math.floor(elapsedSec / 3));
-                    drawProgress(Math.min(96, stage.pct + nudge), stage.label);
-
-                    if (tick % 2 === 0 || stage.pct >= 90) {
-                        const check = await probeLlmBackend(cfg, { apiKey: apiPassword, timeoutMs: 2000 });
-                        if (check.running && /koboldcpp\//i.test(String(check.loadedModel || ''))) {
-                            drawProgress(100, `KoboldCpp ready on ${cfg.kcpp.host}:${cfg.kcpp.port}`, true);
-                            kcppReady = true;
-                            break;
-                        }
+                const readiness = await waitForManagedKoboldReady(cfg, {
+                    proc: kcppProc,
+                    logFile: cfg.logFile,
+                    logStartOffset,
+                    apiPassword,
+                    timeoutMs: 180_000,
+                    pollIntervalMs: 750,
+                    probeEveryTicks: 2,
+                    probeTimeoutMs: 2000,
+                    probeImpl: () => probeLlmBackend(cfg, { apiKey: apiPassword, timeoutMs: 2000 }),
+                    onProgress: ({ pct, label, tick }) => {
+                        lastTick = tick;
+                        drawProgress(pct, label);
+                    },
+                });
+                if (readiness.ready) {
+                    drawProgress(100, `KoboldCpp ready on ${cfg.kcpp.host}:${cfg.kcpp.port}`, true);
+                } else {
+                    if (isTty) process.stdout.write('\n');
+                    if (readiness.state === 'spawn-error') {
+                        console.error(`Warning: Failed to launch KoboldCpp (${cfg.kcpp.binary}): ${readiness.error?.message || 'spawn error'}. Check ${cfg.logFile}`);
+                    } else if (readiness.state === 'exited') {
+                        const detail = readiness.signal ? `signal ${readiness.signal}` : `exit code ${readiness.code ?? 'unknown'}`;
+                        console.error(`Warning: KoboldCpp exited early (${detail}) before becoming ready. Check ${cfg.logFile}`);
+                        printRecentLogTail(cfg.logFile, logStartOffset);
+                    } else {
+                        console.warn(`Warning: KoboldCpp did not become ready within 180s on ${cfg.kcpp.host}:${cfg.kcpp.port}; starting Depart anyway. Check ${cfg.logFile}`);
+                        printRecentLogTail(cfg.logFile, logStartOffset);
                     }
-                }
-                if (isTty && !kcppReady) process.stdout.write('\n');
-                if (kcppSpawnError) {
-                    console.error(`Warning: Failed to launch KoboldCpp (${cfg.kcpp.binary}): ${kcppSpawnError.message}. Check ${cfg.logFile}`);
-                } else if (kcppExitInfo) {
-                    const detail = kcppExitInfo.signal ? `signal ${kcppExitInfo.signal}` : `exit code ${kcppExitInfo.code ?? 'unknown'}`;
-                    console.error(`Warning: KoboldCpp exited early (${detail}) before becoming ready. Check ${cfg.logFile}`);
-                    printRecentLogTail(cfg.logFile, logStartOffset);
-                } else if (!kcppReady) {
-                    console.warn(`Warning: KoboldCpp did not become ready within 180s on ${cfg.kcpp.host}:${cfg.kcpp.port}; starting Depart anyway. Check ${cfg.logFile}`);
-                    printRecentLogTail(cfg.logFile, logStartOffset);
                 }
             } else {
                 console.log('-- Note: KoboldCpp binary or .gguf model not found; starting Depart UI/API without auto-launching KoboldCpp.');

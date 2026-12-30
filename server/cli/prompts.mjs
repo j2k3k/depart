@@ -2,14 +2,13 @@
  * Shared Depart CLI argument parsing, config loading, unified secret-file reading,
  * masked interactive prompting, and account summary formatting.
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs as nodeParseArgs } from 'node:util';
 import { DEFAULT_PORTS, parsePort, resolveConfig } from '../config.mjs';
-import { atomicWriteFileSync } from '../platform.mjs';
+import { readOrCreateSecretFile } from '../util.mjs';
 import { clampPasswordMinLength } from '../gate/password.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -123,20 +122,8 @@ function readRegularSecretFile(rawPath, {
     return secret;
 }
 
-export function readOrCreateSecret(filePath) {
-    try {
-        const lst = fs.lstatSync(filePath);
-        if (!lst.isFile()) {
-            throw new Error(`Refusing to use non-regular or symlinked secret file: ${filePath}`);
-        }
-        const val = fs.readFileSync(filePath, 'utf8').trim();
-        if (val) return val;
-    } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
-    }
-    const secret = crypto.randomBytes(24).toString('hex');
-    atomicWriteFileSync(filePath, secret, { mode: 0o600 });
-    return secret;
+export function readOrCreateSecret(filePath, options) {
+    return readOrCreateSecretFile(filePath, options);
 }
 
 async function promptMaskedLine(label) {

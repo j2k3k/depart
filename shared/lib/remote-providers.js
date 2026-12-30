@@ -179,3 +179,62 @@ export function filterRemoteModels(models, query = '', limit = 40) {
         totalAll: list.length,
     };
 }
+
+/**
+ * Resolves whether the effective LLM route for `purpose` ('story' | 'helper')
+ * targets a remote API, matching server `createLlmRouter.resolveTargetMode`.
+ * Accepts either a router status object (`store.state.models.routing`) or a
+ * pre-resolved route descriptor (`{ effective }` / `{ mode }` / `{ isRemote }`).
+ */
+export function isEffectiveRouteRemote(route, {
+    purpose = 'story',
+    isTry = false,
+    tryLocalOnly = false,
+} = {}) {
+    if (!route || typeof route !== 'object') return false;
+    const lockedLocal = Boolean(isTry && (tryLocalOnly || route.tryLocalOnly || route.localOnly));
+
+    if (route.apiEnabled === undefined) {
+        if (lockedLocal) return false;
+        if (typeof route.isRemote === 'boolean') return route.isRemote;
+        const resolved = String(route.effective || route.mode || '').trim().toLowerCase();
+        if (resolved === 'api' || resolved === 'remote') return true;
+        if (resolved === 'local') return false;
+        return false;
+    }
+
+    if (!route.apiEnabled) return false;
+    if (lockedLocal) return false;
+
+    const p = purpose === 'helper' ? 'helper' : 'story';
+    const explicitRoute = String((p === 'helper' ? route.helperRoute : route.storyRoute) || '').trim().toLowerCase();
+
+    if (isTry && route.localAvailable === undefined) {
+        const effTry = String(route.effectiveTryMode || '').trim().toLowerCase();
+        if (effTry === 'local' || effTry === 'api-blocked' || effTry === 'unavailable') return false;
+    }
+
+    const localAvailable = route.localAvailable === undefined
+        ? (explicitRoute === 'local')
+        : Boolean(route.localAvailable);
+
+    if (isTry) {
+        let triesPolicy;
+        if (route.remoteTries === false) {
+            triesPolicy = 'block';
+        } else if (route.remoteTries === true) {
+            triesPolicy = 'allow';
+        } else {
+            const raw = String(route.remoteTries || '').trim().toLowerCase();
+            triesPolicy = REMOTE_TRIES_MODES.includes(raw) ? raw : 'auto';
+        }
+
+        if (triesPolicy === 'block') return false;
+        if (triesPolicy === 'auto') return !localAvailable;
+        if (explicitRoute === 'api') return true;
+        return !localAvailable;
+    }
+
+    if (explicitRoute === 'api') return true;
+    return !localAvailable;
+}

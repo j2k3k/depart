@@ -2,13 +2,14 @@
  * Standalone server utilities for path confinement, backend auth headers,
  * and PNG tEXt character card parsing (zero native dependencies).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import sanitize from 'sanitize-filename';
-import { isPathContained } from './platform.mjs';
+import { atomicWriteFileSync, isPathContained, safeChmodSync, safeMkdirSync } from './platform.mjs';
 
-export { atomicWriteFileSync } from './platform.mjs';
+export { atomicWriteFileSync };
 
 export function isPathUnderParent(parent, child) {
     return isPathContained(parent, child, { allowEqual: false });
@@ -89,6 +90,91 @@ export function readRegularSecret(filePath, { existsSync = fs.existsSync } = {})
     } catch {
         return '';
     }
+}
+
+/**
+ * Fail-closed regular-file secret reader/creator.
+ * Reads an existing non-symlink secret file (refusing symlinks, directories, and
+ * other non-regular files) or creates a new 0600 secret file with O_NOFOLLOW + wx.
+ */
+export function readOrCreateSecretFile(filePath, options = {}) {
+    if (!filePath || typeof filePath !== 'string') {
+        throw new Error('Secret file path is required.');
+    }
+    const opts = typeof options === 'number' ? { bytes: options } : (options || {});
+    const bytes = Number.isInteger(opts.bytes) && opts.bytes > 0 ? opts.bytes : 24;
+    const encoding = typeof opts.encoding === 'string' && opts.encoding ? opts.encoding : 'hex';
+    const trailingNewline = Boolean(opts.trailingNewline);
+    const mode = opts.mode ?? 0o600;
+    const dirMode = opts.dirMode ?? 0o700;
+    const noFollow = typeof fs.constants?.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+
+    const assertRegular = () => {
+        const lst = fs.lstatSync(filePath);
+        if (!lst.isFile() || lst.isSymbolicLink()) {
+            throw new Error(`Refusing to use non-regular or symlinked secret file: ${filePath}`);
+        }
+    };
+
+    const readExistingNoFollow = () => {
+        const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+        try {
+            const fst = fs.fstatSync(fd);
+            if (!fst.isFile()) {
+                throw new Error(`Refusing to use non-regular or symlinked secret file: ${filePath}`);
+            }
+            return fs.readFileSync(fd, 'utf8').trim();
+        } finally {
+            fs.closeSync(fd);
+        }
+    };
+
+    let existingRegular = false;
+    try {
+        assertRegular();
+        existingRegular = true;
+        const val = readExistingNoFollow();
+        if (val) return val;
+    } catch (err) {
+        if (err?.code === 'ELOOP') {
+            throw new Error(`Refusing to use non-regular or symlinked secret file: ${filePath}`);
+        }
+        if (err?.code !== 'ENOENT') throw err;
+    }
+
+    const secret = crypto.randomBytes(bytes).toString(encoding);
+    const payload = trailingNewline ? `${secret}\n` : secret;
+    safeMkdirSync(path.dirname(filePath), { mode: dirMode });
+
+    if (!existingRegular) {
+        try {
+            const fd = fs.openSync(
+                filePath,
+                fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+                mode,
+            );
+            try {
+                fs.writeFileSync(fd, payload, 'utf8');
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
+            safeChmodSync(filePath, mode);
+            return secret;
+        } catch (err) {
+            if (err?.code === 'ELOOP') {
+                throw new Error(`Refusing to use non-regular or symlinked secret file: ${filePath}`);
+            }
+            if (err?.code !== 'EEXIST') throw err;
+            assertRegular();
+            const val = readExistingNoFollow();
+            if (val) return val;
+        }
+    }
+
+    assertRegular();
+    atomicWriteFileSync(filePath, payload, { mode });
+    return secret;
 }
 
 /** Resolves an existing path via `realpathSync`, falling back to `path.resolve` if absent. */

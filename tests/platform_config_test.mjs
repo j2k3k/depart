@@ -1776,7 +1776,7 @@ test('Installer redesign, SFW model catalog, CLI setup wizard, POSIX/Windows scr
     }
 
     // 3a. KoboldCpp startup stage detection + OS-aware gpuLayers auto-fit (-1 on Windows/Linux, 99 on macOS)
-    const { detectKcppStartupStage } = await import('../server/cli/runtime.mjs');
+    const { detectKcppStartupStage } = await import('../server/kcpp-launcher.mjs');
     assert.equal(detectKcppStartupStage('').pct, 10);
     assert.equal(detectKcppStartupStage('Welcome to KoboldCpp 1.127.1').pct, 22);
     assert.equal(detectKcppStartupStage('llm_load_tensors: offloaded 48/48 layers to CUDA0').pct, 46);
@@ -3392,4 +3392,330 @@ test('E1 setup voice preview overflow: Content-Length cap, >2 MiB chunked overfl
     assert.equal(upstreamErr.ok, false);
     assert.equal(upstreamErr.status, 502);
     assert.match(upstreamErr.error, /HTTP 500/);
+});
+
+test('B-SETUP-4: readOrCreateSecretFile and callers fail closed on symlinks and preserve secret semantics', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-bsetup4-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    const { spawnManagedKoboldCpp } = await import('../server/kcpp-launcher.mjs');
+    const { readOrCreateSecret } = await import('../server/cli/prompts.mjs');
+    const util = await import('../server/util.mjs');
+
+    // 1. spawnManagedKoboldCpp MUST fail closed when passwordFile or adminPasswordFile is a symlink (never clobber it)
+    const modelsDir = path.join(tmp, 'models');
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const fakeGguf = path.join(modelsDir, 'starter.gguf');
+    fs.writeFileSync(fakeGguf, Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(32, 0)]));
+    const outsideTarget = path.join(tmp, 'outside-secret.txt');
+    fs.writeFileSync(outsideTarget, 'outside-do-not-read\n', { mode: 0o600 });
+
+    const symApiPw = path.join(modelsDir, '.kcpp-password');
+    fs.symlinkSync(outsideTarget, symApiPw);
+    const normalAdminPw = path.join(modelsDir, '.kcpp-admin-password');
+    fs.writeFileSync(normalAdminPw, 'existing-admin-secret\n', { mode: 0o600 });
+
+    const baseCfg = {
+        dataRoot: path.join(tmp, 'data'),
+        modelsDir,
+        logFile: path.join(tmp, 'depart.log'),
+        kcpp: {
+            binary: path.join(tmp, 'nonexistent-kcpp-bin'),
+            adminDir: path.join(modelsDir, 'kcpp-admin'),
+            adminPasswordFile: normalAdminPw,
+            passwordFile: symApiPw,
+            apiKey: '',
+            contextSize: 8192,
+            gpuLayers: 0,
+            threads: 2,
+            port: 59990,
+            host: '127.0.0.1',
+            batchSize: 512,
+            defaultGenAmt: 256,
+            useMlock: false,
+        },
+    };
+
+    let leakedProc = null;
+    try {
+        assert.throws(() => {
+            const res = spawnManagedKoboldCpp(baseCfg, { gguf: fakeGguf, detach: false });
+            leakedProc = res?.proc || null;
+            leakedProc?.once?.('error', () => {});
+        }, /non-regular or symlinked/i, 'spawnManagedKoboldCpp must refuse symlinked passwordFile');
+    } finally {
+        try { leakedProc?.kill?.('SIGKILL'); } catch { /* ignore */ }
+    }
+    assert.equal(fs.lstatSync(symApiPw).isSymbolicLink(), true, 'symlinked passwordFile must remain untouched');
+    assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'outside-do-not-read\n', 'symlink target must remain untouched');
+
+    // Dangling symlink on adminPasswordFile must also be refused fail-closed
+    const symAdminPw = path.join(modelsDir, '.kcpp-admin-dangling');
+    fs.symlinkSync(path.join(tmp, 'does-not-exist.txt'), symAdminPw);
+    leakedProc = null;
+    try {
+        assert.throws(() => {
+            const res = spawnManagedKoboldCpp(
+                { ...baseCfg, kcpp: { ...baseCfg.kcpp, adminPasswordFile: symAdminPw, passwordFile: normalAdminPw } },
+                { gguf: fakeGguf, detach: false },
+            );
+            leakedProc = res?.proc || null;
+            leakedProc?.once?.('error', () => {});
+        }, /non-regular or symlinked/i, 'spawnManagedKoboldCpp must refuse dangling symlink adminPasswordFile');
+    } finally {
+        try { leakedProc?.kill?.('SIGKILL'); } catch { /* ignore */ }
+    }
+    assert.equal(fs.lstatSync(symAdminPw).isSymbolicLink(), true, 'dangling symlink must not be clobbered');
+    assert.equal(fs.existsSync(path.join(tmp, 'does-not-exist.txt')), false, 'dangling symlink target must not be created');
+
+    // 2. Unified readOrCreateSecretFile exported from server/util.mjs
+    assert.equal(typeof util.readOrCreateSecretFile, 'function', 'server/util.mjs must export readOrCreateSecretFile');
+
+    const freshPath = path.join(tmp, 'nested', 'secret-hex');
+    const createdHex = util.readOrCreateSecretFile(freshPath);
+    assert.match(createdHex, /^[0-9a-f]{48}$/, 'default secret is 24 random bytes as 48-char hex');
+    assert.equal(util.readOrCreateSecretFile(freshPath), createdHex, 're-reading returns exact persisted secret');
+    if (process.platform !== 'win32') {
+        assert.equal(fs.lstatSync(freshPath).mode & 0o777, 0o600, 'new secret file must be 0600');
+    }
+
+    // Trailing newline and custom bytes/encoding options
+    const nlPath = path.join(tmp, 'secret-nl');
+    const createdNl = util.readOrCreateSecretFile(nlPath, { bytes: 24, encoding: 'hex', trailingNewline: true });
+    assert.equal(fs.readFileSync(nlPath, 'utf8'), `${createdNl}\n`);
+    assert.equal(util.readOrCreateSecretFile(nlPath), createdNl);
+
+    const b64Path = path.join(tmp, 'secret-b64');
+    const createdB64 = util.readOrCreateSecretFile(b64Path, { bytes: 18, encoding: 'base64' });
+    assert.equal(Buffer.from(createdB64, 'base64').length, 18);
+    assert.equal(util.readOrCreateSecretFile(b64Path, { bytes: 18, encoding: 'base64' }), createdB64);
+
+    // Empty regular file regenerates cleanly
+    const emptyPath = path.join(tmp, 'secret-empty');
+    fs.writeFileSync(emptyPath, '   \n', { mode: 0o600 });
+    const regen = util.readOrCreateSecretFile(emptyPath);
+    assert.match(regen, /^[0-9a-f]{48}$/);
+    assert.equal(util.readOrCreateSecretFile(emptyPath), regen);
+
+    // Symlink, dangling symlink, and directory refusal on both readOrCreateSecretFile and readOrCreateSecret
+    const dirPath = path.join(tmp, 'secret-dir');
+    fs.mkdirSync(dirPath);
+    for (const badPath of [symApiPw, symAdminPw, dirPath]) {
+        assert.throws(() => util.readOrCreateSecretFile(badPath), /non-regular or symlinked/i);
+        assert.throws(() => readOrCreateSecret(badPath), /non-regular or symlinked/i);
+    }
+});
+
+test('B-SETUP-5: waitForManagedKoboldReady enforces /koboldcpp\\//i identity, exit, abort, timeout, and setup-routes parity', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-bsetup5-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Live POST /api/setup/start-engine must NOT flip to 'ready' on ReadOnly or non-KoboldCpp model responses
+    const modelsDir = path.join(tmp, 'models');
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const fakeBin = path.join(modelsDir, process.platform === 'win32' ? 'koboldcpp.exe' : 'koboldcpp-mac-arm64');
+    fs.writeFileSync(fakeBin, '#!/bin/sh\n');
+    fs.chmodSync(fakeBin, 0o755);
+    const fakeGguf = path.join(modelsDir, 'starter.gguf');
+    fs.writeFileSync(fakeGguf, Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(64, 0)]));
+    const cfgPath = path.join(tmp, 'config.local.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+        modelsDir,
+        kcpp: { backend: 'koboldcpp', host: '127.0.0.1', port: 59989, binary: fakeBin, defaultModel: fakeGguf },
+    }, null, 2));
+
+    let mode = 'offline';
+    let fakeProcListeners = {};
+    const srv = await createDepartServer({
+        port: 0,
+        dataRoot: path.join(tmp, 'data'),
+        configPath: cfgPath,
+        modelsDir,
+        disableRelay: true,
+        disableTidy: true,
+        setupProbeTargets: [],
+        setupFetch: async (url) => {
+            if (!String(url).includes('127.0.0.1:59989/api/v1/model')) throw new Error('ECONNREFUSED');
+            if (mode === 'offline') throw new Error('ECONNREFUSED');
+            if (mode === 'readonly') {
+                return new Response(JSON.stringify({ result: 'ReadOnly' }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (mode === 'foreign') {
+                return new Response(JSON.stringify({ result: 'other-server/llama-8b' }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ result: 'koboldcpp/starter' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+        launchKoboldImpl: (_cfg, opts) => {
+            mode = 'readonly';
+            fakeProcListeners = {};
+            return {
+                proc: {
+                    once(ev, fn) { fakeProcListeners[ev] = fn; },
+                    off(ev) { delete fakeProcListeners[ev]; },
+                },
+                modelPath: opts.gguf,
+                modelBase: path.basename(opts.gguf),
+                logStartOffset: 0,
+                detached: true,
+                apiPassword: '',
+                adminPassword: '',
+            };
+        },
+        log: () => {},
+        relayLog: () => {},
+    });
+    t.after(async () => { await srv.close().catch(() => {}); });
+    const port = await srv.listen();
+    const base = `http://127.0.0.1:${port}`;
+
+    const startRes = await fetch(`${base}/api/setup/start-engine`, { method: 'POST' });
+    assert.equal(startRes.status, 202);
+
+    // Wait briefly while mock returns { result: 'ReadOnly' } -> must stay 'starting'
+    await new Promise(r => setTimeout(r, 120));
+    const stReadOnly = await fetch(`${base}/api/setup/status`).then(r => r.json());
+    assert.equal(stReadOnly.engineLaunch.state, 'starting', 'ReadOnly response must NOT mark KoboldCpp ready');
+
+    // Switch to non-KoboldCpp model identity -> must still stay 'starting'
+    mode = 'foreign';
+    await new Promise(r => setTimeout(r, 120));
+    const stForeign = await fetch(`${base}/api/setup/status`).then(r => r.json());
+    assert.equal(stForeign.engineLaunch.state, 'starting', 'non-koboldcpp/ model identity must NOT mark KoboldCpp ready');
+
+    // Emit early exit -> must transition to 'error' immediately without waiting 180s
+    fakeProcListeners.exit?.(1, null);
+    let stExited = null;
+    for (let i = 0; i < 20; i++) {
+        stExited = await fetch(`${base}/api/setup/status`).then(r => r.json());
+        if (stExited.engineLaunch?.state === 'error') break;
+        await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(stExited?.engineLaunch?.state, 'error', `early process exit must move engineLaunch to error, got ${JSON.stringify(stExited?.engineLaunch)}`);
+    assert.match(stExited.engineLaunch.error, /exited before becoming ready/i);
+
+    // 2. Direct unit tests for unified waitForManagedKoboldReady in server/kcpp-launcher.mjs
+    const launcher = await import('../server/kcpp-launcher.mjs');
+    assert.equal(typeof launcher.waitForManagedKoboldReady, 'function', 'server/kcpp-launcher.mjs must export waitForManagedKoboldReady');
+
+    const { EventEmitter } = await import('node:events');
+    const logPath = path.join(tmp, 'kcpp.log');
+    fs.writeFileSync(logPath, 'Welcome to KoboldCpp\nStarting Kobold API\n');
+
+    // 2a. Ignores non-koboldcpp/ identities and resolves when koboldcpp/ appears
+    const responses = [
+        { ok: true, activeModel: '' },
+        { ok: true, activeModel: 'other/model' },
+        { ok: true, activeModel: 'KoboldCpp/Starter-8B' },
+    ];
+    let probeCalls = 0;
+    const progressStages = [];
+    const okRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: new EventEmitter(),
+        logFile: logPath,
+        logStartOffset: 0,
+        pollIntervalMs: 15,
+        timeoutMs: 2000,
+        probeImmediate: true,
+        probeImpl: async () => responses[Math.min(probeCalls++, responses.length - 1)],
+        onProgress: (p) => progressStages.push(p),
+    });
+    assert.equal(okRes.ready, true);
+    assert.equal(okRes.state, 'ready');
+    assert.equal(okRes.model, 'KoboldCpp/Starter-8B');
+    assert.ok(probeCalls >= 3);
+    assert.ok(progressStages.length >= 1);
+
+    // 2b. Early process exit wakes immediately
+    const exitProc = new EventEmitter();
+    setTimeout(() => exitProc.emit('exit', 137, 'SIGKILL'), 25);
+    const exitStart = Date.now();
+    const exitRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: exitProc,
+        pollIntervalMs: 5000,
+        timeoutMs: 10000,
+        probeImpl: async () => ({ ok: false, activeModel: '' }),
+    });
+    assert.equal(exitRes.ready, false);
+    assert.equal(exitRes.state, 'exited');
+    assert.equal(exitRes.code, 137);
+    assert.equal(exitRes.signal, 'SIGKILL');
+    assert.ok((Date.now() - exitStart) < 1000, 'exit event must wake poller immediately');
+
+    // 2c. Pre-exited proc detected immediately without waiting
+    const deadProc = Object.assign(new EventEmitter(), { exitCode: 2, signalCode: null });
+    const deadRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: deadProc,
+        pollIntervalMs: 5000,
+        timeoutMs: 10000,
+        probeImpl: async () => ({ ok: true, activeModel: 'koboldcpp/should-not-run' }),
+    });
+    assert.equal(deadRes.ready, false);
+    assert.equal(deadRes.state, 'exited');
+    assert.equal(deadRes.code, 2);
+
+    // 2d. Spawn error wakes immediately
+    const errProc = new EventEmitter();
+    setTimeout(() => errProc.emit('error', new Error('ENOENT binary')), 20);
+    const errRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: errProc,
+        pollIntervalMs: 5000,
+        timeoutMs: 10000,
+        probeImpl: async () => ({ ok: false, activeModel: '' }),
+    });
+    assert.equal(errRes.ready, false);
+    assert.equal(errRes.state, 'spawn-error');
+    assert.match(errRes.error.message, /ENOENT binary/);
+
+    // 2e. AbortSignal cancels immediately
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const abortStart = Date.now();
+    const abortRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: new EventEmitter(),
+        pollIntervalMs: 5000,
+        timeoutMs: 10000,
+        signal: ac.signal,
+        probeImpl: async () => ({ ok: false, activeModel: '' }),
+    });
+    assert.equal(abortRes.ready, false);
+    assert.equal(abortRes.state, 'aborted');
+    assert.ok((Date.now() - abortStart) < 1000, 'abort must wake poller immediately');
+
+    // 2f. Timeout returns state: 'timeout'
+    const toRes = await launcher.waitForManagedKoboldReady({ kcpp: { host: '127.0.0.1', port: 59989 } }, {
+        proc: new EventEmitter(),
+        pollIntervalMs: 20,
+        timeoutMs: 55,
+        probeImpl: async () => ({ ok: true, activeModel: 'ReadOnly' }),
+    });
+    assert.equal(toRes.ready, false);
+    assert.equal(toRes.state, 'timeout');
+});
+
+test('B-SETUP-6: static offline fallback version badges in web/{help,guide,about}.html match package.json', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
+    const expected = `v${pkg.version}`;
+
+    const checks = [
+        ['web/help.html', ['aboutFooterVer']],
+        ['web/guide.html', ['guideVersion', 'aboutFooterVer']],
+        ['web/about.html', ['aboutVersion', 'aboutFooterVer']],
+    ];
+    for (const [relPath, ids] of checks) {
+        const html = fs.readFileSync(path.join(PROJECT_ROOT, relPath), 'utf8');
+        for (const id of ids) {
+            const match = new RegExp(`id="${id}"[^>]*>([^<]+)<`).exec(html);
+            assert.ok(match, `${relPath} must contain #${id} version badge`);
+            assert.equal(match[1].trim(), expected, `${relPath} #${id} static fallback version must match package.json (${expected})`);
+        }
+    }
 });
