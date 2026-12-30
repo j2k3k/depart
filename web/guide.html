@@ -38,7 +38,7 @@
       <div class="dep-about-meta">
         <span class="dep-chip" id="guideVersion">v0.1.11</span>
         <span class="dep-chip">15 Chapters</span>
-        <span class="dep-chip">10 Annotated Screenshots</span>
+        <span class="dep-chip">14 Annotated Screenshots</span>
         <span class="dep-chip">Instant Search</span>
       </div>
     </header>
@@ -156,10 +156,10 @@
             <table class="dep-guide-table">
               <thead><tr><th>Control</th><th>What it does</th></tr></thead>
               <tbody>
-                <tr><td>Status pill (top of card)</td><td>Live connection indicator with four states: <strong>Connecting to local AI…</strong> (pulsing while booting), <strong>Ready · &lt;Model Name&gt;</strong> (green dot when a model is loaded), <strong>Local AI ready · N model(s)</strong> (models discovered and ready to load), or <strong>No local AI connected yet</strong> if no backend is running.</td></tr>
+                <tr><td>Status pill (top of card)</td><td>Live connection indicator showing: <strong>Connecting to AI...</strong> (pulsing while booting), <strong>Ready - &lt;Model Name&gt;</strong> (green dot when a local model is loaded), <strong>Ready - External API / Private LAN</strong> (when a remote model is active), <strong>Local AI ready - N model(s)</strong> (models discovered and ready to load), or <strong>No AI model connected yet</strong> if no backend is running.</td></tr>
                 <tr><td>New story</td><td>Opens the <strong>New Story</strong> creation sheet to start from a custom premise, one of 7 built-in starter scenarios, or a World Pack scenario.</td></tr>
                 <tr><td>Open Stories</td><td>Opens the <strong>Stories Library</strong> showing your saved stories, grouped fork trees, and any active in-memory Tries.</td></tr>
-                <tr><td>Setup Local AI <span class="dep-guide-badge is-admin">Host admin</span></td><td>Shown inside the splash card whenever no local Story AI is connected (and always accessible via <strong>Local AI Setup</strong> in the footer). Opens the quick backend modal or links to <a class="dep-inline-link" href="/help#setup">Guided Setup</a>.</td></tr>
+                <tr><td>Connect an AI <span class="dep-guide-badge is-admin">Host admin</span></td><td>Shown inside the splash card whenever no Story AI is connected (switches to <strong>Configure Remote API</strong> if a remote endpoint needs a model selected, and is always accessible via <strong>Local AI Setup</strong> in the footer). Opens the quick backend modal or links to <a class="dep-inline-link" href="/help#setup">Guided Setup</a>.</td></tr>
                 <tr><td>Footer links</td><td><strong>User Guide</strong> opens this full manual (<code>/guide</code>); <strong>Setup &amp; Help</strong> opens the 5-step graphical installer &amp; FAQ (<code>/help</code>); <strong>Local AI Setup</strong> configures engines; <strong>About</strong> opens the About modal.</td></tr>
               </tbody>
             </table>
@@ -212,10 +212,10 @@
 
           <figure class="dep-guide-figure">
             <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Reading, Passage Actions, Voice Mini-Player, and Open Composer screenshot">
-              <img src="/assets/guide/02-reading-composer.jpg" alt="Main reading view showing a selected passage with version switcher and action buttons, floating Voice Mini-Player, and Open Composer in Say mode with Whisper tone and Banter exchange vibe" width="1200" height="780" loading="lazy">
+              <img src="/assets/guide/02-reading-composer.jpg" alt="Main reading view showing a painted scene with inline gallery controls (+, Tweak, Repaint, delete), a selected passage with version switcher and action buttons, floating Voice Mini-Player, and Open Composer top bar in Say mode with Whisper tone and Banter exchange vibe" width="1200" height="780" loading="lazy">
               <span class="dep-guide-zoom-tag">Click to zoom</span>
             </button>
-            <figcaption><strong>Active Story &amp; Open Composer:</strong> Selected passage with version controls and action strip, floating Read Aloud mini-player, golden <code>&gt; You whisper, "…"</code> mirror, and Sentence Tokens (<code>Say</code>, <code>Whisper</code>, <code>↔ Banter</code>).</figcaption>
+            <figcaption><strong>Active Story &amp; Open Composer:</strong> Painted scene with inline gallery controls (<code>+</code>, <code>Tweak</code>, <code>Repaint</code>, <code>x</code>), selected passage with version controls and action strip, floating Read Aloud mini-player, and the Open Composer top controls bar (<code>Say</code>, <code>Whisper</code>, <code>Banter</code>) above the golden <code>&gt; You whisper, "..."</code> mirror.</figcaption>
           </figure>
 
           <h3>Resting Dock (When Reading)</h3>
@@ -232,13 +232,13 @@
             </table>
           </div>
 
-          <h3>Open Composer Footer &amp; Play Modes</h3>
+          <h3>Open Composer Top Bar &amp; Play Modes</h3>
           <div class="dep-guide-table-wrap">
             <table class="dep-guide-table">
               <thead><tr><th>Control / Mode</th><th>What it does</th></tr></thead>
               <tbody>
                 <tr><td><code>×</code> (Close composer)</td><td>Collapses back to the resting dock while preserving your unsent draft.</td></tr>
-                <tr><td>Mode token (<code>Mode ▾</code> / active mode)</td><td>Swaps the 34px footer bar in place into the horizontal picker strip showing <code>Do</code>, <code>Say</code>, <code>Cue</code>, <code>See</code> plus <code>Ideas</code> / <code>Expand</code> and <code>Later</code>. Tapping the already-active mode toggles it <strong>off</strong> back to <code>Mode</code>.</td></tr>
+                <tr><td>Mode token (<code>Mode ▾</code> / active mode)</td><td>Swaps the 34px top controls bar in place into the horizontal picker strip showing <code>Do</code>, <code>Say</code>, <code>Cue</code>, <code>See</code> plus <code>Ideas</code> / <code>Expand</code> and <code>Later</code>. Tapping the already-active mode toggles it <strong>off</strong> back to <code>Mode</code>.</td></tr>
                 <tr><td><strong>Mode</strong> (no mode selected)</td><td>1-tap <strong>Continue</strong> mode: pressing <strong>Go</strong> advances the story <em>without</em> consuming or erasing whatever draft text is sitting in the box.</td></tr>
                 <tr><td><strong>Do</strong> <span class="dep-guide-badge">Alt+1</span></td><td>Physical action or attempt. Automatically formats your input as <code>&gt; You …</code> (unless you already start with <code>&gt;</code>) and asks the narrator to follow your method and show its consequences.</td></tr>
                 <tr><td><strong>Say</strong> <span class="dep-guide-badge">Alt+2</span></td><td>Spoken dialogue. Shows a live golden grammar mirror (e.g., <code>&gt; You whisper, "…"</code>) around your text and reveals two contextual tokens: <strong>Tone</strong> and <strong>Exchange Vibe</strong>.</td></tr>
@@ -513,10 +513,10 @@
 
           <figure class="dep-guide-figure">
             <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Card Editor screenshot">
-              <img src="/assets/guide/10-card-editor.jpg" alt="Open Story Card Editor for Mira Vance showing Character portrait with Repaint portrait button, AI Story Card Writer & Refresh disclosure, Name, Kind, Triggers, Core description, and Fixed facts" width="1200" height="780" loading="lazy">
+              <img src="/assets/guide/10-card-editor.jpg" alt="Open Story Card Editor for Mira Vance showing her painted character portrait with Repaint portrait, Tweak, Upload photo, and Remove actions, Expression portraits, Speaking voice and Delivery takes, AI Story Card Writer, and structured lore fields" width="1200" height="780" loading="lazy">
               <span class="dep-guide-zoom-tag">Click to zoom</span>
             </button>
-            <figcaption><strong>Story Card Editor:</strong> Painted character portrait (automatically used as a visual reference in standard scenes), collapsible AI Story Card Writer &amp; Refresh, structured lore fields, and Character Speaking Voice Studio below.</figcaption>
+            <figcaption><strong>Story Card Editor:</strong> Painted character portrait with <code>Repaint portrait</code>, <code>Tweak...</code>, and <code>Upload photo</code> controls, collapsible <code>Expression portraits</code>, <code>Speaking voice</code> and <code>Delivery takes</code>, AI Story Card Writer, and structured lore and Size fields below.</figcaption>
           </figure>
 
           <h3>Story Card Editor Fields</h3>
@@ -657,10 +657,10 @@
 
           <figure class="dep-guide-figure">
             <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Story Tools AI tab screenshot">
-              <img src="/assets/guide/07-tools-ai.jpg" alt="Story Tools AI tab showing Story Model switcher, Read aloud collapsible drawer, Scene Painting model and style/step presets, Style & Length controls, and Reading & Appearance" width="1200" height="780" loading="lazy">
+              <img src="/assets/guide/07-tools-ai.jpg" alt="Story Tools AI tab showing live Gemma 4 Story Model switcher, Read aloud collapsible drawer, ready Scene Painting with FLUX.2-klein-4B and Z-Image-Turbo presets, Style and Length controls, and Reading and Appearance" width="1200" height="780" loading="lazy">
               <span class="dep-guide-zoom-tag">Click to zoom</span>
             </button>
-            <figcaption><strong>Story Tools -&gt; AI:</strong> Active Story Model switcher and capability readout, Read Aloud settings, Scene Painting models/styles/steps, Style &amp; Length presets, and Reading &amp; Appearance below.</figcaption>
+            <figcaption><strong>Story Tools -&gt; AI:</strong> Live Gemma 4 Story Model chip and capability readout, Read Aloud settings, ready Scene Painting models/styles/steps, Style &amp; Length presets, and Reading &amp; Appearance below.</figcaption>
           </figure>
 
           <h3>Story Model &amp; Qwen4 Profiles</h3>
@@ -756,6 +756,14 @@
           </div>
           <p class="dep-guide-lead">Depart automatically separates narration from spoken dialogue, assigns consistent voices to each character using your local Story AI across all systems, and plays lines seamlessly through a low-latency WebAudio queue. Need to connect Kokoro-FastAPI, Qwen3-TTS, opt in to optional macOS 26+ Apple FoundationModels helpers, or train a custom cloned WAV voice? See the <a class="dep-inline-link" href="/help#voices">Voice Setup &amp; Cloning Guide</a>.</p>
 
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Voice Studio modal screenshot">
+              <img src="/assets/guide/15-voice-studio.jpg" alt="Voice Studio modal for tuning a Narrator voice with Upload clip, Load from My Voices, Design fresh or Match and Blend another, plain-English directions, quick vibe chips, 1 take or 3 to compare, and Advanced tuning" width="1440" height="930" style="aspect-ratio: 1440 / 930;" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Voice Studio:</strong> Tune the Narrator, Player Voice, or any character with plain-English directions, quick vibe chips, <code>1 take</code> or <code>3 to compare</code> auditions, clip upload, <code>My Voices</code> reuse, and collapsible <code>Advanced tuning</code>.</figcaption>
+          </figure>
+
           <h3>Floating Voice Mini-Player (Docked Above Composer)</h3>
           <div class="dep-guide-table-wrap">
             <table class="dep-guide-table">
@@ -815,6 +823,14 @@
           </div>
           <p class="dep-guide-lead">Illustrate moments inline using your local image generator (<code>mflux</code> on Apple Silicon, KoboldCpp <code>--sdmodel</code>, Forge / Automatic1111 / SD.Next, or a local OpenAI Images server). Setup walkthrough: <a class="dep-inline-link" href="/help?step=painting#setup">Step 3 in Guided Setup</a>.</p>
 
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Scene Painting and See mode Cast preview screenshot">
+              <img src="/assets/guide/16-scene-painting.jpg" alt="Inline painted scene showing Mira Vance and Bram Hollow beneath the lit stone archway paired with See mode in the composer and the Cast 2 avatar token" width="1440" height="930" style="aspect-ratio: 1440 / 930;" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Scene Painting &amp; Live Cast Preview:</strong> Inline illustration rendered using saved character portraits alongside the <code>See</code> mode composer and live <code>Cast 2</code> avatar preview token.</figcaption>
+          </figure>
+
           <h3>Four Ways to Paint</h3>
           <ul>
             <li><strong>See mode in Composer:</strong> Open the composer, pick <strong>See</strong>, optionally add framing or mood notes (or leave blank to illustrate the latest scene), toggle <strong>NSFW: Off / On</strong> if you want direct prompt routing to your Direct image model, and tap <strong>Paint</strong>.</li>
@@ -822,6 +838,14 @@
             <li><strong>Inline gallery controls (<code>+</code>, <code>Tweak</code>, <code>Repaint</code>):</strong> Tap <strong>+</strong> to paint another version reusing the exact prompt (no LLM roundtrip), tap <strong>Tweak</strong> when a picture is slightly off to guide a change (<strong>Edit this picture</strong> keeps the composition on reference-capable models; <strong>New shot with note</strong> steers the prompt directly and works inside Tries/Mature mode; expand <strong>Advanced: prompt options</strong> to edit the scene prompt directly or opt in to a story-AI rewrite, then choose <strong>Paint another (+)</strong> or <strong>Replace current</strong>), or tap <strong>Repaint</strong> to replace the active image in place. On local <code>mflux</code> setups, the image model stays warm in memory across consecutive paints and automatically restores the Story AI as soon as you take a turn, read aloud, switch models, or discard a Try.</li>
             <li><strong>Portraits, Expressions &amp; Picture Cards:</strong> Paint or upload your protagonist's portrait under <strong>Plot -&gt; Character &amp; Story Setup</strong> or any character's portrait (and optional per-mood <strong>Expression portraits</strong>) inside their <strong>Story Card</strong> so standard scenes keep faces and expressions consistent automatically. Use <strong>Cards -&gt; Picture Cards</strong> for reusable text-only visual rules for props, species, outfits, or characters.</li>
           </ul>
+
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Guided Tweak picture modal screenshot">
+              <img src="/assets/guide/18-guided-tweak.jpg" alt="Tweak picture modal showing Edit this picture and New shot with note modes, plain-language steering note, collapsible Advanced prompt options, and Replace current or Paint another buttons" width="1200" height="780" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Guided Tweak Modal:</strong> Steer any painted scene in plain words using <code>Edit this picture</code> or <code>New shot with note</code>, expand <code>Advanced: prompt options</code> to edit or rewrite the prompt, and choose <code>Replace current</code> or <code>Paint another (+)</code>.</figcaption>
+          </figure>
 
           <h3 id="cast-portraits">Building a Consistent Cast (3-Step Recipe)</h3>
           <ol>
@@ -836,8 +860,8 @@
             <table class="dep-guide-table">
               <thead><tr><th>Control / Indicator</th><th>What it does</th></tr></thead>
               <tbody>
-                <tr><td><strong>Cast {N}</strong> token</td><td>Compact live cast preview token in the <strong>See</strong> composer footer showing up to 2 overlapped circular avatars and the detected cast count (hidden when 0 characters are detected or painting is unavailable; adds 0 px height). Dimmed when automatic, highlighted when any override is set.</td></tr>
-                <tr><td>Cast strip (<code>←</code>, character chips, <code>?</code>, <strong>Reset</strong>)</td><td>Tapping <strong>Cast {N}</strong> swaps the footer in place into a horizontal strip (e.g. <code>Mira · Smiling</code>, <code>Pipkin · Auto</code>, <code>Rook · text only</code>). Recomputes live 250 ms after typing stops using the exact same resolution logic <strong>Paint</strong> runs (zero network or LLM calls). Tapping any chip or the <code>?</code> help chip keeps mobile keyboard focus open.</td></tr>
+                <tr><td><strong>Cast {N}</strong> token</td><td>Compact live cast preview token in the <strong>See</strong> composer top bar showing up to 2 overlapped circular avatars and the detected cast count (hidden when 0 characters are detected or painting is unavailable; adds 0 px height). Dimmed when automatic, highlighted when any override is set.</td></tr>
+                <tr><td>Cast strip (<code>&lt;-</code>, character chips, <code>?</code>, <strong>Reset</strong>)</td><td>Tapping <strong>Cast {N}</strong> swaps the top bar in place into a horizontal strip (e.g. <code>Mira - Smiling</code>, <code>Pipkin - Auto</code>, <code>Rook - text only</code>). Recomputes live 250 ms after typing stops using the exact same resolution logic <strong>Paint</strong> runs (zero network or LLM calls). Tapping any chip or the <code>?</code> help chip keeps mobile keyboard focus open.</td></tr>
                 <tr><td>Mood sub-strip (<code>Auto ({mood})</code>, <code>Neutral</code>, slots, <strong>Leave out</strong>)</td><td>Tap any character chip to pick a specific expression portrait, force their base portrait (<code>Neutral</code>), return to <code>Auto ({mood})</code>, or tap <strong>Leave out</strong> to omit them from the scene (struck chip marked <code>Out</code>; tap again to restore <code>Auto</code>).</td></tr>
                 <tr><td><code>See</code> cast membership &amp; passage mood fallback</td><td>When you type custom details in the <strong>See</strong> box, your <strong>See</strong> text strictly controls <em>which</em> characters are in frame, while auto-mood checks your <strong>See</strong> text first and falls back to the latest story passage if your <strong>See</strong> note omits mood cues for a matched character.</td></tr>
                 <tr><td><code>· text only</code> &amp; <code>· LoRA</code> chips</td><td>Characters without a portrait, or past the active model's reference limit (up to 6 references on <code>Qwen-Image-2.1-Turbo</code>, up to 4 on <code>FLUX.2-klein-4B</code>), display <code>· text only</code> so the preview never claims a reference Paint won't send. Characters backed by a local <code>loras.json</code> entry show <code>· LoRA</code> with full mood-override and <strong>Leave out</strong> support.</td></tr>
@@ -1062,7 +1086,17 @@
             </div>
             <span class="dep-chip">Shortcuts, Gate &amp; CLI</span>
           </div>
-          <p class="dep-guide-lead">By default, Depart binds strictly to loopback (<code>127.0.0.1:8000</code>) and needs no login. When you enable <strong>Depart Gate</strong> over Tailscale HTTPS for phone/tablet access or household accounts, every user gets an isolated library, passkey or password sign-in, and automatic lock protection.</p>
+          <p class="dep-guide-lead">By default, Depart binds strictly to loopback (<code>127.0.0.1:8000</code>) and needs no login. Use <a class="dep-inline-link" href="/help#setup">Guided Setup</a> to connect local or optional Remote API models visually, or enable <strong>Depart Gate</strong> over Tailscale HTTPS for phone/tablet access and isolated household accounts with passkey or password sign-in.</p>
+
+          <h3>Guided Setup Walkthrough (<code>/help#setup</code>)</h3>
+          <p>Host admins can configure Story AI (<strong>Local AI (Private)</strong>, <strong>Hybrid (Local + API)</strong>, or <strong>Remote API Only</strong>), optional Read Aloud voices, optional Scene Painting, and Phone &amp; Tablet access step by step in the browser at <a class="dep-inline-link" href="/help#setup">/help#setup</a> without editing JSON by hand.</p>
+          <figure class="dep-guide-figure">
+            <button type="button" class="dep-guide-figure-btn" aria-label="Zoom Guided Setup Walkthrough screenshot">
+              <img src="/assets/guide/17-guided-setup.jpg" alt="Guided Setup Walkthrough showing the 5-step progress bar, default character name input, Local AI, Hybrid Local plus API, and Remote API Only engine selection cards, and live local Story AI connection status" width="1440" height="817" style="aspect-ratio: 1440 / 817;" loading="lazy">
+              <span class="dep-guide-zoom-tag">Click to zoom</span>
+            </button>
+            <figcaption><strong>Guided Setup Walkthrough (<code>/help#setup</code>):</strong> 5-step graphical onboarding for Local AI, Hybrid (Local + API), or Remote API Only modes, plus optional Read Aloud, Scene Painting, and Phone &amp; Tablet access.</figcaption>
+          </figure>
 
           <h3>Depart Gate Browser Screens</h3>
           <div class="dep-guide-table-wrap">

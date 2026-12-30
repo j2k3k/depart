@@ -232,7 +232,7 @@
 
         <h3>3. Connect in your browser</h3>
         <ol>
-          <li>Use the <a class="dep-inline-link" href="#setup">Guided Setup Walkthrough</a> at the top of this page (or click <strong>Setup Local AI</strong> on the welcome screen / <strong>Story Tools -&gt; AI -&gt; Setup</strong>).</li>
+          <li>Use the <a class="dep-inline-link" href="#setup">Guided Setup Walkthrough</a> at the top of this page (or click <strong>Connect an AI</strong> / <strong>Local AI Setup</strong> on the welcome screen, or <strong>Story Tools -&gt; AI -&gt; Setup</strong>).</li>
           <li>Depart detects any running engine on <code>127.0.0.1</code>. Choose it and click <strong>Test connection</strong>.</li>
           <li>Click <strong>Save &amp; Continue</strong> — then configure or skip Read Aloud, Scene Painting, and Phone &amp; Tablet access. You don't need to restart or edit any JSON.</li>
         </ol>
@@ -250,7 +250,7 @@ node bin/depart.mjs doctor            # check setup and optional add-ons</code><
       <!-- ============================================================ -->
       <section class="dep-card dep-about-card dep-help-card" id="models" aria-labelledby="h-models">
         <h2 id="h-models">Story models</h2>
-        <p>Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. <strong>Setup Local AI</strong> shows the same picks, matched to the hardware it detects. Native prompt formats are auto-detected from <code>.gguf</code> chat templates for <strong>Gemma 4</strong> (official models and fine-tunes), <strong>Qwen 3 / 3.6 / 4</strong>, <strong>Llama 3 / 4</strong>, <strong>Mistral</strong>, and <strong>ChatML</strong> models.</p>
+        <p>Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. <strong>Local AI Setup</strong> shows the same picks, matched to the hardware it detects. Native prompt formats are auto-detected from <code>.gguf</code> chat templates for <strong>Gemma 4</strong> (official models and fine-tunes), <strong>Qwen 3 / 3.6 / 4</strong>, <strong>Llama 3 / 4</strong>, <strong>Mistral</strong>, and <strong>ChatML</strong> models.</p>
 
         <h3>32 GB+: live-verified full story tier</h3>
         <ul>
@@ -274,13 +274,13 @@ node bin/depart.mjs doctor            # check setup and optional add-ons</code><
         <h3>KoboldCpp (recommended)</h3>
         <ol>
           <li>Download KoboldCpp for your system from its official releases page. Use <code>koboldcpp-mac-arm64</code> on Apple Silicon, <code>koboldcpp.exe</code> or <code>koboldcpp_cu12.exe</code> (NVIDIA) on Windows, and <code>koboldcpp-linux-x64</code> on Linux. On macOS and Linux, run <code>chmod +x</code> on the file.</li>
-          <li>Put the KoboldCpp binary and your <code>.gguf</code> model in <code>./models/</code>. You can also choose another folder in <strong>Setup Local AI</strong>.</li>
+          <li>Put the KoboldCpp binary and your <code>.gguf</code> model in <code>./models/</code>. You can also choose another folder in <strong>Local AI Setup</strong>.</li>
           <li>Run <code>node bin/depart.mjs start --open</code>. Depart starts KoboldCpp for you and can switch models from <strong>Story Tools -&gt; AI</strong>.</li>
         </ol>
 
         <h3>Ollama, LM Studio, or llama-server</h3>
         <ul>
-          <li><strong>Ollama</strong> (port <code>11434</code>): run <code>ollama pull qwen3:8b</code>, then choose Ollama in <strong>Setup Local AI</strong>.</li>
+          <li><strong>Ollama</strong> (port <code>11434</code>): run <code>ollama pull qwen3:8b</code>, then choose Ollama in <strong>Local AI Setup</strong>.</li>
           <li><strong>LM Studio</strong> (port <code>1234</code>): load a model and turn on the Local Server.</li>
           <li><strong>llama-server</strong> (port <code>8080</code>): start it with your <code>.gguf</code> file.</li>
         </ul>
@@ -339,7 +339,7 @@ tts/venv/bin/pip install mlx-audio
           <li>Tune the <strong>VTL min/max</strong> range (0.80–1.25). Values below 1.0 give a deeper, larger voice and values above 1.0 a smaller, higher creature voice. Optionally, choose an <strong>accent anchor</strong> and <strong>Anchor blend</strong> (default 0.55).</li>
           <li>Click <strong>Audition</strong> to hear each subtype, then save. Export the pack as a <code>.worldpack.json</code> to reuse it in other stories.</li>
         </ol>
-        <p>If a character's <strong>Describe the voice</strong> box is empty and archetypes are on, <strong>Make a voice</strong> uses the matching archetype automatically.</p>
+        <p>If a character's <strong>Describe the voice or what should change</strong> box is empty and archetypes are on, <strong>Generate preview</strong> uses the matching archetype automatically.</p>
 
         <h3 id="voice-clone">Custom cloned reference voices</h3>
         <p>For a voice that stays exactly the same every time, give Depart a short, clean recording and its transcript. Depart clones the voice from that reference using the local Qwen3-TTS Base model, so this requires the Apple Silicon <code>mlx</code> Read Aloud setup. On an OpenAI-compatible server, add the preset ID to <code>voiceMap</code> instead. <strong>Only clone your own voice, or a voice whose owner has given you permission.</strong></p>
@@ -489,7 +489,7 @@ shasum -a 256 pip.wav          # or: sha256sum pip.wav
         <h2 id="h-troubleshooting">Troubleshooting</h2>
         <ul>
           <li><strong>Run a health check first.</strong> <code>node bin/depart.mjs doctor</code> (or <code>npm run doctor</code>) checks Node.js, memory, models, and the optional add-ons. Add-ons you haven't set up show as <em>optional</em>, not broken.</li>
-          <li><strong>"No local models detected":</strong> make sure your AI engine is running, then click <strong>Refresh</strong> in <strong>Story Tools -&gt; AI</strong>, or rerun <strong>Setup Local AI</strong>.</li>
+          <li><strong>"No local models detected":</strong> make sure your AI engine is running, then click <strong>Refresh</strong> in <strong>Story Tools -&gt; AI</strong>, or rerun <strong>Local AI Setup</strong>.</li>
           <li><strong>Port 8000 already in use:</strong> run <code>node bin/depart.mjs start --port 8010</code>, or set <code>"port"</code> in <code>config.local.json</code>.</li>
           <li><strong>Slow replies or out of memory:</strong> lower <code>kcpp.contextSize</code> and <code>kcpp.gpuLayers</code>, or choose a lighter model from <a class="dep-inline-link" href="#models">Story models</a>.</li>
           <li><strong>Windows says "running scripts is disabled":</strong> use <code>scripts\Install_Depart.bat</code>, or add <code>-ExecutionPolicy Bypass</code> as shown in <a class="dep-inline-link" href="#quickstart">Quick start</a>. If <code>node</code> isn't recognized right after installing it, open a new terminal window.</li>

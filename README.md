@@ -29,6 +29,7 @@
     <a href="#features">Features</a> &nbsp;/&nbsp;
     <a href="#story-models">Models</a> &nbsp;/&nbsp;
     <a href="docs/INSTALL.md">Install Guide</a> &nbsp;/&nbsp;
+    <a href="docs/ARCHITECTURE.md">Architecture</a> &nbsp;/&nbsp;
     <a href="SECURITY.md">Security</a>
   </p>
 </div>
@@ -152,6 +153,8 @@ flowchart LR
   B -.->|"optional"| F["Scene Painting<br/>mflux, Stable Diffusion"]
   B --> G[("Your stories<br/>on local disk")]
 ```
+
+For the full 8-layer system topology, cross-layer request flows, and contributor invariants, see the [Architecture Reference](docs/ARCHITECTURE.md).
 
 ---
 
@@ -338,14 +341,18 @@ npm run lint           # Zero-network AST static linter across bin/, server/, sh
 npm run test:fast      # All Node unit/integration suites + 160-passage stress test
 npm test               # Full suite (includes WebKit E2E on macOS)
 npm run test:devices   # Full suite + 21-device WebKit & Chrome/Blink responsive matrix
+npm run test:eval      # Local live story quality eval harness (requires a running Story AI)
 npm run build:release  # Build & verify a clean, zero-leak playable release bundle in dist/
 ```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the contributor Architecture Reference (8-layer topology, data flows, and protected security/privacy/UX invariants).
 
 </details>
 
 ---
 
 <p align="center">
+  <a href="docs/ARCHITECTURE.md">Architecture</a> &nbsp;/&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;/&nbsp;
   <a href="LICENSE">MIT License</a> &nbsp;/&nbsp;
   <a href="THIRD_PARTY_LICENSES.md">Third-Party Notices</a> &nbsp;/&nbsp;

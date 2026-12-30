@@ -53,7 +53,7 @@ Every install places an uninstaller directly inside your Depart folder. It stops
 
 ## 2. Choose a Story Model
 
-Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. **Setup Local AI** in the browser and `depart setup` show the same picks, matched to the hardware they detect. Depart automatically detects native prompt formats from GGUF metadata for **Gemma 4** (including official Gemma 4 models and fine-tunes), **Qwen 3 / 3.6 / 4**, **Llama 3 / 4**, **Mistral**, and **ChatML** models.
+Pick a model by how much memory your computer has: unified memory on Apple Silicon, or RAM plus GPU VRAM elsewhere. **Local AI Setup** in the browser and `depart setup` show the same picks, matched to the hardware they detect. Depart automatically detects native prompt formats from GGUF metadata for **Gemma 4** (including official Gemma 4 models and fine-tunes), **Qwen 3 / 3.6 / 4**, **Llama 3 / 4**, **Mistral**, and **ChatML** models.
 
 | Memory | Model | Size (GGUF) | Notes |
 |---|---|---|---|
@@ -78,7 +78,7 @@ This option includes in-app model hot-switching, KV-slot borrowing, crash-proof 
    - **macOS (Apple Silicon):** `koboldcpp-mac-arm64` (`chmod +x koboldcpp-mac-arm64`)
    - **Windows:** `koboldcpp.exe` (or `koboldcpp_cu12.exe` for NVIDIA)
    - **Linux:** `koboldcpp-linux-x64` (`chmod +x koboldcpp-linux-x64`)
-2. Put the binary and your `.gguf` model in `./models/`. You can also pick another folder in **Setup Local AI**.
+2. Put the binary and your `.gguf` model in `./models/`. You can also pick another folder in **Local AI Setup**.
 3. Start Depart. It starts KoboldCpp for you if it isn't already running:
    ```bash
    node bin/depart.mjs start --open
@@ -86,7 +86,7 @@ This option includes in-app model hot-switching, KV-slot borrowing, crash-proof 
 
 ### Option B: Ollama, LM Studio, or `llama-server` (beta)
 
-Start your server as usual, then open Depart and click **Setup Local AI**. You can also find it later at **Story Tools -> AI -> Setup**. Depart detects the server on loopback, so click **Test connection**, then **Save & Connect**. You don't need to restart or edit any JSON.
+Start your server as usual, then open Depart and click **Connect an AI** (or **Local AI Setup** in the footer). You can also find it later at **Story Tools -> AI -> Setup**. Depart detects the server on loopback, so click **Test connection**, then **Save & Connect**. You don't need to restart or edit any JSON.
 
 If you prefer to configure it by hand, here are `config.local.json` examples:
 
@@ -310,7 +310,7 @@ node bin/depart.mjs restore ./backups/depart-backup-YYYYMMDD-HHMMSS.departbak --
 
 - **Check everything with one command:** `node bin/depart.mjs doctor` (or `npm run doctor`), or search **`http://127.0.0.1:8000/help#faq`** for quick answers.
 - **"Read Aloud isn't set up on this computer yet" (when clicking Read last passage):** Read Aloud is optional so the base install stays small. Click **Set up Read Aloud** in the prompt (or open **`http://127.0.0.1:8000/help?step=voices#setup`**) to connect Kokoro-FastAPI on Windows/Linux or Qwen3-TTS on Apple Silicon, or skip it to stay text-only.
-- **"No local models detected":** make sure KoboldCpp, Ollama, LM Studio, or `llama-server` is running on the port set in `config.local.json`. Then click **Refresh** in **Story Tools -> AI**, or rerun **Setup Local AI** / `/help#setup`.
+- **"No local models detected":** make sure KoboldCpp, Ollama, LM Studio, or `llama-server` is running on the port set in `config.local.json`. Then click **Refresh** in **Story Tools -> AI**, or rerun **Local AI Setup** / `/help#setup`.
 - **Port already in use:** change `"port"` in `config.local.json`, or run `node bin/depart.mjs start --port 8010`.
 - **Low RAM / VRAM:** lower `"kcpp.contextSize"` (e.g. `16384` or `8192`) and `"kcpp.gpuLayers"`, or pick a lighter model from [section 2](#2-choose-a-story-model).
 - **Windows: "running scripts is disabled on this system":** use `scripts\Install_Depart.bat`, or pass `-ExecutionPolicy Bypass` as shown above. If `node` isn't recognized right after installing it, open a new terminal.
