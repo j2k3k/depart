@@ -241,7 +241,7 @@ Depart makes **zero outbound network requests by default** and injects offline e
    - **Private LAN / Tailscale (`10/8`, `172.16/12`, `192.168/16`, `100.64/10` minus IMDS, `fc00::/7` minus IMDS)**: blocked unless the exact `host:port` (or bare `host` for `https:` 443) is configured in `api.privateHosts` / `DEPART_API_PRIVATE_HOSTS`. `privateHosts` is strictly **config/env-only** and immutable over HTTP.
    - **DNS-Pinned Transport (`createPinnedRemoteTransport`)**: resolves all A/AAAA records upfront (`resolveAndValidateEndpoint`, failing closed if **any** record is disallowed), injects a custom Node >=20 `lookup` callback into a dedicated `http.Agent`/`https.Agent` returning only the validated IP, re-verifies `socket.remoteAddress` on `'connect'`, omits TLS SNI (`servername`) on IP literals per RFC 6066, and aborts any `3xx` redirect fail-closed so API keys can never leak.
 3. **Shared Server Primitives (`server/util.mjs`)**:
-   - `readBoundedBody(res, maxBytes, { strictContentLength, zeroFill, cancelOnReadError, onOverflow })`: single streaming response-size ceiling shared by `fetchJsonQuiet`, `server/updater.mjs`, `server/setup.mjs`, and `server/relay/voice/worker.mjs`. Pre-rejects oversized `Content-Length`, cancels overflowing `ReadableStream` readers, and optionally zero-fills temporary buffers.
+   - `readBoundedBody(res, maxBytes, { strictContentLength, zeroFill, cancelOnReadError, onOverflow })`: single streaming response-size ceiling shared by `fetchJsonQuiet`, `server/updater.mjs`, `server/setup-probe.mjs`, and `server/relay/voice/worker.mjs`. Pre-rejects oversized `Content-Length`, cancels overflowing `ReadableStream` readers, and optionally zero-fills temporary buffers.
    - Symlink-safe confinement (`isPathUnderParent`, `isRealPathUnderParent`, `isSafeRegularFileUnder`, `isSafeRegularFileUnderSync`, `safeUnlinkUnder`, `readRegularSecret`) and fail-closed `0o600` `O_NOFOLLOW` secret creation (`readOrCreateSecretFile`, shared by `kcpp-launcher.mjs` and `cli/prompts.mjs`).
    - Fail-closed admin route middleware (`createAdminGuard` in `server/relay/tenant.mjs`, shared by `relay/index.mjs`, `relay/models.mjs`, and `routes/import-routes.mjs`).
    - Per-instance KoboldCpp auth cache (`createKcppAuth`) and pure-Node PNG `tEXt` V2/V3 character card reader/writer (`isPngBuffer`, `readPngCard`, `writePngCard`).
@@ -330,7 +330,7 @@ Modules: `server/relay/{memory,memory-routes,keep,card-share,cleanup}.mjs`.
 
 ### 5.2 Six-Stage End-to-End Turn Pipeline
 
-1. **Composer (`web/js/composer.js`)**: supports 5 modes (`''` Continue, `do`, `say` with one-shot `SAY_TONES` and sticky `EXCHANGE_VIBES`, `cue` Guide vs verbatim Exact, `see` with 250ms debounced `previewNextShot` cast/mood chip bar).
+1. **Composer (`web/js/composer.js` + `web/js/composer-see-cast.js`)**: supports 5 modes (`''` Continue, `do`, `say` with one-shot `SAY_TONES` and sticky `EXCHANGE_VIBES`, `cue` Guide vs verbatim Exact, `see` with 250ms debounced `previewNextShot` cast/mood chip bar isolated in `createSeeCastController` inside `composer-see-cast.js`).
 2. **Client Transactional Save (`web/js/turn-runner.js`, `persistence.js`)**: cancels background post-turn work, appends the user turn via serialized `transactLines` (with rollback and 30-step undo snapshot), saves with optimistic `X-Depart-If-Stamp` (rescuing local-only turns into `(Sync copy HHhMM)` on `409`), and records a pending-turn recovery marker in `sessionStorage` **only** when `!session.tryId`.
 3. **Server-Authoritative Prompt Assembly (`server/routes/prompt-routes.mjs`)**:
    - `POST /api/depart/build-prompt` resolves Try vs disk context (`resolveTryContext`), queries `relay.llm.resolve('story', { tryId, heldStory, isAdmin })`, loads authoritative chat/books server-side, selects the SentencePiece tokenizer (`llama` vs `gemma` in `server/tokenizer.mjs`, isolating Try counts in `heldStory.tokenCache`), and invokes `buildStoryRequest`.
@@ -582,7 +582,7 @@ POST /api/relay/paint -> cleanItems & sanitizePaintItem
 
 ### 8.2 Loopback Probing & Transactional Config Hot-Swap
 
-Modules: `server/setup.mjs`, `server/routes/setup-routes.mjs`.
+Modules: `server/setup-probe.mjs` (live loopback probing, model/TTS/painter detection, `isRelayBusy`, DTO serializers), `server/setup-config.mjs` (pure validation, transition math, secret clearing, and atomic `0o600` config patchers), and `server/routes/setup-routes.mjs`.
 
 - `detectLocalBackends` runs parallel loopback probes for LLM (`probeLocalEndpoint` with `requireAuthChallenge` and foreign-port `protectedPasswordFiles` secret non-leak guard), TTS (`:8880/:8002/:8004` + `hasAppleVoiceModels`), and Painter (`:7860/:5011/:8080` with `requireModels: true` on KoboldCpp's port). `previewLocalTtsVoice` enforces loopback URLs, audio magic bytes, and a 2 MiB cap via `readBoundedBody`.
 - DTO serializers (`serializeCurrentSetup`, `serializeApiStatus`, `serializeTtsStatus`, `serializePainterStatus`) ensure API keys and host password paths are never echoed to browsers.
