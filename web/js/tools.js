@@ -3,7 +3,7 @@
  * Composes focused tab modules: Plot, Cards, Memory, and AI.
  */
 import { renderPlotTab } from './tools-plot.js';
-import { renderCardsTab } from './tools-cards.js';
+import { renderCardsTab, clearCardEditState } from './tools-cards.js';
 import { renderMemoryTab } from './tools-memory.js';
 import { renderAiTab } from './tools-ai.js';
 
@@ -82,23 +82,7 @@ export function createTools({
         redrawCardsList: null,
     };
 
-    function clearCardEdit() {
-        const prevBook = state.editingCardBook;
-        const prevUid = state.editingCardUid;
-        bodyEl?.querySelectorAll?.('.dep-contact-tile.is-new img').forEach(img => img.removeAttribute('src'));
-        state.editingCardUid = null;
-        state.editingCardBook = '';
-        state.editingDraft = null;
-        state.draftNewEntry = null;
-        state.aiDraftState = null;
-        state.cardExprOpen = false;
-        state.cardExprSel = '';
-        state.showScaleNote = false;
-        if (prevUid !== null) {
-            painter?.discardStagedForCard?.(prevBook, prevUid);
-            voices?.discardStagedForCard?.();
-        }
-    }
+    const clearCardEdit = () => clearCardEditState(state, { bodyEl, painter, voices });
 
     const ctx = {
         bodyEl,
@@ -152,10 +136,10 @@ export function createTools({
         });
     }
 
-    store.subscribe?.((_, topic) => {
-        if (topic === 'painting') syncPaintingUi();
-        else if (topic === 'models') render({ preserveActiveForm: true, onlyTab: 'ai' });
-    });
+    store.subscribe?.(['painting', 'models'], (_, topics) => {
+        if (topics.has('painting')) syncPaintingUi();
+        if (topics.has('models')) render({ preserveActiveForm: true, onlyTab: 'ai' });
+    }, { sync: true });
 
     function hasActiveForm() {
         const activeEl = globalThis.document?.activeElement;

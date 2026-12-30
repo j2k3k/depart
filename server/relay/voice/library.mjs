@@ -15,6 +15,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { commitFiles } from '../../commit-files.mjs';
 import { isPathUnderParent, isSafeRegularFileUnderSync } from '../../util.mjs';
+import { collapseCtrlWhitespace } from '../../../shared/lib/text.js';
 import { restoreRecipe } from './design.mjs';
 import { MAX_UPLOAD_WAV_BYTES, validateWav } from './presets.mjs';
 
@@ -25,21 +26,13 @@ const HEX32_RE = /^[a-f0-9]{32}$/;
 const sha256Text = (str) => createHash('sha256').update(str, 'utf8').digest('hex');
 
 function sanitizeLibraryName(raw) {
-    const clean = String(raw || '')
-        .replace(/[\x00-\x1f\x7f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 60);
+    const clean = collapseCtrlWhitespace(raw || '', 60);
     if (!clean) throw Object.assign(new Error('Give this voice a name.'), { status: 400 });
     return clean;
 }
 
 export function sanitizeTranscript(raw) {
-    return String(raw || '')
-        .replace(/[\x00-\x1f\x7f]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 300);
+    return collapseCtrlWhitespace(raw || '', 300);
 }
 
 function assertUserRoot(userRoot) {

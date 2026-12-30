@@ -15,9 +15,9 @@
 import { compileSafeUserRegex } from './text.js';
 
 export const GEMMA_STOPS = ['<turn|>', '<|turn>', '<eos>'];
-export const LLAMA3_STOPS = ['<|eot_id|>', '<|end_of_text|>'];
-export const CHATML_STOPS = ['<|im_end|>'];
-export const MISTRAL_STOPS = ['</s>', '[INST]'];
+const LLAMA3_STOPS = ['<|eot_id|>', '<|end_of_text|>'];
+const CHATML_STOPS = ['<|im_end|>'];
+const MISTRAL_STOPS = ['</s>', '[INST]'];
 
 const CHATML_START = '<|im_start|>';
 const CHATML_END = '<|im_end|>';
@@ -380,7 +380,7 @@ export function matchModelProfile(modelName, profiles) {
 }
 
 /** Detects chat template family purely from a GGUF Jinja `chat_template` string. */
-export function detectTemplateFormat(chatTemplate) {
+function detectTemplateFormat(chatTemplate) {
     const tpl = String(chatTemplate || '');
     if (!tpl) return null;
     for (const fam of TEMPLATE_ORDER) {

@@ -6,10 +6,10 @@ import readline from 'node:readline';
 import sanitize from 'sanitize-filename';
 import { isPathUnderParent, safeUnlinkUnder } from '../util.mjs';
 import { storyStamp, moveStory } from '../storage-core.mjs';
-import { tryResolveChatPath, resolveBookPath } from '../story-files.mjs';
+import { tryResolveChatPath, resolveBookPath, sendSandboxedImage } from '../story-files.mjs';
 import { detectImageExtension } from './painter-http.mjs';
 import { bookFile, digest, reviewCards } from './card-share.mjs';
-import { chatStamp, persist, MEMORY_PICTURE_PREFIX } from './memory.mjs';
+import { chatStamp, persist, summarizeTry, MEMORY_PICTURE_PREFIX } from './memory.mjs';
 import {
     readHeader, deleteForkBackups, paintedPicturesIn,
     deletePaintedPictures, bookBoundToStory,
@@ -211,17 +211,7 @@ export function registerMemoryRoutes(router, {
     });
 
     router.get('/memory/list', (request, response) => {
-        response.json(memory.list(userKey(request)).map(s => ({
-            file: s.file,
-            avatar: s.avatar,
-            parent: s.parent,
-            book: s.book,
-            character: s.character,
-            shared: [...s.shared.keys()],
-            id: s.id,
-            saved: !!s.chat,
-            localOnly: Boolean(s.localOnly),
-        })));
+        response.json(memory.list(userKey(request)).map(summarizeTry));
     });
 
     router.post('/memory/chats/get', (request, response) => {
@@ -397,16 +387,6 @@ export function registerMemoryRoutes(router, {
     router.get('/memory/:id/:name', (request, response) => {
         const bytes = memory.byId(userKey(request), String(request.params.id))?.pictures.get(String(request.params.name));
         if (!bytes) return response.sendStatus(404);
-        const ext = detectImageExtension(bytes);
-        const mime = ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : 'image/jpeg');
-        response.set({
-            'Content-Type': mime,
-            'Cache-Control': 'no-store',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-            'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer',
-        });
-        response.removeHeader('ETag');
-        response.end(bytes);
+        sendSandboxedImage(response, bytes, detectImageExtension);
     });
 }

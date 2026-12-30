@@ -3,7 +3,7 @@
  */
 import { escapeHtml } from '../../shared/lib/text.js';
 import { DEFAULT_RULES, LENGTH_HINTS, SAMPLER_PRESETS, QWEN4_PROFILES } from '../../shared/prompt-presets.mjs';
-import { getRemoteProvider } from '../../shared/lib/remote-providers.js';
+import { getRemoteProvider, filterRemoteModels } from '../../shared/lib/remote-providers.js';
 import { PAINT_STYLES } from './painter.js';
 import { renderDisplaySection } from './tools-display.js';
 import { bindSettingControls } from './tools.js';
@@ -20,21 +20,7 @@ function recordRemoteMru(id) {
     if (remoteMru.length > 4) remoteMru.length = 4;
 }
 
-export function filterRemoteModels(models, query, { cap = MODEL_PICKER_CAP } = {}) {
-    const list = Array.isArray(models) ? models : [];
-    const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matched = tokens.length
-        ? list.filter((m) => {
-            const hay = `${m.id || ''} ${m.name || ''}`.toLowerCase();
-            return tokens.every(tok => hay.includes(tok));
-        })
-        : list;
-    return {
-        items: matched.slice(0, cap),
-        totalMatched: matched.length,
-        totalAll: list.length,
-    };
-}
+export { filterRemoteModels };
 
 function formatCtxPill(ctx) {
     const n = Number(ctx) || 0;

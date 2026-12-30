@@ -304,8 +304,6 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
     }
 
     return {
-        RELAY,
-        PROTOCOL_VERSION,
         rawFetch,
         checkGate,
         touchGate,
@@ -318,7 +316,6 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         // Health, Relay & Gate-safe opaque sync SSE stream (NEVER native EventSource, NEVER X-Depart-Try!)
         ping: (signal) => jsonGet('/api/ping', signal).then(r => r.data),
         pingNoRetry: (signal) => rawFetch('/api/ping', { method: 'GET', signal }, { retryAfterUnlock: false, timeoutMs: 4000 }),
-        relayPing: (signal) => jsonGet(`${RELAY}/ping`, signal).then(r => r.data),
         relayHealth: (signal) => jsonGet(`${RELAY}/health`, signal).then(r => r.data),
         openEvents: (signal) => rawFetch('/api/events', {
             method: 'GET',
@@ -327,9 +324,7 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         }),
 
         // Characters
-        getCharacter: (avatar, signal) => jsonPost('/api/characters/get', { avatar_url: avatar }, {}, signal).then(r => r.data),
         createCharacter: (payload, signal) => jsonPost('/api/characters/create', payload, diskTryHdrs(), signal).then(r => r.data),
-        editCharacter: (payload, signal) => jsonPost('/api/characters/edit', payload, diskTryHdrs(), signal).then(r => r.data),
 
         // Stories (Try-aware routing — NEVER mixes Try and disk endpoints)
         listStories: (signal) => jsonGet('/api/stories', signal).then(r => r.data),
@@ -370,8 +365,6 @@ export function createApi({ fetchImpl: customFetch = null, onLocked = null, onAc
         },
 
         // Story Cards Books (Try-aware routing)
-        listBooks: (signal) => jsonPost('/api/books/list', {}, {}, signal).then(r => r.data),
-
         async loadBook({ name, avatar = '', file = '', tryId = '' }, signal) {
             if (tryId) {
                 const { data, headers } = await jsonPost(`${RELAY}/memory/books/get`, {

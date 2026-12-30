@@ -12,7 +12,7 @@
  * - Without a mode selected (or after tapping the active mode OFF), Go runs Continue in 1 tap.
  */
 import { formatInput, sayLeadFor } from '../../shared/lib/text.js';
-import { orderExpressionSlots } from '../../shared/lib/pictures.js';
+import { orderExpressionSlots, shortMoodLabel } from '../../shared/lib/pictures.js';
 import { html, raw, setHtml } from './html.js';
 import { normalizeImageUrl } from './painter.js';
 import { DESKTOP_DOCK_BP } from './shortcuts.js';
@@ -52,10 +52,6 @@ const REFS_OFF_COPY = {
     nsfw: 'Portraits off with NSFW on',
     model: 'Portraits off for this picture model',
 };
-
-function shortMoodLabel(label) {
-    return String(label || '').split(' / ')[0].trim();
-}
 
 function renderAvatarXs(url, name) {
     const clean = normalizeImageUrl(url);
@@ -108,23 +104,23 @@ export function createComposer({
     const leadWidthCache = new Map();
     globalThis.document?.fonts?.ready?.then?.(() => { leadWidthCache.clear(); });
 
-    function clearSeeOverrides() {
-        seeOverrides = { excluded: new Set(), moods: {} };
-        activeCastKey = '';
-        if (activeStrip === 'cast' || activeStrip === 'cast-mood') activeStrip = '';
-    }
-
     function cancelSeeDebounce() {
         if (!seeDebounceTimer) return;
         clearTimeout(seeDebounceTimer);
         seeDebounceTimer = 0;
     }
 
+    function resetSeePreview() {
+        cancelSeeDebounce();
+        seeOverrides = { excluded: new Set(), moods: {} };
+        activeCastKey = '';
+        if (activeStrip === 'cast' || activeStrip === 'cast-mood') activeStrip = '';
+        lastSeePreview = undefined;
+    }
+
     store.subscribe?.(['session'], () => {
         lastSessionGen = store.state.session.generation;
-        cancelSeeDebounce();
-        clearSeeOverrides();
-        lastSeePreview = undefined;
+        resetSeePreview();
     });
 
     function computeSeePreview(mature) {
@@ -532,14 +528,9 @@ export function createComposer({
         // Sanitize tone/exchange keys against canonical registries & one-shot See overrides
         if (session.generation !== lastSessionGen) {
             lastSessionGen = session.generation;
-            cancelSeeDebounce();
-            clearSeeOverrides();
-            lastSeePreview = undefined;
-        }
-        if (lastRenderedMode === 'see' && mode !== 'see') {
-            cancelSeeDebounce();
-            clearSeeOverrides();
-            lastSeePreview = undefined;
+            resetSeePreview();
+        } else if (lastRenderedMode === 'see' && mode !== 'see') {
+            resetSeePreview();
         }
         lastRenderedMode = mode;
 
@@ -661,9 +652,7 @@ export function createComposer({
     function clearInput() {
         clearTimeout(draftSaveTimer);
         draftSaveTimer = 0;
-        cancelSeeDebounce();
-        clearSeeOverrides();
-        lastSeePreview = undefined;
+        resetSeePreview();
         els.input.value = '';
         activeStrip = '';
         lastLeadText = '';
@@ -708,10 +697,7 @@ export function createComposer({
             : null;
         // Tone & See cast overrides are one-shot; Exchange vibe stays sticky until set Off
         if (mode === 'say') store.state.sayTone = '';
-        if (mode === 'see') {
-            cancelSeeDebounce();
-            clearSeeOverrides();
-        }
+        if (mode === 'see') resetSeePreview();
         clearTimeout(draftSaveTimer);
         draftSaveTimer = 0;
         activeStrip = '';

@@ -509,6 +509,23 @@ export function createEngine(o) {
         let yieldedToForeground = false;
         let warmReleaser = typeof firstTask?.onReleaseWarm === 'function' ? firstTask.onReleaseWarm : null;
         let shouldHoldWarm = Boolean(firstTask?.keepWarm);
+        const dequeueNextPaint = () => {
+            while (!isClosing() && queue.length && !queue[0]._swap) {
+                const candidate = queue.shift();
+                if (candidate.isCancelled?.()) {
+                    candidate.onError?.(new Error('Cancelled'));
+                    candidate.onFinished?.();
+                    continue;
+                }
+                activeTask?.onFinished?.();
+                activeTask = candidate;
+                current = activeTask;
+                shouldHoldWarm = Boolean(activeTask.keepWarm);
+                if (typeof activeTask.onReleaseWarm === 'function') warmReleaser = activeTask.onReleaseWarm;
+                return true;
+            }
+            return false;
+        };
 
         try {
             await prepareExclusiveRun(activeTask, { isCancelled: activeTask.isCancelled });
@@ -529,27 +546,9 @@ export function createEngine(o) {
                 }
 
                 // Yield exclusive batching when a foreground LLM turn is waiting so other accounts aren't starved.
-                let nextTask = null;
                 if (scheduler.hasForegroundWaiters()) {
                     yieldedToForeground = true;
-                } else {
-                    while (!isClosing() && queue.length && !queue[0]._swap) {
-                        const candidate = queue.shift();
-                        if (candidate.isCancelled?.()) {
-                            candidate.onError?.(new Error('Cancelled'));
-                            candidate.onFinished?.();
-                            continue;
-                        }
-                        nextTask = candidate;
-                        break;
-                    }
-                }
-                if (nextTask) {
-                    activeTask.onFinished?.();
-                    activeTask = nextTask;
-                    current = activeTask;
-                    shouldHoldWarm = Boolean(activeTask.keepWarm);
-                    if (typeof activeTask.onReleaseWarm === 'function') warmReleaser = activeTask.onReleaseWarm;
+                } else if (dequeueNextPaint()) {
                     continue;
                 }
                 if (!yieldedToForeground && !isClosing() && queue.length && queue[0]._swap) {
@@ -574,25 +573,8 @@ export function createEngine(o) {
                     warmStandby = null;
                     door.warmStandby = false;
 
-                    if (!isClosing() && !warmReleaseRequested && !scheduler.hasAnyWaiters()) {
-                        let resumedTask = null;
-                        while (!isClosing() && queue.length && !queue[0]._swap) {
-                            const candidate = queue.shift();
-                            if (candidate.isCancelled?.()) {
-                                candidate.onError?.(new Error('Cancelled'));
-                                candidate.onFinished?.();
-                                continue;
-                            }
-                            resumedTask = candidate;
-                            break;
-                        }
-                        if (resumedTask) {
-                            activeTask = resumedTask;
-                            current = activeTask;
-                            shouldHoldWarm = Boolean(activeTask.keepWarm);
-                            if (typeof activeTask.onReleaseWarm === 'function') warmReleaser = activeTask.onReleaseWarm;
-                            continue;
-                        }
+                    if (!isClosing() && !warmReleaseRequested && !scheduler.hasAnyWaiters() && dequeueNextPaint()) {
+                        continue;
                     }
                     if (!isClosing() && queue.length && queue[0]._swap && !scheduler.hasAnyWaiters()) {
                         handoffUnloadedToSwap = true;

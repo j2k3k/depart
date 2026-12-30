@@ -4,8 +4,8 @@ import { SAY_TONES } from '../prompt-presets.mjs';
 const SAY_TONE_BY_KEY = new Map(SAY_TONES.map(t => [t.key, t]));
 const SAY_LEAD_TO_KEY = new Map([['say', ''], ...SAY_TONES.map(t => [t.lead, t.key])]);
 
-export const NAME_BREAKERS_MAX = 120;
-export const FIRST_TO_SECOND = [
+const NAME_BREAKERS_MAX = 120;
+const FIRST_TO_SECOND = [
     [/\b[Ii] am\b/gi, 'you are'],
     [/\bam [Ii]\b/gi, 'are you'],
     [/\bwas [Ii]\b/gi, 'were you'],
@@ -42,11 +42,11 @@ export const HONORIFIC_TITLES_SRC = 'Mr|Mrs|Ms|Mx|Dr|St|Prof|Capt|Lt|Sgt|Col|Gen
 export const TITLE_ABBREV_SRC = `${HONORIFIC_TITLES_SRC}|Jr|Sr`;
 const AUX_VERBS_SRC = "is|are|am|was|were|do|does|did|can|could|would|will|should|shall|may|might|have|has|had|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t|can['’]t|couldn['’]t|shouldn['’]t|haven['’]t|hasn['’]t";
 
-export const QUESTION_WORD = /^(who|what|where|when|why|how|which|whose|whom)\b/i;
-export const QUESTION_AUX = new RegExp(`^(${AUX_VERBS_SRC})\\s+([\\w’'-]+)`, 'i');
-export const QUESTION_SUBJECTS = new Set(['you', 'i', 'we', 'they', 'he', 'she', 'it', 'there', 'this', 'that', 'these', 'those', 'the', 'a', 'an', 'my', 'your', 'his', 'her', 'our', 'their', 'its', 'any', 'some', 'anyone', 'someone', 'anybody', 'somebody', 'everyone', 'everybody', 'anything', 'something', 'everything', 'all']);
+const QUESTION_WORD = /^(who|what|where|when|why|how|which|whose|whom)\b/i;
+const QUESTION_AUX = new RegExp(`^(${AUX_VERBS_SRC})\\s+([\\w’'-]+)`, 'i');
+const QUESTION_SUBJECTS = new Set(['you', 'i', 'we', 'they', 'he', 'she', 'it', 'there', 'this', 'that', 'these', 'those', 'the', 'a', 'an', 'my', 'your', 'his', 'her', 'our', 'their', 'its', 'any', 'some', 'anyone', 'someone', 'anybody', 'somebody', 'everyone', 'everybody', 'anything', 'something', 'everything', 'all']);
 // "Do it", "Do the dishes", "Have a seat": orders, not questions
-export const IMPERATIVE_OBJECTS = new Set(['it', 'this', 'that', 'the', 'a', 'an', 'my', 'your', 'his', 'her', 'our', 'their', 'some', 'any', 'something', 'anything', 'everything', 'all']);
+const IMPERATIVE_OBJECTS = new Set(['it', 'this', 'that', 'the', 'a', 'an', 'my', 'your', 'his', 'her', 'our', 'their', 'some', 'any', 'something', 'anything', 'everything', 'all']);
 
 export const FRESH_STOP = new Set(('a an the and or but if then than so as at by for from in into of on onto off out over to up with without within about above after again against all am are is was were be been being do does did doing have has had having he him his she her hers it its they them their theirs you your yours we our i me my mine this that these those there here what which who whom whose when where why how not no nor only own same too very can will just should now one two own each few more most other some such any both s t don\'t isn\'t wasn\'t won\'t can\'t didn\'t doesn\'t while until though although because since before during under again further once like even still yet back down through across around toward towards upon against between beside behind beneath below near').split(/\s+/));
 const NAME_STOPWORDS_LOWER = new Set([...NAME_STOPWORDS, ...FRESH_STOP].map(w => w.toLowerCase()));
@@ -60,6 +60,37 @@ const isTicFamily = (family) => family !== 'grime' && family !== 'grimy'
     && FRESH_TICS.some(t => family.startsWith(t) && TIC_ENDING.test(family.slice(t.length)));
 const freshNarration = (text) => String(text).replace(/"[^"]*"|“[^”]*”/g, ' ').toLowerCase();
 const freshWords = (text) => (freshNarration(text).match(/[a-z’']+/g) || []).map(w => w.replace(/’/g, "'"));
+
+/** Replaces ASCII control characters with spaces, collapses whitespace, trims, and optionally slices to `maxLen`. */
+export function collapseCtrlWhitespace(raw, maxLen) {
+    const clean = String(raw ?? '')
+        .replace(/[\x00-\x1f\x7f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return Number.isFinite(maxLen) && maxLen >= 0 ? clean.slice(0, maxLen) : clean;
+}
+
+/** Converts raw bytes (`Uint8Array` / `ArrayBufferView` / `ArrayBuffer`) into base64 safely in chunks. */
+export function bytesToBase64(bytes) {
+    const u8 = bytes instanceof Uint8Array
+        ? bytes
+        : (ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : new Uint8Array(bytes || 0));
+    if (!u8.length) return '';
+    if (typeof globalThis.btoa === 'function') {
+        const CHUNK = 8192;
+        const parts = [];
+        for (let i = 0; i < u8.length; i += CHUNK) {
+            parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK)));
+        }
+        return globalThis.btoa(parts.join(''));
+    }
+    if (typeof globalThis.Buffer === 'function') {
+        return globalThis.Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
+    }
+    throw new Error('Base64 encoding is unavailable in this environment.');
+}
 
 export function escapeRegex(text) {
     return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -386,9 +417,9 @@ export function toSecondPerson(text) {
     }).join('');
 }
 
-export const ABBREV_DOT_RE = new RegExp(`(?:^|[\\s("“‘])(?:${TITLE_ABBREV_SRC}|Mt|No|Vol|Fig|vs|etc|e\\.g|i\\.e|[A-Z](?:\\.[A-Z])*)\\.$`, 'i');
+const ABBREV_DOT_RE = new RegExp(`(?:^|[\\s("“‘])(?:${TITLE_ABBREV_SRC}|Mt|No|Vol|Fig|vs|etc|e\\.g|i\\.e|[A-Z](?:\\.[A-Z])*)\\.$`, 'i');
 
-export function closeOpenQuote(text) {
+function closeOpenQuote(text) {
     // Only when the last quote mark opens speech (after a space or line start), so a quote that
     // runs on into the next paragraph by convention isn't "fixed"
     const lastStraight = text.lastIndexOf('"');
@@ -411,7 +442,7 @@ export function trimToLastSentence(raw) {
     return closeOpenQuote(text.slice(0, end).replace(/\s+$/, ''));
 }
 
-export function ensureEndPunctuation(text) {
+function ensureEndPunctuation(text) {
     return /[.!?…"'”’)\]*_~—–-]$/.test(text) ? text : `${text}.`;
 }
 
@@ -452,11 +483,11 @@ export function storyNameStats(messages) {
     return new Map(stats.sort((a, b) => b[1].count - a[1].count));
 }
 
-export function storyNameSpellings(messages) {
+function storyNameSpellings(messages) {
     return new Map([...storyNameStats(messages)].map(([key, stat]) => [key, stat.spelling]));
 }
 
-export function asksQuestion(speech) {
+function asksQuestion(speech) {
     const full = String(speech || '').trim();
     const sentences = full.split(/(?<=[.!?…])\s+/).filter(Boolean);
     const text = sentences.at(-1) || full;
@@ -570,7 +601,7 @@ export function stripPairedQuotes(s) {
 }
 
 export const SENTENCE_ABBREV_RE = new RegExp(`(?:\\b(?:${TITLE_ABBREV_SRC}|Sir|etc|vs|e\\.g|i\\.e)|\\b\\p{Lu}|\\.)$`, 'u');
-export const SENTENCE_END_RE = /[.!?…]+["”’'*)\]_~]*(?=\s|$)/g;
+const SENTENCE_END_RE = /[.!?…]+["”’'*)\]_~]*(?=\s|$)/g;
 
 /**
  * Returns character end-offsets of complete sentences within `text`,
@@ -769,7 +800,7 @@ function isBalancedCurly(s) {
     return depth === 0;
 }
 
-export function isPureSayBody(body) {
+function isPureSayBody(body) {
     if (typeof body !== 'string' || !body.length) return false;
     if (!body.includes('"')) return true;
     let innerOpen = false;

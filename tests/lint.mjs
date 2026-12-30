@@ -890,7 +890,7 @@ function checkUnusedCss() {
             }
         }
     });
-    const gateCssPath = path.join(ROOT, 'server', 'gate', 'gate.css');
+    const gateCssPath = path.join(ROOT, 'server', 'gate', 'ui', 'gate.css');
     if (fs.existsSync(gateCssPath)) {
         const gateCss = fs.readFileSync(gateCssPath, 'utf8');
         const gateSources = [
@@ -906,7 +906,7 @@ function checkUnusedCss() {
                 seenGate.add(cls);
                 const clsRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(cls)}(?![A-Za-z0-9_-])`);
                 if (!clsRe.test(gateHaystack)) {
-                    issues.push({ rel: 'server/gate/gate.css', rule: 'no-unused-css', line: idx + 1, col: m.index + 1, msg: `Gate CSS class '.${cls}' is never referenced in server/gate/` });
+                    issues.push({ rel: 'server/gate/ui/gate.css', rule: 'no-unused-css', line: idx + 1, col: m.index + 1, msg: `Gate CSS class '.${cls}' is never referenced in server/gate/` });
                 }
             }
         });

@@ -5,7 +5,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { startGuard, waitForGuard } from './try-guard.mjs';
-import { anySignal, createLlmBackend, makeSimpleResponse } from './llm-backend.mjs';
+import { anySignal, makeSimpleResponse } from './llm-backend.mjs';
 import { ALLOWED_GRAMMAR, ALLOWED_TELEMETRY_KINDS, createKvTelemetry, extractUsageNumbers, intOrNull } from './kv-telemetry.mjs';
 import { describeRecoveryStatus } from '../../shared/lib/engine-status.js';
 
@@ -23,8 +23,7 @@ const sameContext = (a, b) => a && b && a.user === b.user && a.avatar === b.avat
 
 export function createFrontDoor({
     options: o,
-    backend: injectedBackend = null,
-    admin = null,
+    backend: llm,
     scheduler,
     kvCache,
     telemetry: injectedTelemetry = null,
@@ -35,22 +34,8 @@ export function createFrontDoor({
     recover,
 }) {
     if (!scheduler) throw new Error('createFrontDoor requires a scheduler');
-    const llm = injectedBackend || createLlmBackend({
-        host: o.kcppHost || '127.0.0.1',
-        port: o.kcppPort,
-        backend: o.backend || 'koboldcpp',
-        configuredModel: o.configuredModel || '',
-        protectTries: o.protectTries,
-        adminPassword: o.adminPassword,
-        apiKey: o.apiKey,
-        memory: admin?.memory,
-        maxGenTokens: o.maxGenTokens,
-        isClosing,
-        log,
-        timing: T,
-    });
-    const getRestoreTarget = () => (admin?.getRestoreTarget ? admin.getRestoreTarget() : llm.getRestoreTarget());
-    const kcppRpc = (pathname, opts) => (admin?.kcpp ? admin.kcpp(pathname, opts) : llm.requestJson(pathname, opts));
+    if (!llm) throw new Error('createFrontDoor requires a backend');
+    const kcppRpc = (pathname, opts) => llm.requestJson(pathname, opts);
     const { door } = scheduler;
     const startup = new AbortController();
     const genkey = `DEP${randomBytes(12).toString('hex')}`;
@@ -261,7 +246,7 @@ export function createFrontDoor({
                     port: llm.port,
                     password: o.adminPassword?.(),
                     passwordFile: o.passwordFile,
-                    target: getRestoreTarget(),
+                    target: llm.getRestoreTarget(),
                 }, () => {
                     if (privateContext === context) void retirePrivate();
                 }).then((guard) => {

@@ -26,7 +26,7 @@ import {
     recentArchetypeSpeakers, automaticArchetype,
 } from './script.mjs';
 import { createPresetCatalog, SpeechError, ttsRoot as DEFAULT_TTS_ROOT } from './presets.mjs';
-import { createSpeechWorker } from './worker.mjs';
+import { createSpeechWorker, getEngineInfo } from './worker.mjs';
 import { castBackend, castOnDevice, createCastQueue, createToneClassifier, previousConversation } from './apple.mjs';
 import { createLlmCaster } from './cast.mjs';
 import { openTryVoices, openSavedVoices, closeTryVoices, tryLifecycle, metadataFile, StagedPool } from './session.mjs';
@@ -34,7 +34,7 @@ import { completedText, createVoiceAhead, createReplayBudget } from './cache.mjs
 import { collectBlendSources, handleStudioAction, handleAuditionArchetype, handleLibraryAction, handleUploadVoice } from './studio.mjs';
 import {
     safe, check, marker, lookup, speechContext, header,
-    readRows, findCard, passageStamp, passageCast, encode,
+    readRows, findCard, passageStamp, passageCast,
     planPassage, speakChunk,
 } from './playback.mjs';
 
@@ -390,14 +390,12 @@ export function createVoiceRelay({
         ctx.bookCache?.clear();
         for (const plan of ctx.plans.values()) plan.tone?.abort();
         ctx.plans.clear();
-        ctx.narrator?.then(buf => buf.fill(0), () => {});
         stage.discardWhere(e => e.ctxKey === ctx.key);
         ctx.store?.close();
         if (ctx.held && !ctx.store && !ctx._closingTry) {
             ctx._closingTry = true;
             closeTryVoices(ctx.held);
         }
-        clearTimeout(ctx.previewTimer);
         if (typeof worker.cancelMatching === 'function') {
             worker.cancelMatching({ user: ctx.user, tryId: ctx.tryId || '', ctxKey: ctx.key });
         } else if (ctx.held) {
@@ -623,6 +621,52 @@ export function createVoiceRelay({
         }
     }
 
+    async function buildSettingsResponse({ body, signal, reqUserRoot, ctx = null, rows = [], worldRules = null, choices = [], player = null }) {
+        const session = ctx?.session || null;
+        const engineInfo = await getEngineInfo(worker, { refresh: Boolean(body.refreshVoices), signal });
+        const narrInfo = session ? session.info('@narrator') : null;
+        const playerInfo = session ? session.info('@player') : null;
+        const userPlayerDef = reqUserRoot ? readPlayerDefault(reqUserRoot, { includeAudio: false }) : null;
+        const libraryCount = reqUserRoot ? listLibrary(reqUserRoot).length : 0;
+        const effectivePlayerMode = session ? session.getPlayerMode() : 'inherit';
+        const hasStoryOverride = Boolean(playerInfo?.attached);
+        const hasPlayerAny = effectivePlayerMode !== 'off' && Boolean(hasStoryOverride || userPlayerDef || player);
+        const savedNarrPreset = session ? session.getNarratorPreset() : '';
+        const activeNarrPreset = savedNarrPreset || (worldRules?.narrator?.enabled ? (worldRules.narrator.presetKey || '') : 'classic-literary');
+        return {
+            turns: session ? (body.turns ?? session.snapshot().silenceTurns) : 10,
+            available: worker.available(),
+            player: hasPlayerAny ? (hasStoryOverride ? 'Story override' : (userPlayerDef ? 'My default' : player?.id)) : '',
+            engine: engineInfo,
+            narrator: {
+                activePreset: activeNarrPreset,
+                isCustom: Boolean(narrInfo?.attached),
+                recipe: narrInfo?.recipe || null,
+                deliveryTakes: narrInfo?.deliveryTakes || {},
+                worldPackDefault: Boolean(worldRules?.narrator?.enabled),
+                presets: NARRATOR_PRESETS.map(p => ({ id: p.id, label: p.label, summary: p.summary })),
+            },
+            playerVoice: {
+                mode: effectivePlayerMode,
+                hasDefault: Boolean(userPlayerDef),
+                hasStoryOverride,
+                hasLegacyPreset: Boolean(player),
+                source: effectivePlayerMode === 'off'
+                    ? 'off'
+                    : (hasStoryOverride ? 'story' : (userPlayerDef ? 'default' : (player ? 'preset' : 'none'))),
+                recipe: playerInfo?.recipe || userPlayerDef?.recipe || null,
+                defaultRecipe: userPlayerDef?.recipe || null,
+                deliveryTakes: playerInfo?.deliveryTakes || {},
+            },
+            autoVariety: session ? session.getAutoVariety() : true,
+            libraryCount,
+            blendSources: ctx ? collectBlendSources({
+                ctx, rows, userRoot: reqUserRoot, choices, preferred: id => preferredFor(ctx, rows, choices, id), worker,
+            }) : [],
+            capabilities: { cast: currentCastKind(), appleModels: useAppleModels },
+        };
+    }
+
     async function dispatch(request, signal = new AbortController().signal, draft = null, emit = null) {
         const body = request.body || {};
         const { action } = body;
@@ -651,9 +695,7 @@ export function createVoiceRelay({
             if (!reqUser || !reqUserRoot) throw Object.assign(new SpeechError('voice_forbidden'), { status: 403 });
             const isTry = Boolean(headerTry || body.tryId);
             if (action === 'cancel') {
-                if (Array.isArray(body.tickets)) for (const t of body.tickets) stage.discard(t, { user: reqUser });
-                else if (body.batchId) stage.discardWhere(e => e.user === reqUser && e.batchId === body.batchId);
-                else if (body.ticket) stage.discard(body.ticket, { user: reqUser });
+                if (!Array.isArray(body.tickets) || body.tickets.length) stage.discardSpec(body, { user: reqUser });
                 return {};
             }
             const live = () => { signal.throwIfAborted(); };
@@ -669,39 +711,7 @@ export function createVoiceRelay({
             if (!reqUser || headerTry || body.tryId) {
                 throw Object.assign(new SpeechError('voice_forbidden'), { status: 403, detail: 'Story session required.' });
             }
-            const engineInfo = worker.engineInfo ? await worker.engineInfo({ refresh: Boolean(body.refreshVoices), signal }) : {
-                kind: worker.directTts ? 'openai-tts' : 'mlx', model: '', defaultVoice: '', supportsBlend: false, voices: [],
-            };
-            const userPlayerDef = reqUserRoot ? readPlayerDefault(reqUserRoot, { includeAudio: false }) : null;
-            const libraryCount = reqUserRoot ? listLibrary(reqUserRoot).length : 0;
-            return {
-                turns: 10,
-                available: worker.available(),
-                player: userPlayerDef ? 'My default' : '',
-                engine: engineInfo,
-                narrator: {
-                    activePreset: 'classic-literary',
-                    isCustom: false,
-                    recipe: null,
-                    deliveryTakes: {},
-                    worldPackDefault: false,
-                    presets: NARRATOR_PRESETS.map(p => ({ id: p.id, label: p.label, summary: p.summary })),
-                },
-                playerVoice: {
-                    mode: 'inherit',
-                    hasDefault: Boolean(userPlayerDef),
-                    hasStoryOverride: false,
-                    hasLegacyPreset: false,
-                    source: userPlayerDef ? 'default' : 'none',
-                    recipe: userPlayerDef?.recipe || null,
-                    defaultRecipe: userPlayerDef?.recipe || null,
-                    deliveryTakes: {},
-                },
-                autoVariety: true,
-                libraryCount,
-                blendSources: [],
-                capabilities: { cast: currentCastKind(), appleModels: useAppleModels },
-            };
+            return buildSettingsResponse({ body, signal, reqUserRoot });
         }
 
         const ctx = draft?.ctx ?? scope(request);
@@ -718,34 +728,6 @@ export function createVoiceRelay({
         const worldRules = cachedWorldRules(ctx);
         const choices = resolveCatalog(worldRules);
         const player = choices.find(p => p.forPlayer);
-        if (action === 'listen-player') {
-            if (session.getPlayerMode() === 'off') throw new SpeechError('voice_missing');
-            const storyP = session.readSpecial('@player');
-            if (storyP) {
-                if (storyP.audio) return encode({ audio: storyP.audio });
-                if (worker?.directTts && worker.available() && storyP.recipe) {
-                    const audio = await renderWithAnchors({
-                        text: storyP.transcript || 'Hello there.',
-                        voiceHint: { ttsVoice: storyP.recipe.ttsVoice || '', speed: storyP.recipe.speed ?? 1.0, seed: storyP.recipe.seed, autoVariety: false },
-                    }, anySignal([ctx.lifetime.signal, signal]), { _user: ctx.user, _tryId: ctx.tryId || '', _ctxKey: ctx.key });
-                    try { return encode({ audio }); } finally { audio?.fill?.(0); }
-                }
-                throw new SpeechError('voice_missing');
-            }
-            const userDef = reqUserRoot ? readPlayerDefault(reqUserRoot, { includeAudio: true }) : null;
-            if (userDef) {
-                if (userDef.audio) return encode({ audio: userDef.audio });
-                if (worker?.directTts && worker.available() && userDef.recipe) {
-                    const audio = await renderWithAnchors({
-                        text: userDef.transcript || 'Hello there.',
-                        voiceHint: { ttsVoice: userDef.recipe.ttsVoice || '', speed: userDef.recipe.speed ?? 1.0, seed: userDef.recipe.seed, autoVariety: false },
-                    }, anySignal([ctx.lifetime.signal, signal]), { _user: ctx.user, _tryId: ctx.tryId || '', _ctxKey: ctx.key });
-                    try { return encode({ audio }); } finally { audio?.fill?.(0); }
-                }
-                throw new SpeechError('voice_missing');
-            }
-            return encode({ audio: check(player).read() });
-        }
         if (action === 'settings') {
             let changed = false;
             if (body.turns !== undefined) { session.setSilenceTurns(body.turns); expireClips(ctx); changed = true; }
@@ -756,60 +738,12 @@ export function createVoiceRelay({
                 changedVoices(ctx);
                 if (!isTry) store?.checkpoint();
             }
-            const engineInfo = worker.engineInfo ? await worker.engineInfo({ refresh: Boolean(body.refreshVoices), signal }) : {
-                kind: worker.directTts ? 'openai-tts' : 'mlx', model: '', defaultVoice: '', supportsBlend: false, voices: [],
-            };
-            const narrInfo = session.info('@narrator');
-            const playerInfo = session.info('@player');
-            const userPlayerDef = reqUserRoot ? readPlayerDefault(reqUserRoot, { includeAudio: false }) : null;
-            const libraryCount = reqUserRoot ? listLibrary(reqUserRoot).length : 0;
-            const effectivePlayerMode = session.getPlayerMode();
-            const hasPlayerAny = effectivePlayerMode !== 'off' && Boolean(playerInfo.attached || userPlayerDef || player);
-            const savedNarrPreset = session.getNarratorPreset();
-            const activeNarrPreset = savedNarrPreset || (worldRules?.narrator?.enabled ? (worldRules.narrator.presetKey || '') : 'classic-literary');
-            return {
-                turns: body.turns ?? session.snapshot().silenceTurns,
-                available: worker.available(),
-                player: hasPlayerAny ? (playerInfo.attached ? 'Story override' : (userPlayerDef ? 'My default' : player?.id)) : '',
-                engine: engineInfo,
-                narrator: {
-                    activePreset: activeNarrPreset,
-                    isCustom: Boolean(narrInfo.attached),
-                    recipe: narrInfo.recipe || null,
-                    deliveryTakes: narrInfo.deliveryTakes || {},
-                    worldPackDefault: Boolean(worldRules?.narrator?.enabled),
-                    presets: NARRATOR_PRESETS.map(p => ({ id: p.id, label: p.label, summary: p.summary })),
-                },
-                playerVoice: {
-                    mode: effectivePlayerMode,
-                    hasDefault: Boolean(userPlayerDef),
-                    hasStoryOverride: Boolean(playerInfo.attached),
-                    hasLegacyPreset: Boolean(player),
-                    source: effectivePlayerMode === 'off'
-                        ? 'off'
-                        : (playerInfo.attached ? 'story' : (userPlayerDef ? 'default' : (player ? 'preset' : 'none'))),
-                    recipe: playerInfo.recipe || userPlayerDef?.recipe || null,
-                    defaultRecipe: userPlayerDef?.recipe || null,
-                    deliveryTakes: playerInfo.deliveryTakes || {},
-                },
-                autoVariety: session.getAutoVariety(),
-                libraryCount,
-                blendSources: collectBlendSources({
-                    ctx, rows, userRoot: reqUserRoot, choices, preferred: id => preferredFor(ctx, rows, choices, id), worker,
-                }),
-                capabilities: { cast: currentCastKind(), appleModels: useAppleModels },
-            };
+            return buildSettingsResponse({ body, signal, reqUserRoot, ctx, rows, worldRules, choices, player });
         }
         if (action === 'cancel') {
             session.cancelPreview(body.ticket, { batchId: body.batchId, tickets: body.tickets });
             if (!isTry && !ctx.held && body.target?.kind === 'player') {
-                if (Array.isArray(body.tickets) && body.tickets.length) {
-                    for (const tk of body.tickets) stage.discard(tk, { user: ctx.user, ctxKey: '', tryId: '' });
-                } else if (body.batchId) {
-                    stage.discardWhere(e => e.user === ctx.user && e.ctxKey === '' && e.tryId === '' && e.batchId === body.batchId);
-                } else if (body.ticket) {
-                    stage.discard(body.ticket, { user: ctx.user, ctxKey: '', tryId: '' });
-                }
+                stage.discardSpec(body, { user: ctx.user, ctxKey: '', tryId: '' });
             }
             return {};
         }

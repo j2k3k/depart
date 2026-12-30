@@ -32,6 +32,24 @@ const canonicalJson = (obj) => JSON.stringify(obj, (_, v) => (
         : v
 ));
 
+export function clearCardEditState(state, { bodyEl = null, painter = null, voices = null } = {}) {
+    const prevBook = state.editingCardBook;
+    const prevUid = state.editingCardUid;
+    bodyEl?.querySelectorAll?.('.dep-contact-tile.is-new img').forEach(img => img.removeAttribute('src'));
+    state.editingCardUid = null;
+    state.editingCardBook = '';
+    state.editingDraft = null;
+    state.draftNewEntry = null;
+    state.aiDraftState = null;
+    state.cardExprOpen = false;
+    state.cardExprSel = '';
+    state.showScaleNote = false;
+    if (prevUid !== null) {
+        painter?.discardStagedForCard?.(prevBook, prevUid);
+        voices?.discardStagedForCard?.();
+    }
+}
+
 export function renderCardsTab(ctx) {
     const { bodyEl, store, toast, openModal, voices, painter, continuity, onSaveBook, onSaveMeta, onReloadExtraBooks, state } = ctx;
     const { session } = store.state;
@@ -42,22 +60,7 @@ export function renderCardsTab(ctx) {
         }
     };
     const rerender = () => renderCardsTab(ctx);
-    const clearCardEdit = ctx.clearCardEdit || (() => {
-        const prevBook = state.editingCardBook;
-        const prevUid = state.editingCardUid;
-        state.editingCardUid = null;
-        state.editingCardBook = '';
-        state.editingDraft = null;
-        state.draftNewEntry = null;
-        state.aiDraftState = null;
-        state.cardExprOpen = false;
-        state.cardExprSel = '';
-        state.showScaleNote = false;
-        if (prevUid !== null) {
-            painter?.discardStagedForCard?.(prevBook, prevUid);
-            voices?.discardStagedForCard?.();
-        }
-    });
+    const clearCardEdit = ctx.clearCardEdit || (() => clearCardEditState(state, { bodyEl, painter, voices }));
 
     function readCardFormValues(baseCard, uidOverride = null, bookName = '') {
         const uid = Number.isInteger(uidOverride) ? uidOverride : Number(state.editingCardUid);

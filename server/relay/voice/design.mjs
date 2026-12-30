@@ -12,7 +12,7 @@ import {
     NARRATOR_PRESETS_BY_ID,
     VOICE_TRAITS,
 } from '../../../shared/lib/voice-traits.js';
-import { splitReasoning } from '../../../shared/lib/text.js';
+import { collapseCtrlWhitespace, splitReasoning } from '../../../shared/lib/text.js';
 import { VOICE_TRAITS_GRAMMAR } from '../../../shared/lib/gbnf.js';
 import { ID_RE, SUBTYPE_ID_RE } from '../../../shared/lib/world-rules.js';
 import { runHelperCompletion } from '../llm-backend.mjs';
@@ -78,8 +78,6 @@ const ACCENT_SYNONYMS = [
     ['African', /\b(?:nigerian?|kenyan?|ghanaian?|south\s+african?|ethiopian?|african)\b/],
     ['southern English', /\b(?:british|english|england|posh|received\s+pronunciation|oxford|cambridge|west\s+country|cornish|devon|sussex|kent|surrey)\b/],
 ];
-
-const stripCtrl = (s, max) => String(s ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 
 /** For a local, private inference call. This request must never go into story history. */
 export function designRequest({ directions = '', character = '', speechStyle = '', context = '', defaultAccent = '' } = {}) {
@@ -171,7 +169,7 @@ function sanitizeV4Extras(raw) {
         out.source = raw.source;
     }
     if (typeof raw.directions === 'string') {
-        const d = stripCtrl(raw.directions, 1000);
+        const d = collapseCtrlWhitespace(raw.directions, 1000);
         if (d) out.directions = d;
     }
     if (raw.vtlShift !== undefined && raw.vtlShift !== null && raw.vtlShift !== '') {
@@ -191,15 +189,15 @@ function sanitizeV4Extras(raw) {
         if (t !== null && Math.abs(t - 0.82) >= 0.01) out.temperature = t;
     }
     if (typeof raw.ttsVoice === 'string') {
-        const tv = stripCtrl(raw.ttsVoice, 128);
+        const tv = collapseCtrlWhitespace(raw.ttsVoice, 128);
         if (tv && SAFE_TTS_VOICE_RE.test(tv) && !tv.includes('..') && !tv.includes('/')) out.ttsVoice = tv;
     }
     if (typeof raw.auditionText === 'string') {
-        const at = stripCtrl(raw.auditionText, 300);
+        const at = collapseCtrlWhitespace(raw.auditionText, 300);
         if (at) out.auditionText = at;
     }
     if (typeof raw.clipTranscript === 'string') {
-        const ct = stripCtrl(raw.clipTranscript, 300);
+        const ct = collapseCtrlWhitespace(raw.clipTranscript, 300);
         if (ct) out.clipTranscript = ct;
     }
     return out;
@@ -294,7 +292,7 @@ export function synthesisRequest(data, archetypeSpec = null, anchors = defaultAn
     mode = undefined,
 } = {}) {
     const r = restoreRecipe(data);
-    const effectiveDirections = stripCtrl(directions || r.directions || '', 1000);
+    const effectiveDirections = collapseCtrlWhitespace(directions || r.directions || '', 1000);
     const isArchetype = Boolean(r.archetype && r.subtype) && !effectiveDirections;
     const language = (r.language && ALLOWED_QWEN_LANGUAGES.has(r.language)) ? r.language : 'english';
     const langLabel = language.charAt(0).toUpperCase() + language.slice(1);
@@ -310,7 +308,7 @@ export function synthesisRequest(data, archetypeSpec = null, anchors = defaultAn
         : (isArchetype && archetypeSpec?.instruct ? archetypeSpec.instruct : defaultInstruct);
     const text = r.source === 'upload'
         ? (r.clipTranscript || '')
-        : (stripCtrl(auditionText || r.auditionText || '', 300)
+        : (collapseCtrlWhitespace(auditionText || r.auditionText || '', 300)
             || (isArchetype && archetypeSpec?.auditionText)
             || (language !== 'english' ? defaultAuditionTextForLanguage(language) : anchors.transcriptFor()));
     const explicitAnchor = isArchetype ? (archetypeSpec?.anchor || '') : '';

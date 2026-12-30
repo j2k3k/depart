@@ -25,12 +25,18 @@ import {
     probeLocalTtsEndpoint,
     resolvePainterProbeOptions,
     resolveProbeApiKey,
+    serializeApiStatus,
+    serializeCurrentSetup,
+    serializePainterStatus,
+    serializeTtsStatus,
+    stripCtrl,
     validateAddonSetupInput,
     validateRemoteApiInput,
     validateSetupInput,
 } from '../setup.mjs';
 import { createRemoteEngine } from '../relay/remote-api.mjs';
 import { REMOTE_ROUTES, REMOTE_TRIES_MODES } from '../../shared/lib/remote-providers.js';
+import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
 import { findKoboldBinary, parseLoopbackUrl, safeKill } from '../platform.mjs';
 import {
     chooseDefaultModel,
@@ -38,6 +44,7 @@ import {
     readFileSliceUtf8,
     spawnManagedKoboldCpp,
 } from '../kcpp-launcher.mjs';
+import { downloadKoboldCpp, downloadRecommendedModel } from '../cli/download-ai.mjs';
 
 const MAX_CONCURRENT_VOICE_PREVIEWS = 2;
 const MAX_CONCURRENT_API_PROBES = 2;
@@ -49,8 +56,6 @@ function asyncRoute(fn) {
         next?.(err);
     });
 }
-import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
-import { downloadKoboldCpp, downloadRecommendedModel } from '../cli/download-ai.mjs';
 
 const API_ENV_KEYS = Object.freeze([
     ['enabled', 'DEPART_API_ENABLED'],
@@ -434,14 +439,7 @@ export function registerSetupRoutes(app, {
             return {
                 ok: true,
                 persisted,
-                current: {
-                    backend: activeCfg.kcpp.backend,
-                    host: activeCfg.kcpp.host,
-                    port: activeCfg.kcpp.port,
-                    model: activeCfg.kcpp.model || '',
-                    modelsDir: activeCfg.modelsDir,
-                    playerName: activeCfg.defaults.playerName,
-                },
+                current: serializeCurrentSetup(activeCfg),
                 probe,
             };
         },
@@ -600,21 +598,8 @@ export function registerSetupRoutes(app, {
                 kind: patch.kind,
                 ready,
                 optional: localOpt,
-                tts: {
-                    backend: activeCfg.tts.backend,
-                    endpoint: activeCfg.tts.endpoint,
-                    model: activeCfg.tts.model,
-                    defaultVoice: activeCfg.tts.defaultVoice,
-                    appleModels: Boolean(activeCfg.tts.appleModels),
-                    ready: localOpt.ttsReady,
-                },
-                painter: {
-                    provider: activeCfg.painter.provider,
-                    endpoint: activeCfg.painter.endpoint,
-                    remoteModel: activeCfg.painter.remoteModel,
-                    unloadLlm: activeCfg.painter.unloadLlm,
-                    ready: localOpt.painterReady,
-                },
+                tts: serializeTtsStatus(activeCfg.tts, localOpt.ttsReady),
+                painter: serializePainterStatus(activeCfg.painter, localOpt.painterReady),
                 probe,
             };
         },
@@ -967,16 +952,9 @@ export function registerSetupRoutes(app, {
             const nextBaseOverrides = cloneOverrides(baseOverrides);
             delete nextBaseOverrides._resolved;
             if (nextBaseOverrides.api) {
-                delete nextBaseOverrides.api.enabled;
-                delete nextBaseOverrides.api.provider;
-                delete nextBaseOverrides.api.protocol;
-                delete nextBaseOverrides.api.baseUrl;
-                delete nextBaseOverrides.api.model;
-                delete nextBaseOverrides.api.helperModel;
-                delete nextBaseOverrides.api.maxContext;
-                delete nextBaseOverrides.api.storyRoute;
-                delete nextBaseOverrides.api.helperRoute;
-                delete nextBaseOverrides.api.remoteTries;
+                for (const [field] of API_ENV_KEYS) {
+                    if (field !== 'apiKey') delete nextBaseOverrides.api[field];
+                }
                 if (transition.clearApiKey) nextBaseOverrides.api.apiKey = '';
                 else if (patch.apiKeyProvided) delete nextBaseOverrides.api.apiKey;
             } else if (transition.clearApiKey) {
@@ -1055,21 +1033,7 @@ export function registerSetupRoutes(app, {
                 ok: true,
                 persisted,
                 backend: activeCfg.kcpp.backend,
-                api: {
-                    enabled: Boolean(activeCfg.api?.enabled),
-                    provider: activeCfg.api?.provider || 'openrouter',
-                    protocol: activeCfg.api?.protocol || 'openai-chat',
-                    baseUrl: activeCfg.api?.baseUrl || '',
-                    hasApiKey: Boolean(activeCfg.api?.apiKey),
-                    model: activeCfg.api?.model || '',
-                    helperModel: activeCfg.api?.helperModel || '',
-                    maxContext: activeCfg.api?.maxContext || 32768,
-                    storyRoute: activeCfg.api?.storyRoute || 'local',
-                    helperRoute: activeCfg.api?.helperRoute || 'local',
-                    remoteTries: activeCfg.api?.remoteTries || 'auto',
-                    privateHosts: Array.isArray(activeCfg.api?.privateHosts) ? [...activeCfg.api.privateHosts] : [],
-                    isPrivateEndpoint: Boolean(activeCfg.api?.isPrivateEndpoint),
-                },
+                api: serializeApiStatus(activeCfg.api),
             };
         },
     })));
@@ -1095,12 +1059,12 @@ export function registerSetupRoutes(app, {
             clean.helperRoute = v;
         }
         if (raw.model !== undefined) {
-            const v = String(raw.model || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
+            const v = stripCtrl(String(raw.model || '').trim(), 200);
             if (!v) throw Object.assign(new Error('Model ID cannot be empty.'), { status: 400 });
             clean.model = v;
         }
         if (raw.helperModel !== undefined) {
-            clean.helperModel = String(raw.helperModel || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
+            clean.helperModel = stripCtrl(String(raw.helperModel || '').trim(), 200);
         }
         if (raw.remoteTries !== undefined) {
             const v = String(raw.remoteTries).trim().toLowerCase();

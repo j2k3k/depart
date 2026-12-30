@@ -43,7 +43,6 @@ export function findStoryNames(messages, exclude = [], minCount = 3) {
                 if (/^(Mr|Mrs|Ms|Mx|Miss|Mister|Dr|Prof|Capt|Lt|Sgt|Rev)$/.test(word)) continue; // a title: the name follows
                 if (/['’](ll|m|ve|re|d|t)$/i.test(word)) continue; // "I'll", "Don't" aren't names
                 if (/^["“‘(]/.test(tokens[j]) || /[—–:]$/.test(tokens[j - 1]) || !/[\p{L}\p{N}]/u.test(tokens[j - 1])) continue; // speech or a phrase starts here
-                if (/:$/.test(tokens[j - 1])) continue; // "Length: Approximately…" starts a new phrase
                 if (excludeLower.has(word.toLowerCase())) continue; // the player's or narrator's own name
                 const parts = [word];
                 let k = j + 1;

@@ -8,7 +8,7 @@
  *
  * Reusable packs live in `<userRoot>/depart-world-rules/<id>.json`.
  */
-import { SAY_TONES } from '../prompt-presets.mjs';
+import { DELIVERY_KEYS } from '../prompt-presets.mjs';
 import {
     VOICE_TRAITS,
     NARRATOR_PRESETS_BY_ID,
@@ -17,9 +17,9 @@ import {
 } from './voice-traits.js';
 import { CARD_TYPES, sanitizeCardCastFields } from './cards.js';
 import { STANDARD_EXPRESSION_PRESETS, isSafeAltRefKey, parseMoodWords, compileMoodWordsPattern } from './pictures.js';
-import { compileSafeUserRegex, slugifyId } from './text.js';
+import { collapseCtrlWhitespace, compileSafeUserRegex, slugifyId } from './text.js';
 
-export const PERF_CUES = Object.freeze(SAY_TONES.filter(t => t.voice === 'delivery').map(t => t.key));
+export const PERF_CUES = DELIVERY_KEYS;
 export const PERF_ROUTES = Object.freeze(['normal', 'opening', 'alarm', ...PERF_CUES]);
 export const ACCENT_ANCHOR_BASES = Object.freeze({
     'southern English': 'southern-english',
@@ -243,9 +243,7 @@ function normalizeVoiceDeliveries(rawList) {
     for (const item of rawList) {
         if (list.length >= 16) break;
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const rawLabel = typeof item.label === 'string'
-            ? item.label.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48)
-            : '';
+        const rawLabel = typeof item.label === 'string' ? collapseCtrlWhitespace(item.label, 48) : '';
         const rawKey = typeof item.key === 'string' ? item.key.trim().toLowerCase() : '';
         if (rawKey && !isSafeDeliverySlotKey(rawKey)) continue;
         const derivedSlug = rawLabel ? slugifyId(rawLabel, { maxLen: 28 }) : '';
@@ -254,9 +252,7 @@ function normalizeVoiceDeliveries(rawList) {
         const preset = Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, key) ? STANDARD_DELIVERY_SLOTS_BY_KEY[key] : null;
         const label = preset ? preset.label : rawLabel;
         const words = parseMoodWords(item.words, { maxWords: 16, maxWordLen: 40 });
-        const instructHint = typeof item.instructHint === 'string'
-            ? item.instructHint.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
-            : '';
+        const instructHint = typeof item.instructHint === 'string' ? collapseCtrlWhitespace(item.instructHint, 300) : '';
         if (!label || (!words.length && !(preset && instructHint))) continue;
         let matchPattern = '';
         if (words.length) {

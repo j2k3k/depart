@@ -73,6 +73,9 @@ export const SAY_TONES = Object.freeze([
     Object.freeze({ key: 'sob',     label: 'Sobbing',   lead: 'sob,',               tier: 'more', voice: 'delivery', guide: 'The player broke down sobbing as they spoke.' }),
 ]);
 
+export const DELIVERY_KEYS = Object.freeze(SAY_TONES.filter(t => t.voice === 'delivery').map(t => t.key));
+export const VOICE_STYLE_KEYS = Object.freeze(SAY_TONES.filter(t => t.voice).map(t => t.key));
+
 export const SAMPLER_PRESETS = {
     focused: {
         label: 'Focused',

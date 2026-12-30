@@ -155,3 +155,27 @@ export function clampRemoteMaxContext(val, fallback = DEFAULT_REMOTE_MAX_CONTEXT
     if (!Number.isFinite(n) || n <= 0) return fallback;
     return Math.min(MAX_REMOTE_MAX_CONTEXT, Math.max(MIN_REMOTE_MAX_CONTEXT, Math.round(n)));
 }
+
+/**
+ * Filters a remote provider's model catalog by whitespace-delimited case-insensitive tokens
+ * against each model's `id` and `name`, returning `{ items, totalMatched, totalAll }`.
+ */
+export function filterRemoteModels(models, query = '', limit = 40) {
+    const list = Array.isArray(models) ? models : [];
+    const rawLimit = (limit && typeof limit === 'object')
+        ? (limit.cap ?? limit.limit ?? 40)
+        : limit;
+    const cap = Number.isFinite(Number(rawLimit)) && Number(rawLimit) >= 0 ? Math.floor(Number(rawLimit)) : 40;
+    const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matched = tokens.length
+        ? list.filter((m) => {
+            const hay = `${m?.id || ''} ${m?.name || ''}`.toLowerCase();
+            return tokens.every(tok => hay.includes(tok));
+        })
+        : list;
+    return {
+        items: matched.slice(0, cap),
+        totalMatched: matched.length,
+        totalAll: list.length,
+    };
+}

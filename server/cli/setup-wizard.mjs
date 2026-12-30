@@ -17,12 +17,16 @@ import { spawnSync } from 'node:child_process';
 import { DEFAULT_PORTS, resolveConfig, resolveConfigPath } from '../config.mjs';
 import { findKoboldBinary, resolveUserPath, safeMkdirSync } from '../platform.mjs';
 import {
-    LOCAL_LLM_PRESETS,
     detectLocalBackends,
     validateSetupInput,
     writeSetupConfig,
 } from '../setup.mjs';
-import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
+import {
+    LOCAL_LLM_PRESETS,
+    LOCAL_LLM_PRESET_HINTS,
+    pickRecommendedStoryModels,
+    recommendModelsForMemory,
+} from '../../shared/lib/recommended-models.js';
 import {
     detectNvidiaGpu,
     downloadKoboldCpp,
@@ -70,14 +74,11 @@ function osKoboldBinaryHint(platform = process.platform, arch = process.arch) {
 
 function backendQuickTip(presetId, platform, arch) {
     if (presetId === 'koboldcpp') return osKoboldBinaryHint(platform, arch);
-    if (presetId === 'ollama') return 'Install Ollama (https://ollama.com), run e.g. "ollama pull qwen3:8b", and keep Ollama running on port 11434.';
-    if (presetId === 'lmstudio') return 'Open LM Studio, load a model, and start the Local Server on port 1234.';
-    return 'Start llama.cpp\'s llama-server locally on port 8080 (pass --slots for best performance).';
+    return LOCAL_LLM_PRESET_HINTS[presetId]?.cli || LOCAL_LLM_PRESET_HINTS['llama-server'].cli;
 }
 
 function printModelRecommendations(rec, presetId) {
-    const fitting = rec.models.filter(m => m.fits && m.supportsBackend);
-    const display = (fitting.length ? fitting : rec.models).slice(0, 3);
+    const display = pickRecommendedStoryModels(rec, 3);
     console.log('');
     console.log(`Recommended SFW story models (${rec.totalMemoryGB ? `${rec.totalMemoryGB} GB RAM · ` : ''}${rec.tierLabel}):`);
     for (const m of display) {

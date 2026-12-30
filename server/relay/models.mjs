@@ -103,7 +103,7 @@ export function modelId(filePath) {
 }
 
 /** Human-readable label and quant detail from a GGUF stem (e.g. "Qwen4-35B-A3B-UD-Q4_K_XL" -> name + quant). */
-export function formatModelName(filePath) {
+function formatModelName(filePath) {
     const stem = ggufStem(filePath).replace(/-(\d{5})-of-(\d{5})$/i, '');
     const quantMatch = stem.match(/-(UD-Q\d[^\s-]*|IQ\d[^\s-]*|Q\d[^\s-]*|BF16|F16|F32|MXFP4[^\s-]*)$/i);
     const quant = quantMatch ? quantMatch[1] : '';
@@ -226,11 +226,6 @@ export function createModelSwitch({
     };
 
     const catalog = () => discoverModels(modelsDir);
-
-    function configFor(id) {
-        const m = catalog().find(x => x.id === id);
-        return m ? m.config : 'initial_model';
-    }
 
     function writeConfig(entry) {
         if (!adminDir || !fs.existsSync(adminDir)) {
@@ -556,5 +551,5 @@ export function createModelSwitch({
         });
     }
 
-    return { list, startSwitch, configFor, ensureConfig, detectCurrent, currentCapabilities, registerRoutes, clearBreakerCache, clearBreakerCacheForUser, get busy() { return state.switching; } };
+    return { list, startSwitch, ensureConfig, detectCurrent, currentCapabilities, registerRoutes, clearBreakerCache, clearBreakerCacheForUser, get busy() { return state.switching; } };
 }

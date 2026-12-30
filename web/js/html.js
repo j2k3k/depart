@@ -42,3 +42,40 @@ export function setHtml(el, frag) {
     if (el) el.innerHTML = String(frag ?? '');
     return el;
 }
+
+/**
+ * Copies `text` via the Clipboard API with an offscreen `<textarea>` `execCommand('copy')`
+ * fallback and optional pre/post-await `isLocked()` abort. Returns `true` when copied.
+ */
+export async function copyText(text, { isLocked = null, trim = false } = {}) {
+    const value = trim ? String(text ?? '').trim() : String(text ?? '');
+    if (!value || isLocked?.()) return false;
+    try {
+        if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+            throw new Error('Clipboard API unavailable');
+        }
+        await globalThis.navigator.clipboard.writeText(value);
+        return !isLocked?.();
+    } catch {
+        if (isLocked?.()) return false;
+        const doc = globalThis.document;
+        if (!doc?.createElement || !doc?.body) return false;
+        let ta = null;
+        try {
+            ta = doc.createElement('textarea');
+            ta.value = value;
+            ta.setAttribute?.('readonly', '');
+            if (ta.style) {
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+            }
+            doc.body.appendChild(ta);
+            ta.select?.();
+            return Boolean(doc.execCommand?.('copy'));
+        } catch {
+            return false;
+        } finally {
+            ta?.remove?.();
+        }
+    }
+}

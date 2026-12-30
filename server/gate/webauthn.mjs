@@ -11,8 +11,8 @@ const unb64u = (str) => Buffer.from(String(str || ''), 'base64url');
 const CHALLENGE_MS = 2 * 60000;
 const MAX_CHALLENGES = 200;
 
-export const FLAG_PRESENT = 0x01;
-export const FLAG_VERIFIED = 0x04; // Face ID / Touch ID / device passcode, not just a tap
+const FLAG_PRESENT = 0x01;
+const FLAG_VERIFIED = 0x04; // Face ID / Touch ID / device passcode, not just a tap
 
 /** Decodes one CBOR item (what passkeys use for their public key) from buf at pos. */
 export function cborDecode(buf, pos = 0, depth = 0) {

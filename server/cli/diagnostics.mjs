@@ -19,13 +19,13 @@ import { discoverModels } from '../relay/models.mjs';
 import {
     checkOptionalModulesReady,
     detectLocalBackends,
-    formatHostForUrl,
     probeLocalEndpoint,
     probeLocalPainterEndpoint,
     probeLocalTtsEndpoint,
     resolvePainterProbeOptions,
     resolveProbeApiKey,
 } from '../setup.mjs';
+import { formatHostForUrl } from '../../shared/lib/loopback.js';
 import { recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
 import { PROJECT_ROOT, loadCliConfig, parseCommandArgs } from './prompts.mjs';
 
@@ -34,12 +34,7 @@ const INIT_FLAGS = Object.freeze({
     'no-detect': { type: 'boolean' },
 });
 
-const DOCTOR_FLAGS = Object.freeze({
-    port: { type: 'string' },
-    json: { type: 'boolean' },
-});
-
-const STATUS_FLAGS = Object.freeze({
+const PORT_JSON_FLAGS = Object.freeze({
     port: { type: 'string' },
     json: { type: 'boolean' },
 });
@@ -148,7 +143,7 @@ export async function runInit(argv) {
 }
 
 export async function runDoctor(argv) {
-    const { flags } = parseCommandArgs(argv, DOCTOR_FLAGS);
+    const { flags } = parseCommandArgs(argv, PORT_JSON_FLAGS);
     const cfg = loadCliConfig(flags, { withPort: true });
     const freeGB = await availableMemoryGB();
     const totalGB = os.totalmem() / 1073741824;
@@ -272,7 +267,7 @@ export async function runDoctor(argv) {
 }
 
 export async function runStatus(argv) {
-    const { flags } = parseCommandArgs(argv, STATUS_FLAGS);
+    const { flags } = parseCommandArgs(argv, PORT_JSON_FLAGS);
     const cfg = loadCliConfig(flags, { withPort: true });
     const pidInfo = readPidFile(pidFilePath(cfg.dataRoot));
     const pidAlive = !!(pidInfo && isPidAlive(pidInfo.pid));
@@ -281,6 +276,7 @@ export async function runStatus(argv) {
         ? await fetchJsonQuiet(loopbackUrl(cfg.host, cfg.port, `${RELAY_PREFIX}/health`), { timeoutMs: 2000 })
         : { ok: false, status: 0, json: null };
     const llm = await probeLlmBackend(cfg);
+    const busy = relayBusySummary(health.json);
 
     const status = {
         running: ping.ok,
@@ -302,11 +298,8 @@ export async function runStatus(argv) {
             helperRoute: cfg.api.helperRoute,
         } : null),
         frontDoorListening: !!health.json?.frontDoor?.listening,
-        activeRequests: Math.max(
-            (Number(health.json?.frontDoor?.active) || 0) + (Number(health.json?.remoteActive) || 0),
-            Number(health.json?.turnsActive) || 0,
-        ),
-        triesInMemory: Number(health.json?.triesInMemory || 0),
+        activeRequests: busy.active,
+        triesInMemory: busy.tries,
         painterAvailable: !!health.json?.painterAvailable,
     };
 

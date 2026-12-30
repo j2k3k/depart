@@ -14,6 +14,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { formatBytes } from '../../shared/lib/recommended-models.js';
 import { findInPath, isPathContained, renameAtomicSync, safeChmodSync, safeMkdirSync } from '../platform.mjs';
 import { assertTrustedHttpsUrl, fetchTrustedHttps } from '../security/boundary.mjs';
 
@@ -189,12 +190,6 @@ export function findOllamaBinary({
         if (existsSync(cand)) return cand;
     }
     return '';
-}
-
-function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
-    return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
 function makeTerminalProgressPrinter(label) {
@@ -443,7 +438,7 @@ export async function downloadToModelsDir({
 }
 
 /** Fetches the latest official LostRuins/koboldcpp GitHub release metadata. */
-export async function fetchLatestKoboldRelease({ fetchImpl = fetch } = {}) {
+async function fetchLatestKoboldRelease({ fetchImpl = fetch } = {}) {
     const { response } = await fetchDownload(KOBOLD_RELEASES_API, {
         scope: 'koboldcpp',
         headers: { Accept: 'application/vnd.github+json' },

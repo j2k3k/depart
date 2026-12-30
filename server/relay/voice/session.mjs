@@ -315,6 +315,16 @@ export class StagedPool {
         return count;
     }
 
+    discardSpec({ ticket = '', tickets = null, batchId = '' }, filter) {
+        if (Array.isArray(tickets) && tickets.length) {
+            for (const t of tickets) this.discard(t, filter);
+        } else if (batchId) {
+            this.discardWhere(e => e.batchId === batchId && this.#matches(e, filter));
+        } else if (ticket) {
+            this.discard(ticket, filter);
+        }
+    }
+
     reap(now = Date.now()) {
         for (const [ticket, entry] of [...this.#entries]) {
             if (now - entry.lastTouched >= this.#idleTtlMs) {
@@ -349,7 +359,6 @@ export class StoryVoices {
     #recipes = new Map();
     #resident = new Map();
     #inFlightPreviews = new Set();
-    #speaking = new Set();
     #stage;
     #ownsStage = false;
     #scope;
@@ -451,9 +460,8 @@ export class StoryVoices {
         if (ordinal <= this.#turn) return false;
         if (!Array.isArray(speakers)) throw new Error('Missing speakers');
         for (const id of speakers) this.#check(id);
-        this.#speaking = new Set(speakers);
         this.#turn = ordinal;
-        for (const id of this.#speaking) {
+        for (const id of speakers) {
             const slot = this.#resident.get(id);
             if (slot) slot.last = ordinal;
         }
@@ -465,7 +473,6 @@ export class StoryVoices {
         if (ordinal !== this.#turn || this.#closed) return;
         for (const id of speakers) {
             this.#check(id);
-            this.#speaking.add(id);
             const slot = this.#resident.get(id);
             if (slot) slot.last = ordinal;
         }
@@ -726,16 +733,8 @@ export class StoryVoices {
     }
 
     cancelPreview(ticket, { batchId = '', tickets = null } = {}) {
-        if (Array.isArray(tickets) && tickets.length) {
-            for (const t of tickets) this.#stage.discard(t, this.#scope);
-            return;
-        }
-        if (batchId) {
-            this.#stage.discardWhere(e => e.ctxKey === this.#scope.ctxKey && e.user === this.#scope.user && e.batchId === batchId);
-            return;
-        }
-        if (ticket) {
-            this.#stage.discard(ticket, this.#scope);
+        if ((Array.isArray(tickets) && tickets.length) || batchId || ticket) {
+            this.#stage.discardSpec({ ticket, tickets, batchId }, this.#scope);
             return;
         }
         for (const ctl of [...this.#inFlightPreviews]) ctl.abort();
@@ -839,12 +838,11 @@ export class StoryVoices {
             ? { user: this.#scope.user, tryId: '', ctxKeys: ['', this.#scope.ctxKey] }
             : this.#scope;
         if (staged) this.#stage.discard(ticket, discardScope);
-        if (Array.isArray(discardTickets)) {
-            for (const dt of discardTickets) this.#stage.discard(dt, discardScope);
+        if (Array.isArray(discardTickets) && discardTickets.length) {
+            this.#stage.discardSpec({ tickets: discardTickets }, discardScope);
         }
         if (!skipBatchDiscard && staged?.batchId) {
-            this.#stage.discardWhere(e => e.user === this.#scope.user && e.batchId === staged.batchId
-                && ((acceptAnyCtx && !this.#scope.tryId) ? (e.ctxKey === '' || e.ctxKey === this.#scope.ctxKey) : e.ctxKey === this.#scope.ctxKey));
+            this.#stage.discardSpec({ batchId: staged.batchId }, discardScope);
         }
     }
 
@@ -893,7 +891,6 @@ export class StoryVoices {
         else if (this.#scope.ctxKey) this.#stage.discardWhere(e => e.ctxKey === this.#scope.ctxKey && e.user === this.#scope.user);
         for (const id of this.#resident.keys()) this.#remove(id);
         this.#recipes.clear();
-        this.#speaking.clear();
         this.#card = this.#special = this.#render = this.#salt = null;
     }
 }

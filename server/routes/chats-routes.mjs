@@ -7,22 +7,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-    storyStamp, storySaved, checkStoryWrite, moveStory, StoryConflict,
+    storyStamp, commitStoryLines, moveStory, StoryConflict,
 } from '../storage-core.mjs';
 import { createStoryCatalog } from '../story-catalog.mjs';
-import { safeMkdirSync } from '../platform.mjs';
 import {
-    isPathUnderParent, isRealPathUnderParent, isSafeRegularFileUnderSync,
+    isPathUnderParent, isRealPathUnderParent,
     safeFileName, atomicWriteFileSync, readPngCard, writePngCard,
 } from '../util.mjs';
 import {
     TRY_CHAT_RE, MEMORY_URL_RE,
-    assertSafeExistingPath, charFolder, storyFileName,
+    assertSafeExistingPath, writeSafeUserImage, charFolder, storyFileName,
     resolveChatPath, resolveCharPath,
-    readJsonlFile, serializeJsonl, containsTryMarker,
+    readJsonlFile, containsTryMarker,
     isPlainObject, sendRouteError,
 } from '../story-files.mjs';
 import { TENANT_LIMITS, tenantContext } from '../relay/tenant.mjs';
+import { summarizeTry } from '../relay/memory.mjs';
 import { detectImageExtension } from '../relay/painter-http.mjs';
 
 function reqStoryRef(req) {
@@ -50,44 +50,9 @@ export function registerChatsRoutes(router, {
     const storyCatalog = catalog || createStoryCatalog();
     const publishEvent = eventBus ? (type, payload, opts) => eventBus.publish(type, payload, opts) : null;
 
-    function commitStoryLines(dirs, avatar, filePath, lines, {
-        expectedStamp = undefined,
-        backup = true,
-        backfillParentIntegrity = false,
-    } = {}) {
-        let toWrite = lines;
-        if (backfillParentIntegrity) {
-            const dep = lines[0]?.chat_metadata?.depart;
-            const forkOf = dep?.forkOf;
-            if (forkOf && typeof forkOf === 'object' && !forkOf.temporary && !dep?.tryId
-                && forkOf.chat && !forkOf.parentIntegrity) {
-                const parentIntegrity = storyCatalog.resolveParentIntegrity(dirs, avatar, forkOf);
-                if (parentIntegrity) {
-                    const h0 = lines[0];
-                    toWrite = [
-                        {
-                            ...h0,
-                            chat_metadata: {
-                                ...h0.chat_metadata,
-                                depart: {
-                                    ...dep,
-                                    forkOf: { ...forkOf, parentIntegrity },
-                                },
-                            },
-                        },
-                        ...lines.slice(1),
-                    ];
-                }
-            }
-        }
-        const serialized = serializeJsonl(toWrite);
-        checkStoryWrite(filePath, toWrite, serialized, expectedStamp);
-        if (backup && fs.existsSync(filePath)) maybeWriteBackup(dirs, avatar, filePath);
-        atomicWriteFileSync(filePath, serialized);
-        storyCatalog.indexStoryFromLines(dirs, avatar, filePath, toWrite, serialized);
-        storySaved(filePath, toWrite, storyEvents);
-        return storyStamp(filePath);
-    }
+    const commitLines = (dirs, avatar, filePath, lines, opts = {}) => commitStoryLines(
+        dirs, avatar, filePath, lines, { storyEvents, storyCatalog, maybeWriteBackup, ...opts },
+    );
 
     function listCharactersSync(dirs) {
         if (!fs.existsSync(dirs.characters)) return [];
@@ -188,17 +153,7 @@ export function registerChatsRoutes(router, {
             const characters = listCharactersSync(dirs);
             const stories = storyCatalog.listLibraryStories(dirs, characters, displayCharacterName);
             const rawTries = getRelay?.()?.memory?.list(userHandle) || [];
-            const tries = rawTries.map(s => ({
-                file: s.file,
-                avatar: s.avatar,
-                parent: s.parent,
-                book: s.book,
-                character: s.character,
-                shared: [...s.shared.keys()],
-                id: s.id,
-                saved: !!s.chat,
-                localOnly: Boolean(s.localOnly),
-            }));
+            const tries = rawTries.map(summarizeTry);
             return res.json({ characters, stories, tries });
         } catch (err) {
             return sendRouteError(res, err, 'Could not load stories', 500);
@@ -250,7 +205,7 @@ export function registerChatsRoutes(router, {
             const { avatar, file } = reqStoryRef(req);
             const filePath = resolveChatPath(dirs, avatar, file);
             const expectedStamp = req.headers['x-depart-if-stamp'] ? String(req.headers['x-depart-if-stamp']) : undefined;
-            const stamp = commitStoryLines(dirs, avatar, filePath, chat, {
+            const stamp = commitLines(dirs, avatar, filePath, chat, {
                 expectedStamp,
                 backup: true,
                 backfillParentIntegrity: true,
@@ -316,7 +271,7 @@ export function registerChatsRoutes(router, {
                         .trim()
                         .slice(0, 200) || newName;
                     dep.title = displayTitle;
-                    commitStoryLines(dirs, avatar, newPath, lines, { expectedStamp: preTitleStamp });
+                    commitLines(dirs, avatar, newPath, lines, { expectedStamp: preTitleStamp });
                     indexedRenamed = true;
                 }
             } catch { /* non-fatal: filename rename already succeeded */ }
@@ -347,7 +302,7 @@ export function registerChatsRoutes(router, {
                             if (matchesParent) {
                                 forkOf.chat = newName;
                                 if (parentIntegrity && !forkOf.parentIntegrity) forkOf.parentIntegrity = parentIntegrity;
-                                const childStamp = commitStoryLines(dirs, avatar, child.filePath, childLines, {
+                                const childStamp = commitLines(dirs, avatar, child.filePath, childLines, {
                                     expectedStamp: childPreStamp,
                                 });
                                 if (childStamp) updatedForks[child.file] = childStamp;
@@ -578,21 +533,9 @@ export function registerChatsRoutes(router, {
             const rawChar = String(req.body?.character || 'Depart').replace(/\.png$/i, '').trim();
             const folder = safeFileName(rawChar).replace(/\.{2,}/g, '').replace(/^\.+/, '').trim() || 'Depart';
             const dir = path.join(dirs.userImages, folder);
-            if (!isPathUnderParent(dirs.userImages, dir)) {
-                return res.status(400).json({ error: 'Invalid image folder' });
-            }
-            assertSafeExistingPath(dirs.userImages, dir, { expect: 'dir', label: 'image folder' });
-            safeMkdirSync(dir, { mode: 0o700 });
-            if (!isSafeRegularFileUnderSync(dirs.userImages, dir, { expect: 'dir' })) {
-                return res.status(400).json({ error: 'Invalid image folder' });
-            }
             const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
             const name = `depart-upload-${stamp}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
-            const target = path.join(dir, name);
-            if (!isPathUnderParent(dirs.userImages, target)) {
-                return res.status(400).json({ error: 'Invalid image path' });
-            }
-            fs.writeFileSync(target, bytes, { flag: 'wx', mode: 0o600 });
+            writeSafeUserImage(dirs.userImages, dir, path.join(dir, name), bytes);
             return res.json({ ok: true, url: `user/images/${folder}/${name}` });
         } catch (err) {
             return sendRouteError(res, err, 'Could not upload image', 500);

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { commitFiles } from './commit-files.mjs';
-import { TRY_CHAT_RE, isTryArtifact } from './story-files.mjs';
+import { atomicWriteFileSync } from './util.mjs';
+import { TRY_CHAT_RE, isTryArtifact, serializeJsonl } from './story-files.mjs';
 
 // Per-server event bus for committed writes & moves. A failure in an observer
 // (such as optional speech sync) must never turn a committed story save into an error.
@@ -36,6 +37,50 @@ export function checkStoryWrite(file, lines, serialized, expected) {
     if (TRY_CHAT_RE.test(baseName) && stamp === 'missing') {
         throw new StoryConflict('This Try is no longer open.');
     }
+}
+
+export function commitStoryLines(dirs, avatar, filePath, lines, {
+    expectedStamp = undefined,
+    storyEvents = null,
+    storyCatalog = null,
+    maybeWriteBackup = null,
+    backup = true,
+    backfillParentIntegrity = false,
+} = {}) {
+    let toWrite = lines;
+    if (backfillParentIntegrity && storyCatalog?.resolveParentIntegrity) {
+        const dep = lines[0]?.chat_metadata?.depart;
+        const forkOf = dep?.forkOf;
+        if (forkOf && typeof forkOf === 'object' && !forkOf.temporary && !dep?.tryId
+            && forkOf.chat && !forkOf.parentIntegrity) {
+            const parentIntegrity = storyCatalog.resolveParentIntegrity(dirs, avatar, forkOf);
+            if (parentIntegrity) {
+                const h0 = lines[0];
+                toWrite = [
+                    {
+                        ...h0,
+                        chat_metadata: {
+                            ...h0.chat_metadata,
+                            depart: {
+                                ...dep,
+                                forkOf: { ...forkOf, parentIntegrity },
+                            },
+                        },
+                    },
+                    ...lines.slice(1),
+                ];
+            }
+        }
+    }
+    const serialized = serializeJsonl(toWrite);
+    checkStoryWrite(filePath, toWrite, serialized, expectedStamp);
+    if (backup && typeof maybeWriteBackup === 'function' && fs.existsSync(filePath)) {
+        maybeWriteBackup(dirs, avatar, filePath);
+    }
+    atomicWriteFileSync(filePath, serialized);
+    storyCatalog?.indexStoryFromLines?.(dirs, avatar, filePath, toWrite, serialized);
+    storySaved(filePath, toWrite, storyEvents);
+    return storyStamp(filePath);
 }
 
 export function moveStory(dirs, avatar, from, to = null, events = null) {

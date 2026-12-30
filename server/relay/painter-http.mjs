@@ -5,7 +5,7 @@
 import { parseLoopbackUrl } from '../platform.mjs';
 import { applyPromptRewrites, cleanPromptText } from '../../shared/lib/pictures.js';
 
-export function sanitizeHttpPrompt(prompt, painterRules = null) {
+function sanitizeHttpPrompt(prompt, painterRules = null) {
     return cleanPromptText(applyPromptRewrites(prompt, painterRules), { stripRefs: true });
 }
 

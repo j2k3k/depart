@@ -11,6 +11,7 @@
 import { escapeHtml, stripThinkingTags } from '../../shared/lib/text.js';
 import { currentFacts, storyRecap } from '../../shared/lib/memory.js';
 import { normalizeImageUrl } from './painter.js';
+import { DESKTOP_DOCK_BP } from './shortcuts.js';
 
 function snippetFor(text, max = 140) {
     const clean = stripThinkingTags(text)
@@ -201,7 +202,7 @@ export function createSceneDrawer({
         bodyEl.querySelectorAll('[data-jump-idx]').forEach(btn => {
             btn.addEventListener('click', () => {
                 const idx = Number(btn.dataset.jumpIdx);
-                if (window.innerWidth < 1100) close();
+                if (window.innerWidth < DESKTOP_DOCK_BP) close();
                 onJumpPassage?.(idx);
             });
         });

@@ -7,15 +7,15 @@
  * (Read Aloud, Scene Painting, phone/tablet access) collapsed and non-blocking,
  * writes `config.local.json` atomically, and hot-reloads the local engine with zero restart.
  */
-import { LOCAL_LLM_PRESETS, resolveLlmPreset, recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
+import {
+    LOCAL_LLM_PRESETS,
+    LOCAL_LLM_PRESET_HINTS,
+    formatHardwareSummary,
+    pickRecommendedStoryModels,
+    recommendModelsForMemory,
+    resolveLlmPreset,
+} from '../../shared/lib/recommended-models.js';
 import { html, setHtml } from './html.js';
-
-function platformLabel(hw) {
-    if (hw?.platform === 'darwin') return hw.arch === 'arm64' ? 'macOS · Apple Silicon' : 'macOS';
-    if (hw?.platform === 'win32') return 'Windows';
-    if (hw?.platform === 'linux') return 'Linux';
-    return '';
-}
 
 function addonNames(list) {
     return (Array.isArray(list) ? list : [])
@@ -24,13 +24,6 @@ function addonNames(list) {
         .slice(0, 3)
         .join(', ');
 }
-
-const PRESET_HINTS = {
-    koboldcpp: 'Recommended for Windows, macOS, and Linux: hot model switching and crash-proof Try Guard. Start KoboldCpp on port 5011, or put KoboldCpp and a .gguf model in your models folder.',
-    ollama: 'Beta (OpenAI-compatible). Install Ollama, run a model (e.g. "ollama pull llama3.1:8b"), and keep Ollama running on port 11434.',
-    lmstudio: 'Beta (OpenAI-compatible). Open LM Studio, load a model, and start the Local Server on port 1234.',
-    'llama-server': 'Beta (OpenAI-compatible). Start llama.cpp\'s llama-server locally on port 8080 (with --slots enabled for best performance).',
-};
 
 export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
     if (store?.state?.account?.isAdmin === false) return;
@@ -154,19 +147,20 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
         const optional = status?.optional || {};
         const hardware = status?.hardware || null;
         const isOpenAi = draft.backend === 'openai-compat';
-        const hint = PRESET_HINTS[draft.preset] || PRESET_HINTS.koboldcpp;
+        const hint = (LOCAL_LLM_PRESET_HINTS[draft.preset] || LOCAL_LLM_PRESET_HINTS.koboldcpp).detail;
         const modelChoices = [...new Set([draft.model, ...discoveredModels].filter(Boolean))];
         const rec = hardware
             ? recommendModelsForMemory(hardware.totalMemoryGB, { backend: draft.preset, platform: hardware.platform, arch: hardware.arch })
             : null;
-        const recModels = Array.isArray(rec?.models) ? rec.models.filter(m => m.supportsBackend !== false) : [];
-        const fitting = recModels.filter(m => m.fits);
-        const shownModels = (fitting.length ? fitting : recModels.slice(-1)).slice(0, 3);
-        const hwLine = [
-            hardware?.totalMemoryGB ? `${hardware.totalMemoryGB} GB memory` : '',
-            platformLabel(hardware),
-            rec?.tierLabel || '',
-        ].filter(Boolean).join(' · ');
+        const shownModels = rec ? pickRecommendedStoryModels(rec, 3, { fallbackTail: 1 }) : [];
+        const hasFittingModel = shownModels.some(m => m.fits);
+        const hwLine = formatHardwareSummary(hardware, {
+            memoryFirst: true,
+            memoryUnit: 'memory',
+            intelLabel: 'macOS',
+            fallbackPlatform: false,
+            tierLabel: rec?.tierLabel || '',
+        });
         const addonRows = [
             {
                 name: 'Read Aloud & Voice Studio',
@@ -302,7 +296,7 @@ export function openSetupWizard({ api, store, openModal, toast, onApplied }) {
                         ${m.badge && html`<span class="dep-chip dep-chip-xs ${idx === 0 ? 'dep-chip-accent' : ''}">${m.badge}</span>`}
                     </div>
                 </div>`)}
-                ${!fitting.length && html`<div class="dep-muted dep-text-2xs">This computer has less memory than our tested picks; the lightest option above is your best start.</div>`}
+                ${!hasFittingModel && html`<div class="dep-muted dep-text-2xs">This computer has less memory than our tested picks; the lightest option above is your best start.</div>`}
             </div>`}
 
             <details id="setupAddons" class="dep-studio-box" ${addonsOpen ? 'open' : ''}>

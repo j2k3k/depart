@@ -266,7 +266,6 @@ const REMOTE_CONTINUE_INSTRUCTION = 'Continue the story seamlessly from the exac
  */
 export function turnsToChatMessages(turns = [], { isContinue = false } = {}) {
     const leadingSystem = [];
-    let systemStable = true;
     let idx = 0;
     while (idx < turns.length && turns[idx]?.role === 'system') {
         if (!turns[idx].stable && leadingSystem.length > 0) break;
@@ -318,7 +317,7 @@ export function turnsToChatMessages(turns = [], { isContinue = false } = {}) {
 
     return {
         system: leadingSystem.join('\n\n'),
-        systemStable: leadingSystem.length > 0 && systemStable,
+        systemStable: leadingSystem.length > 0,
         messages: merged.map(({ role, content }) => ({ role, content })),
         stablePrefixMsgCount,
     };

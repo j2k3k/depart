@@ -17,7 +17,7 @@ import {
 } from '../../shared/lib/loopback.js';
 import { RECONNECT_URL, watchAccountSwitch } from '../../shared/lib/account-session.js';
 import { createApi } from './api.js';
-import { applyDocumentTheme, colorSchemeQuery, readSavedThemePref } from './theme.js';
+import { applyVersionBadges, copyWithFeedback, initCodeCopyButtons, syncDocsTheme } from './docs-common.js';
 import { html, setHtml } from './html.js';
 import {
     describeVoiceOption,
@@ -56,34 +56,6 @@ export function resolveInitialStep(search = '', hash = '') {
     if (h === 'remote') return 'remote';
     if (h === 'done' || h === 'ready') return 'done';
     return 'story';
-}
-
-async function copyText(text, btn = null) {
-    const clean = String(text || '').trim();
-    if (!clean) return false;
-    let ok = false;
-    try {
-        await navigator.clipboard.writeText(clean);
-        ok = true;
-    } catch {
-        try {
-            const ta = document.createElement('textarea');
-            ta.value = clean;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            ok = document.execCommand?.('copy') ?? false;
-            ta.remove();
-        } catch { ok = false; }
-    }
-    if (btn && ok) {
-        const prev = (btn.dataset.copyLabel ||= btn.textContent);
-        clearTimeout(btn._copyTimer);
-        btn.textContent = 'Copied';
-        btn._copyTimer = setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1600);
-    }
-    return ok;
 }
 
 function createHelpApi() {
@@ -187,22 +159,13 @@ function initFaqAndCopy({ onJumpStep }) {
             return;
         }
         const copyBtn = e.target?.closest?.('[data-copy-text]');
-        if (copyBtn) void copyText(copyBtn.dataset.copyText, copyBtn);
+        if (copyBtn) void copyWithFeedback(copyBtn.dataset.copyText, copyBtn);
     });
 
-    for (const pre of document.querySelectorAll('.dep-help-card pre')) {
-        if (pre.parentElement?.classList?.contains('dep-code-wrap')) continue;
-        const wrap = document.createElement('div');
-        wrap.className = 'dep-code-wrap';
-        pre.parentNode.insertBefore(wrap, pre);
-        wrap.appendChild(pre);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'dep-chip dep-chip-xs dep-code-copy';
-        btn.textContent = 'Copy';
-        btn.addEventListener('click', () => { void copyText(pre.textContent || '', btn); });
-        wrap.appendChild(btn);
-    }
+    initCodeCopyButtons(document, {
+        selector: '.dep-help-card pre',
+        buttonClass: 'dep-chip dep-chip-xs dep-code-copy',
+    });
 }
 
 export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 'story' } = {}) {
@@ -532,10 +495,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             }
             const ping = await api.ping();
             if (destroyed) return;
-            if (ping?.version) {
-                const foot = globalThis.document?.getElementById?.('aboutFooterVer');
-                if (foot) foot.textContent = `v${ping.version}`;
-            }
+            applyVersionBadges(ping?.version, ['aboutFooterVer']);
             const nextHandle = String(ping?.user?.handle || '').trim();
             if (bootHandle && nextHandle && nextHandle !== bootHandle) {
                 globalThis.location?.replace?.(RECONNECT_URL);
@@ -761,6 +721,50 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
         }
     }
 
+    function resetApiDraft({ provider, protocol, baseUrl }) {
+        apiDraft.provider = provider;
+        apiDraft.protocol = protocol;
+        apiDraft.baseUrl = baseUrl;
+        apiDraft.apiKey = '';
+        apiDraft.clearApiKey = false;
+        apiDraft.model = '';
+        apiDraft.helperModel = '';
+        apiDraft.modelFilter = '';
+        apiDraft.discoveredModels = [];
+        apiDraft.suggestedPrivateHost = '';
+        dirty.api = true;
+    }
+
+    function buildApiApplyPayload({ disableLocal = false } = {}) {
+        return {
+            enabled: true,
+            provider: apiDraft.provider,
+            protocol: apiDraft.protocol,
+            baseUrl: apiDraft.baseUrl,
+            apiKey: apiDraft.apiKey,
+            clearApiKey: apiDraft.clearApiKey,
+            model: apiDraft.model,
+            helperModel: apiDraft.helperModel,
+            maxContext: apiDraft.maxContext,
+            storyRoute: disableLocal ? 'api' : apiDraft.storyRoute,
+            helperRoute: disableLocal ? 'api' : apiDraft.helperRoute,
+            remoteTries: apiDraft.remoteTries,
+            disableLocal,
+            ...(disableLocal && storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
+        };
+    }
+
+    async function applyApiDraft(opts) {
+        try {
+            await api.applyApi(buildApiApplyPayload(opts));
+        } catch (err) {
+            if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
+            throw err;
+        }
+        apiDraft.apiKey = '';
+        apiDraft.clearApiKey = false;
+    }
+
     function syncSavedApiKeyFlag() {
         const saved = data?.api;
         if (!saved?.enabled || !saved?.hasApiKey) {
@@ -886,17 +890,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
             syncInputs();
             const nextProv = e.target.value || 'custom';
             const p = getRemoteProvider(nextProv);
-            apiDraft.provider = nextProv;
-            apiDraft.protocol = p.protocol;
-            apiDraft.baseUrl = p.baseUrl || '';
-            apiDraft.apiKey = '';
-            apiDraft.clearApiKey = false;
-            apiDraft.model = '';
-            apiDraft.helperModel = '';
-            apiDraft.modelFilter = '';
-            apiDraft.discoveredModels = [];
-            apiDraft.suggestedPrivateHost = '';
-            dirty.api = true;
+            resetApiDraft({ provider: nextProv, protocol: p.protocol, baseUrl: p.baseUrl || '' });
             stepMsgs.story = null;
             render();
         });
@@ -918,17 +912,11 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                 const ph = btn.dataset.pickPrivateHost || '';
                 if (!ph) return;
                 const hasPort = ph.startsWith('[') ? ph.includes(']:') : ph.includes(':');
-                apiDraft.provider = 'custom';
-                apiDraft.protocol = 'openai-chat';
-                apiDraft.baseUrl = hasPort ? `http://${ph}/v1` : `https://${ph}/v1`;
-                apiDraft.apiKey = '';
-                apiDraft.clearApiKey = false;
-                apiDraft.model = '';
-                apiDraft.helperModel = '';
-                apiDraft.modelFilter = '';
-                apiDraft.discoveredModels = [];
-                apiDraft.suggestedPrivateHost = '';
-                dirty.api = true;
+                resetApiDraft({
+                    provider: 'custom',
+                    protocol: 'openai-chat',
+                    baseUrl: hasPort ? `http://${ph}/v1` : `https://${ph}/v1`,
+                });
                 render();
             });
         });
@@ -1292,29 +1280,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                     await runAction(act, 'story', 'Could not save Story AI settings.', async () => {
                         apiDraft.suggestedPrivateHost = '';
                         if (apiDraft.mode === 'api') {
-                            try {
-                                await api.applyApi({
-                                    enabled: true,
-                                    provider: apiDraft.provider,
-                                    protocol: apiDraft.protocol,
-                                    baseUrl: apiDraft.baseUrl,
-                                    apiKey: apiDraft.apiKey,
-                                    clearApiKey: apiDraft.clearApiKey,
-                                    model: apiDraft.model,
-                                    helperModel: apiDraft.helperModel,
-                                    maxContext: apiDraft.maxContext,
-                                    storyRoute: 'api',
-                                    helperRoute: 'api',
-                                    remoteTries: apiDraft.remoteTries,
-                                    disableLocal: true,
-                                    ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
-                                });
-                            } catch (err) {
-                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
-                                throw err;
-                            }
-                            apiDraft.apiKey = '';
-                            apiDraft.clearApiKey = false;
+                            await applyApiDraft({ disableLocal: true });
                             dirty.story = false;
                             dirty.api = false;
                             dirty.playerName = false;
@@ -1335,28 +1301,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
                             ...(storyDraft.playerName ? { playerName: storyDraft.playerName } : {}),
                         });
                         if (apiDraft.mode === 'hybrid') {
-                            try {
-                                await api.applyApi({
-                                    enabled: true,
-                                    provider: apiDraft.provider,
-                                    protocol: apiDraft.protocol,
-                                    baseUrl: apiDraft.baseUrl,
-                                    apiKey: apiDraft.apiKey,
-                                    clearApiKey: apiDraft.clearApiKey,
-                                    model: apiDraft.model,
-                                    helperModel: apiDraft.helperModel,
-                                    maxContext: apiDraft.maxContext,
-                                    storyRoute: apiDraft.storyRoute,
-                                    helperRoute: apiDraft.helperRoute,
-                                    remoteTries: apiDraft.remoteTries,
-                                    disableLocal: false,
-                                });
-                            } catch (err) {
-                                if (err?.data?.suggestedHostPort) apiDraft.suggestedPrivateHost = err.data.suggestedHostPort;
-                                throw err;
-                            }
-                            apiDraft.apiKey = '';
-                            apiDraft.clearApiKey = false;
+                            await applyApiDraft({ disableLocal: false });
                         } else if (data?.api?.enabled) {
                             await api.applyApi({ enabled: false, clearApiKey: false });
                             apiDraft.apiKey = '';
@@ -1548,9 +1493,7 @@ export function mountHelpSetup(rootEl, { api = createHelpApi(), initialStep = 's
 }
 
 function bootHelpPage() {
-    const applyTheme = () => applyDocumentTheme(readSavedThemePref(), { setBackground: true });
-    applyTheme();
-    colorSchemeQuery?.addEventListener?.('change', applyTheme);
+    syncDocsTheme();
 
     const mountEl = document.getElementById('setupWizardMount');
     const initialStep = resolveInitialStep(globalThis.location?.search || '', globalThis.location?.hash || '');

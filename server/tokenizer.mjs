@@ -83,16 +83,13 @@ export function createTokenizer({ modelDir = DEFAULT_MODEL_DIR } = {}) {
         cache.set(key, value);
     }
 
-    async function encodeRaw(text, kind = 'llama') {
-        const str = String(text ?? '');
-        if (!str.length) return { ids: [], count: 0, chunks: [] };
+    async function countRaw(str, kind = 'llama') {
         const loader = models[kind] || models.llama;
         try {
             const spp = await loader.get();
-            const ids = spp.encodeIds(str);
-            return { ids, count: ids.length, spp };
+            return spp.encodeIds(str).length;
         } catch {
-            return { ids: [], count: guesstimateTokens(str), spp: null };
+            return guesstimateTokens(str);
         }
     }
 
@@ -109,7 +106,7 @@ export function createTokenizer({ modelDir = DEFAULT_MODEL_DIR } = {}) {
             cache.set(key, hit);
             return hit + padding;
         }
-        const { count: n } = await encodeRaw(str, k);
+        const n = await countRaw(str, k);
         if (localCache) localCache.set(key, n);
         else if (!privateTry) cacheSet(key, n);
         return n + padding;
@@ -123,17 +120,9 @@ export function createTokenizer({ modelDir = DEFAULT_MODEL_DIR } = {}) {
         return out;
     }
 
-    async function encode(text, { kind = 'llama' } = {}) {
-        const str = String(text ?? '');
-        if (!str.length) return { ids: [], count: 0, chunks: [] };
-        const { ids, count: n, spp } = await encodeRaw(str, kind);
-        const chunks = spp ? spp.encodePieces(str) : [];
-        return { ids, count: n, chunks };
-    }
-
     function clearCache() {
         cache.clear();
     }
 
-    return { count, countBatch, encode, selectTokenizerKind, clearCache, cacheSize: () => cache.size };
+    return { count, countBatch, selectTokenizerKind, clearCache, cacheSize: () => cache.size };
 }

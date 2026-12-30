@@ -1,8 +1,31 @@
 /** Pure Picture Card matching, portrait reference tagging, prompt rewrites, and refusal helpers. */
-import { compileSafeUserRegex, escapeRegex, slugifyId, stripThinkingTags, wordBoundaryRegex } from './text.js';
+import { collapseCtrlWhitespace, compileSafeUserRegex, escapeRegex, slugifyId, stripThinkingTags, wordBoundaryRegex } from './text.js';
 
 export const REF_TAG_RE = /\s*\[ref:\s*[^=[\]]{1,40}?\s*=\s*([^[\]\s][^[\]]*?\.(?:jpe?g|png|webp))\s*\]/gi;
-export const DECLINE = /\b(?:I\s+can(?:not|['’]t)|I['’]m\s+(?:sorry|not\s+able|unable)|I\s+am\s+(?:sorry|not\s+able|unable)|I\s+won['’]t|I\s+will\s+not|I\s+(?:must|have\s+to)\s+(?:decline|refuse)|I\s+(?:apologi[sz]e|refuse))\b/i;
+export const TRY_PORTRAIT_COPY = 'Exit Try to paint, tweak, or upload portraits.';
+export const NON_REF_MODEL_COPY = "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
+const DECLINE = /\b(?:I\s+can(?:not|['’]t)|I['’]m\s+(?:sorry|not\s+able|unable)|I\s+am\s+(?:sorry|not\s+able|unable)|I\s+won['’]t|I\s+will\s+not|I\s+(?:must|have\s+to)\s+(?:decline|refuse)|I\s+(?:apologi[sz]e|refuse))\b/i;
+
+/** Normalizes text for case-, hyphen-, and whitespace-insensitive Picture Card matching. */
+export function normalizeMatchText(value) {
+    return String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
+}
+
+/** Short slot caption: label text before ` / ` (`Very Scared / Upset` -> `Very Scared`). */
+export function shortMoodLabel(label) {
+    return String(label || '').split(' / ')[0].trim();
+}
+
+/** Parses a single `[ref: Name = url]` tag into `{ name, url }`, or `null` when malformed. */
+export function parseRefTag(tag) {
+    const clean = String(tag || '').trim();
+    const m = /^\[ref:\s*([^=[\]]+?)\s*=\s*([^\]]+?)\s*\]$/i.exec(clean);
+    if (!m) return null;
+    const name = m[1].trim();
+    const url = m[2].trim();
+    if (!name || !url) return null;
+    return { name, url };
+}
 
 export function stripRefTags(prompt) {
     return String(prompt ?? '').replace(/\s*\[ref:[^\]]{0,300}\]/gi, '').trim();
@@ -30,8 +53,8 @@ function mergeRefTagList(baseTags, extraTags) {
     const upsert = (tag) => {
         const cleanTag = String(tag || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
         if (!cleanTag) return;
-        const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(cleanTag);
-        const key = m ? m[1].trim().toLowerCase() : cleanTag.toLowerCase();
+        const parsed = parseRefTag(cleanTag);
+        const key = parsed ? parsed.name.toLowerCase() : cleanTag.toLowerCase();
         if (!byName.has(key)) order.push(key);
         byName.set(key, cleanTag);
     };
@@ -149,14 +172,13 @@ export function applyPromptRewrites(prompt, painterRules = null) {
 }
 
 export function matchPictureCards(cards, text, namedText = text) {
-    const norm = (value) => String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
-    const lower = norm(text);
-    const named = norm(namedText);
+    const lower = normalizeMatchText(text);
+    const named = normalizeMatchText(namedText);
     const out = [];
     for (const card of Array.isArray(cards) ? cards : []) {
         const looks = String(card?.looks || '').trim();
         if (!card || card.off || !looks) continue;
-        const keys = (Array.isArray(card.keys) ? card.keys : []).map(k => norm(k).trim()).filter(k => k.length >= 2);
+        const keys = (Array.isArray(card.keys) ? card.keys : []).map(k => normalizeMatchText(k).trim()).filter(k => k.length >= 2);
         // A named character's card: only when that name is in the scene itself (or it's the one being painted)
         const where = card.named ? named : lower;
         if (keys.length && wordBoundaryRegex(keys, 'u').test(where)) {
@@ -175,8 +197,7 @@ export function matchPictureCards(cards, text, namedText = text) {
  * member's name appears in the description, while absent cards never leak into unrelated scenes.
  */
 export function shownPictureCards(cards, description, { members = {} } = {}) {
-    const norm = (value) => String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
-    const text = norm(description);
+    const text = normalizeMatchText(description);
     if (!text) return [];
     const out = [];
     for (const card of Array.isArray(cards) ? cards : []) {
@@ -187,7 +208,7 @@ export function shownPictureCards(cards, description, { members = {} } = {}) {
         const candidates = (card.named
             ? [name, ...baseKeys]
             : [...baseKeys, ...(Array.isArray(members?.[name]) ? members[name] : [])])
-            .map(k => norm(k).trim())
+            .map(k => normalizeMatchText(k).trim())
             .filter(k => k.length >= 2);
         if (candidates.length && wordBoundaryRegex(candidates, 'u').test(text)) {
             out.push({ line: `${name}: ${looks}`, hint: String(card.note || '').trim(), named: !!card.named, name, keys: baseKeys.map(k => String(k)) });
@@ -250,10 +271,10 @@ export function formatPortraitFraming(id = 'chest-up', name = '') {
     return framing.suffix ? `${lead} of ${who}, ${framing.suffix}` : `${lead} of ${who}`;
 }
 
-export function formatCharacterScale(scale, scaleNote = '') {
+function formatCharacterScale(scale, scaleNote = '') {
     const key = typeof scale === 'string' ? scale.trim().toLowerCase() : '';
     const info = key && Object.hasOwn(CHARACTER_SCALES, key) ? CHARACTER_SCALES[key] : null;
-    const note = String(scaleNote || '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const note = collapseCtrlWhitespace(scaleNote || '', 120);
     return [info?.phrase || '', note].filter(Boolean).join('; ');
 }
 
@@ -552,7 +573,7 @@ export function resolveExpressionSlots(poseStates = [], moodWords = []) {
     }
     for (const mw of Array.isArray(moodWords) ? moodWords : []) {
         if (!mw || typeof mw !== 'object') continue;
-        const rawLabel = typeof mw.label === 'string' ? mw.label.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48) : '';
+        const rawLabel = typeof mw.label === 'string' ? collapseCtrlWhitespace(mw.label, 48) : '';
         const rawKey = typeof mw.key === 'string' ? mw.key.trim().slice(0, 64) : '';
         const derivedSlug = rawLabel ? slugifyId(rawLabel, { maxLen: 40 }) : '';
         const key = isSafeAltRefKey(rawKey) ? rawKey : (derivedSlug ? `ref_${derivedSlug}`.slice(0, 64) : '');
@@ -585,7 +606,7 @@ export function resolveExpressionSlots(poseStates = [], moodWords = []) {
 }
 
 /** Splits a scene description into per-character clause buckets so mood regexes match per character. */
-export function splitCharacterContexts(description, names = []) {
+function splitCharacterContexts(description, names = []) {
     const cleanNames = [...new Set((names || []).map(n => String(n || '').trim()).filter(Boolean))]
         .sort((a, b) => b.length - a.length);
     if (!cleanNames.length) return {};
@@ -955,11 +976,100 @@ function firstMentionOffset(text, terms) {
     if (!text || !terms.length) return -1;
     const m = wordBoundaryRegex(terms, 'iu').exec(text);
     if (m) return m.index;
-    const norm = (value) => String(value || '').toLowerCase().replace(/[-\s]+/g, ' ');
-    const normTerms = terms.map(t => norm(t).trim()).filter(t => t.length >= 2);
+    const normTerms = terms.map(t => normalizeMatchText(t).trim()).filter(t => t.length >= 2);
     if (!normTerms.length) return -1;
-    const nm = wordBoundaryRegex(normTerms, 'u').exec(norm(text));
+    const nm = wordBoundaryRegex(normTerms, 'u').exec(normalizeMatchText(text));
     return nm ? nm.index : -1;
+}
+
+/**
+ * Maps each non-named species/kind Picture Card name to character names from `entries` whose
+ * appearance/identity lines match that card's keys.
+ */
+export function buildKindMembers(picCards, entries) {
+    const members = {};
+    for (const card of Array.isArray(picCards) ? picCards : []) {
+        if (!card || card.off || card.named) continue;
+        const cardName = String(card.name || card.keys?.[0] || '').trim();
+        const keys = (Array.isArray(card.keys) ? card.keys : []).map(k => normalizeMatchText(k).trim()).filter(k => k.length >= 2);
+        if (!cardName || !keys.length) continue;
+        const re = wordBoundaryRegex(keys, 'u');
+        const names = [];
+        for (const item of entries || []) {
+            const e = item?.entry || item;
+            const ename = String(e?.comment || '').trim();
+            if (!ename || e?.depart_type === 'location') continue;
+            // Check only appearance + opening identity/species lines so mentioning pets or other
+            // creatures later in a character's biography never misclassifies them as that species.
+            const hay = normalizeMatchText(entryIdentityText(e));
+            if (hay && re.test(hay)) names.push(ename);
+        }
+        if (names.length) members[cardName] = [...new Set(names)];
+    }
+    return members;
+}
+
+const SEE_STOPWORDS = new Set([
+    'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'near', 'next', 'beside',
+    'outside', 'inside', 'behind', 'front', 'through', 'across', 'toward', 'towards', 'looking',
+    'looks', 'look', 'standing', 'stands', 'stand', 'sitting', 'sits', 'sit', 'walking', 'walks',
+    'holding', 'holds', 'watching', 'watches', 'staring', 'stares', 'window', 'door', 'room',
+    'house', 'family', 'his', 'her', 'their', 'this', 'that', 'them', 'they', 'there', 'where',
+    'when', 'while', 'about', 'around', 'against', 'above', 'below', 'between', 'after', 'before',
+    'close', 'wide', 'shot', 'view', 'scene', 'show', 'showing', 'draw', 'paint', 'picture',
+]);
+
+/**
+ * Extracts concise relevant story context snippets for terms mentioned in `seeText` that are not
+ * already covered by `alreadyIncludedText`, searching story summary, recent memories, and recent messages.
+ */
+export function collectSeeBackground(seeText, alreadyIncludedText, {
+    storySummary = '',
+    memories = [],
+    messages = [],
+    meta = null,
+} = {}) {
+    const cleanSee = String(seeText || '').trim();
+    if (!cleanSee) return '';
+    const rawTokens = cleanSee.match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
+    const terms = [...new Set(rawTokens.map(w => w.replace(/^'+|'+$/g, '').toLowerCase()))]
+        .filter(w => w.length >= 3 && !SEE_STOPWORDS.has(w))
+        .filter(w => !wordBoundaryRegex(w, 'iu').test(String(alreadyIncludedText || '')));
+    if (!terms.length) return '';
+    const termRe = wordBoundaryRegex(terms, 'iu');
+    const snippets = [];
+    const seen = new Set();
+    const pushSnippet = (text) => {
+        const clean = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!clean || seen.has(clean)) return;
+        seen.add(clean);
+        snippets.push(clean);
+    };
+    const summaryText = storySummary || meta?.storySummary || '';
+    for (const sent of String(summaryText).split(/(?<=[.!?])\s+|\r?\n/)) {
+        if (sent && termRe.test(sent)) pushSnippet(sent);
+    }
+    const memList = Array.isArray(memories) && memories.length
+        ? memories
+        : (Array.isArray(meta?.memories) ? meta.memories : []);
+    for (const mem of memList.slice(-12)) {
+        const txt = String(mem?.text || mem?.summary || '');
+        for (const sent of txt.split(/(?<=[.!?])\s+|\r?\n/)) {
+            if (sent && termRe.test(sent)) pushSnippet(sent);
+        }
+    }
+    const recent = (Array.isArray(messages) ? messages : []).filter(m => m && !m.is_system).slice(-45);
+    for (let i = recent.length - 1; i >= 0 && snippets.length < 8; i--) {
+        const mes = String(recent[i].mes || '');
+        if (!termRe.test(mes)) continue;
+        for (const sent of mes.split(/(?<=[.!?])\s+|\r?\n/)) {
+            if (sent && termRe.test(sent)) {
+                pushSnippet(sent.slice(0, 260));
+                if (snippets.length >= 8) break;
+            }
+        }
+    }
+    return snippets.slice(0, 6).join(' ').slice(0, 1200);
 }
 
 function mergeLookText(primary, secondary) {
@@ -1142,7 +1252,7 @@ export function resolveShotCast({
         const rawScale = typeof entry.depart_scale === 'string' ? entry.depart_scale.trim().toLowerCase() : '';
         const scale = Object.hasOwn(CHARACTER_SCALES, rawScale) ? rawScale : '';
         const scaleNote = typeof entry.depart_scale_note === 'string'
-            ? entry.depart_scale_note.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+            ? collapseCtrlWhitespace(entry.depart_scale_note, 120)
             : '';
 
         if (isLocation) {

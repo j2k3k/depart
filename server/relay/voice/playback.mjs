@@ -69,12 +69,31 @@ function extractBookRows(book, data) {
     return parsed;
 }
 
+function extraBookNames(ctx) {
+    return Array.isArray(ctx.meta?.depart?.extraBooks) ? ctx.meta.depart.extraBooks : [];
+}
+
+function activeBookNames(ctx) {
+    const own = ctx.held?.book || ctx.meta.book;
+    return new Set([own, ...extraBookNames(ctx), ...(ctx.meta.depart?.isolate ? [] : ctx.books)]);
+}
+
+export function resolveDirectTtsDelivery(slotKey, worldRules = null, { mapAlias = false } = {}) {
+    const key = slotKey && mapAlias && Object.hasOwn(DELIVERY_TO_SLOT, slotKey) ? DELIVERY_TO_SLOT[slotKey] : (slotKey || '');
+    const stdMeta = key && Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, key) ? STANDARD_DELIVERY_SLOTS_BY_KEY[key] : null;
+    const customMeta = (!stdMeta && key && Array.isArray(worldRules?.voiceDeliveries))
+        ? worldRules.voiceDeliveries.find(d => d?.key === key)
+        : null;
+    return {
+        moodHint: stdMeta?.openaiMoodHint || customMeta?.instructHint || '',
+        speedNudge: stdMeta?.openaiSpeedNudge || 1.0,
+    };
+}
+
 export function readRows(ctx) {
     const rows = [];
     const own = ctx.held?.book || ctx.meta.book;
-    const extra = Array.isArray(ctx.meta?.depart?.extraBooks) ? ctx.meta.depart.extraBooks : [];
-    const names = new Set([own, ...extra, ...(ctx.meta.depart?.isolate ? [] : ctx.books)]);
-    for (const book of names) {
+    for (const book of activeBookNames(ctx)) {
         if (!safe(book)) continue;
         const heldData = ctx.held?.books.get(book) || ctx.held?.shared.get(book)?.data;
         if (heldData) {
@@ -111,16 +130,13 @@ export function voiceStateStamp(ctx) {
     const rulesHash = hash(ctx.meta?.depart?.worldRules ?? null).slice(0, 12);
     const snap = ctx.session?.snapshot?.();
     const voicePrefsHash = snap ? hash([snap.narratorPreset || '', snap.playerMode || 'inherit', snap.autoVariety !== false]).slice(0, 8) : '';
-    const extra = Array.isArray(ctx.meta?.depart?.extraBooks) ? ctx.meta.depart.extraBooks : [];
     if (ctx.held) {
         const revs = [...ctx.held.bookRevisions].map(([name, rev]) => `${name}:${rev}`).join(',');
-        const extraStamps = extra.filter(safe).map(b => `${b}=${storyStamp(path.join(ctx.dirs.worlds, sanitize(b + '.json')))}`).join('|');
+        const extraStamps = extraBookNames(ctx).filter(safe).map(b => `${b}=${storyStamp(path.join(ctx.dirs.worlds, sanitize(b + '.json')))}`).join('|');
         return `try:${ctx.held.version}:${revs}:${ctx.saveSeq || 0}:${rulesHash}:${voicePrefsHash}:${extraStamps}`;
     }
-    const own = ctx.meta.book;
-    const names = new Set([own, ...extra, ...(ctx.meta.depart?.isolate ? [] : ctx.books)]);
     const books = [];
-    for (const book of names) {
+    for (const book of activeBookNames(ctx)) {
         if (!safe(book)) continue;
         books.push(`${book}=${storyStamp(path.join(ctx.dirs.worlds, sanitize(book + '.json')))}`);
     }
@@ -140,7 +156,7 @@ const sayDelivery = (m) => {
 };
 export const passageStamp = m => hash([!!m.is_user, m.mes, sayDelivery(m)]);
 
-export function passage(message, mode, player, reactionMask = null, worldRules = null) {
+export function passage(message, mode, reactionMask = null, worldRules = null) {
     check(message?.mes && !message.is_system);
     if (!message.is_user) {
         const spans = splitSpeech(message.mes, worldRules);
@@ -326,7 +342,7 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
     const thirdPersonSpeakers = !message.is_user && mode !== 'narrator' ? recentArchetypeSpeakers(chat, index, worldRules) : new Map();
     let spans, castPrior, decisions, scene, reactionMask = null;
     if (message.is_user || mode === 'narrator') {
-        spans = passage(message, mode, effectiveHasPlayer ? (player || { id: '@player' }) : null, null, worldRules);
+        spans = passage(message, mode, null, worldRules);
         if (mode === 'narrator') for (const span of spans) span.speaker = '';
     } else {
         let name = ctx.meta.depart?.playerName;
@@ -463,7 +479,7 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
         throw new SpeechError('voice_passage');
     }
     const playerMode = session.getPlayerMode?.() || 'inherit';
-    const spans = passage(source, plan.mode, playerMode !== 'off' ? (player || { id: '@player' }) : null, plan.reactionMask, worldRules);
+    const spans = passage(source, plan.mode, plan.reactionMask, worldRules);
     spans.forEach((span, i) => { span.speaker = plan.speakers[i]; });
     if (!source.is_user && plan.mode !== 'narrator') {
         applyMoodDeliveries(spans, { worldRules, findRow: (id) => (id !== PLAYER ? findCard(ctx, rows, id) : null) });
@@ -723,13 +739,6 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
             }
 
             // Build Layer A performance parameters when style is active without an explicit take.
-            const resolvedSlotKey = style ? (Object.hasOwn(DELIVERY_TO_SLOT, style) ? DELIVERY_TO_SLOT[style] : style) : '';
-            const slotMeta = resolvedSlotKey && Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, resolvedSlotKey)
-                ? STANDARD_DELIVERY_SLOTS_BY_KEY[resolvedSlotKey]
-                : null;
-            const customSlotMeta = (!slotMeta && resolvedSlotKey && Array.isArray(worldRules?.voiceDeliveries))
-                ? worldRules.voiceDeliveries.find(d => d?.key === resolvedSlotKey)
-                : null;
             let performance = take?.performance
                 ? { ...take.performance }
                 : (reference.recipe === narrator || isArchetypeRecipe(reference.recipe)
@@ -756,12 +765,11 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
                 if (!instruct && (!chunk.speaker || !reference.preset)) {
                     instruct = narrSpec.request?.instruct || '';
                 }
-                const moodHint = slotMeta?.openaiMoodHint || customSlotMeta?.instructHint || '';
+                const { moodHint, speedNudge } = resolveDirectTtsDelivery(style, worldRules, { mapAlias: true });
                 if (moodHint) {
                     instruct = [instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
                 }
                 const baseSpeed = Number.isFinite(reference.recipe?.speed) ? reference.recipe.speed : 1.0;
-                const speedNudge = slotMeta?.openaiSpeedNudge || 1.0;
                 const effectiveSpeed = Math.round(Math.min(1.35, Math.max(0.75, baseSpeed * speedNudge)) * 100) / 100;
                 voiceHint = {
                     instruct,

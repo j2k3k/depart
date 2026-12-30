@@ -9,8 +9,8 @@ export const THEME_STORAGE_KEY = 'depart_theme';
 export const THEME_IDS = Object.freeze(['default', 'dark', 'grimoire', 'chronicle', 'light']);
 export const VALID_THEME_PREFS = Object.freeze([...THEME_IDS, 'auto']);
 
-export const THEME_HEADING_SERIF = '"Iowan Old Style",Georgia,"Palatino Linotype",serif';
-export const THEME_HEADING_SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif";
+const THEME_HEADING_SERIF = '"Iowan Old Style",Georgia,"Palatino Linotype",serif';
+const THEME_HEADING_SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif";
 
 /**
  * Canonical color palettes for all 5 themes matching `web/style.css` exact WCAG-audited values.

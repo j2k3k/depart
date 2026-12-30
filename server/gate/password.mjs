@@ -14,7 +14,7 @@ const SCRYPT_VERSION = 1;
 export const SCRYPT_N = 32768;
 export const SCRYPT_R = 8;
 export const SCRYPT_P = 3;
-export const SCRYPT_KEYLEN = 64;
+const SCRYPT_KEYLEN = 64;
 export const SCRYPT_MAXMEM = 64 * 1024 * 1024;
 const SALT_LEN = 16;
 
@@ -22,7 +22,7 @@ export const DEFAULT_PASSWORD_MIN_LENGTH = 12;
 const MIN_ALLOWED_PASSWORD_MIN_LENGTH = 4;
 const MAX_ALLOWED_PASSWORD_MIN_LENGTH = 128;
 const PASSWORD_MAX_LENGTH = 256;
-export const MAX_CONCURRENT_SCRYPT = 2;
+const MAX_CONCURRENT_SCRYPT = 2;
 
 const VALID_USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const VALID_HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;

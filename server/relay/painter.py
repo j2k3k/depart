@@ -248,6 +248,14 @@ def _combine_match_regex(base_pat, base_re, extra_pat, extra_re):
     return base_pat, base_re, [extra_re]
 
 
+def _pose_entry(sid, **overrides):
+    return {
+        "id": sid, "trigger": "", "match": None, "_match_pat": "", "extra_matches": [],
+        "strip": None, "alt_ref_key": "", "ref_line_single": "", "ref_line_plural": "",
+        "skip_all_field": None, "edit_prompt": "", "edit_repeats": 1, **overrides,
+    }
+
+
 def _compile_pose_states(raw):
     out = []
     by_alt_key = {}
@@ -262,20 +270,19 @@ def _compile_pose_states(raw):
             continue
         raw_alt_key = str(entry.get("altRefKey") or "").strip()
         alt_key = raw_alt_key if _is_safe_alt_ref_key(raw_alt_key) else ""
-        compiled = {
-            "id": sid,
-            "trigger": trigger,
-            "match": match_re,
-            "_match_pat": raw_match if match_re is not None else "",
-            "extra_matches": [],
-            "strip": _safe_regex(entry.get("stripPattern"), max_len=_MAX_STRIP_REGEX_LEN) if entry.get("stripPattern") else None,
-            "alt_ref_key": alt_key,
-            "ref_line_single": str(entry.get("refLineSingle") or "").strip(),
-            "ref_line_plural": str(entry.get("refLinePlural") or "").strip(),
-            "skip_all_field": entry.get("skipIfAllCharField") if isinstance(entry.get("skipIfAllCharField"), dict) else None,
-            "edit_prompt": str(entry.get("editPrompt") or "").strip(),
-            "edit_repeats": _safe_int(entry.get("editRepeats"), 1, 1, 4),
-        }
+        compiled = _pose_entry(
+            sid,
+            trigger=trigger,
+            match=match_re,
+            _match_pat=raw_match if match_re is not None else "",
+            strip=_safe_regex(entry.get("stripPattern"), max_len=_MAX_STRIP_REGEX_LEN) if entry.get("stripPattern") else None,
+            alt_ref_key=alt_key,
+            ref_line_single=str(entry.get("refLineSingle") or "").strip(),
+            ref_line_plural=str(entry.get("refLinePlural") or "").strip(),
+            skip_all_field=entry.get("skipIfAllCharField") if isinstance(entry.get("skipIfAllCharField"), dict) else None,
+            edit_prompt=str(entry.get("editPrompt") or "").strip(),
+            edit_repeats=_safe_int(entry.get("editRepeats"), 1, 1, 4),
+        )
         out.append(compiled)
         if alt_key and alt_key not in by_alt_key:
             by_alt_key[alt_key] = compiled
@@ -308,20 +315,9 @@ def _compile_pose_states(raw):
             else:
                 sid = re.sub(r"^ref[_-]?", "", key, flags=re.I) or key
                 next_pat, next_re, extra_list = extra_pat, extra_re, []
-            compiled = {
-                "id": sid,
-                "trigger": "",
-                "match": next_re,
-                "_match_pat": next_pat,
-                "extra_matches": extra_list,
-                "strip": None,
-                "alt_ref_key": key,
-                "ref_line_single": "",
-                "ref_line_plural": "",
-                "skip_all_field": None,
-                "edit_prompt": "",
-                "edit_repeats": 1,
-            }
+            compiled = _pose_entry(
+                sid, match=next_re, _match_pat=next_pat, extra_matches=list(extra_list), alt_ref_key=key,
+            )
             out.append(compiled)
             by_alt_key[key] = compiled
     return out
@@ -470,12 +466,16 @@ def _hf_hub_cache():
     return os.path.expanduser("~/.cache/huggingface/hub")
 
 
+def _has_hf_model(repo_dir):
+    return bool(glob.glob(os.path.join(_hf_hub_cache(), repo_dir, "snapshots", "*", "transformer")))
+
+
 def qwen21_available():
-    return bool(glob.glob(os.path.join(_hf_hub_cache(), "models--Qwen--Qwen-Image-2.1-Turbo", "snapshots", "*", "transformer")))
+    return _has_hf_model("models--Qwen--Qwen-Image-2.1-Turbo")
 
 
 def editor_available():
-    return bool(glob.glob(os.path.join(_hf_hub_cache(), "models--black-forest-labs--FLUX.2-klein-4B", "snapshots", "*", "transformer")))
+    return _has_hf_model("models--black-forest-labs--FLUX.2-klein-4B")
 
 
 def ordinary_painter(prompt, rules, can_qwen):
@@ -536,6 +536,47 @@ def _species_note_re(trigger):
     )
 
 
+def _filter_hint_sentences(src, patterns):
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", str(src)) if p.strip()]
+    if len(parts) <= 1:
+        return parts
+    return [parts[0], *[p for p in parts[1:] if not any(rx.search(p) for rx in patterns)]]
+
+
+def _clean_spaces(text, *, drop_dot_space=False, strip=None):
+    out = re.sub(r"\s{2,}", " ", str(text)).replace(" ,", ",")
+    if drop_dot_space:
+        out = out.replace(" .", ".")
+    return out.strip() if strip is None else out.strip(strip)
+
+
+def _lower_name(entry, *keys):
+    return next((str(entry.get(k)).strip().lower() for k in keys if str(entry.get(k) or "").strip()), "")
+
+
+def _has_alt_ref(rule, key):
+    return bool(_is_safe_alt_ref_key(key) and rule.get(key) and os.path.exists(str(rule[key])))
+
+
+def _apply_plain_species(text, rule):
+    word = re.escape(str(rule["trigger"]))
+    text = re.sub(r"\b" + word + r"s\b", str(rule.get("plain_plural") or rule["plain"] + "s"), text, flags=re.I)
+    return re.sub(r"\b" + word + r"\b", str(rule["plain"]), text, flags=re.I)
+
+
+def _addon_blocks_refs(matched_chars, has_other_refs):
+    addon_chars = [r for r in matched_chars if r.get("addon_first")]
+    if not addon_chars:
+        return False
+    needs_refs = bool(has_other_refs or any(r.get("ref_always") for r in matched_chars))
+    return not (needs_refs and all(has_ref(r) for r in addon_chars))
+
+
+def _ref_cap(edit_mode, max_refs):
+    cap = max(1, int(max_refs or 4))
+    return min(cap, 3) if edit_mode in ("tweak", "scene_tweak") else (1 if edit_mode else cap)
+
+
 def _character_contexts(prompt, names, rules=(), profile=None):
     """Extracts each named character's own clauses from the scene body so poseStates match per character."""
     clean_names = sorted({str(n).strip() for n in names if str(n or "").strip()}, key=len, reverse=True)
@@ -544,7 +585,6 @@ def _character_contexts(prompt, names, rules=(), profile=None):
     # Strip generic look boilerplate and trailing static hint sentences (LoRA captions / ref_only species notes)
     # so static Picture Card text never trips per-character mood/pose regexes.
     cleaned = _strip_generic_look(str(prompt), profile.get("generic_look_strip")) if isinstance(profile, dict) and profile.get("generic_look_strip") else str(prompt)
-    raw_parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
     static_hint_res = [
         re.compile(r"^" + re.escape(str(r["trigger"]).strip()) + r"\b", re.I)
         for r in rules
@@ -555,7 +595,7 @@ def _character_contexts(prompt, names, rules=(), profile=None):
         for r in rules
         if r.get("trigger") and r.get("ref_only")
     ]
-    body_parts = [p for i, p in enumerate(raw_parts) if i == 0 or not any(rx.search(p) for rx in static_hint_res)]
+    body_parts = _filter_hint_sentences(cleaned, static_hint_res)
     name_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in clean_names) + r")\b(?!['’]s\b)", re.I)
     buckets = {n.lower(): [] for n in clean_names}
     last_owner = ""
@@ -595,8 +635,8 @@ def _exclude_name_set(item):
 def _is_excluded_rule(rule, excluded):
     if not excluded:
         return False
-    rname = str(rule.get("name") or "").strip().lower()
-    rtrig = str(rule.get("trigger") or "").strip().lower()
+    rname = _lower_name(rule, "name")
+    rtrig = _lower_name(rule, "trigger")
     return (bool(rname) and rname in excluded) or (not rule.get("ref_only") and bool(rtrig) and rtrig in excluded)
 
 
@@ -623,24 +663,18 @@ def _pose_matches_text(pose, text):
 
 def _resolve_char_pose(char_rule, prompt, contexts, prof, pose_overrides=None):
     """Picks the highest-priority poseState matching this character (explicit pose_overrides, then matchPattern/trigger)."""
-    cname = str(char_rule.get("name") or char_rule.get("trigger") or "").strip().lower()
+    cname = _lower_name(char_rule, "name", "trigger")
     if cname and isinstance(pose_overrides, dict) and cname in pose_overrides:
         override = str(pose_overrides[cname] or "").strip()
-        if not override or override.lower() == "neutral":
+        if not override or override.lower() == "neutral" or not _has_alt_ref(char_rule, override):
             return None
-        if _is_safe_alt_ref_key(override) and char_rule.get(override) and os.path.exists(str(char_rule[override])):
-            for pose in prof["poses"]:
-                if pose["alt_ref_key"] == override:
-                    return pose
-            return {
-                "id": re.sub(r"^ref[_-]?", "", override, flags=re.I) or override,
-                "alt_ref_key": override,
-            }
-        return None
+        return next((p for p in prof["poses"] if p["alt_ref_key"] == override), {
+            "id": re.sub(r"^ref[_-]?", "", override, flags=re.I) or override,
+            "alt_ref_key": override,
+        })
     char_text = contexts.get(cname, "") if cname else ""
     for pose in prof["poses"]:
-        alt_key = pose["alt_ref_key"]
-        if not _is_safe_alt_ref_key(alt_key) or not char_rule.get(alt_key) or not os.path.exists(str(char_rule[alt_key])):
+        if not _has_alt_ref(char_rule, pose["alt_ref_key"]):
             continue
         if pose["match"] is not None or pose.get("extra_matches"):
             if _pose_matches_text(pose, char_text):
@@ -654,20 +688,15 @@ def klein_refs(item, rules, can_edit, profile=None, max_refs=4):
     prof = profile if profile is not None else _DEFAULT_PROFILE
     if not can_edit or item.get("refs") is False:
         return []
-    if _edit_mode_of(item):
-        # Explicit portrait studio edits (tweak / derive / pose) always bind the supplied [ref: ...] as <image1>,
-        # bypassing any loras.json character shadowing.
-        return list(item.get("_people") or [])[:1]
     prompt = str(item.get("prompt", ""))
     excluded = _exclude_name_set(item)
     pose_overrides = _pose_override_map(item)
     named = [r for r in named_in(prompt, rules) if has_ref(r) and not _is_excluded_rule(r, excluded)]
     chars = sorted([r for r in named if not r.get("ref_only")], key=rules.index)
-    char_names = {str(r.get("name") or r.get("trigger") or "").strip().lower() for r in chars if (r.get("name") or r.get("trigger"))}
+    char_names = {_lower_name(r, "name", "trigger") for r in chars} - {""}
     people = [
         p for p in (item.get("_people") or [])
-        if str(p.get("name") or "").strip().lower() not in char_names
-        and str(p.get("name") or "").strip().lower() not in excluded
+        if _lower_name(p, "name") not in char_names and _lower_name(p, "name") not in excluded
     ]
     all_names = [str(r.get("name") or r.get("trigger")).strip() for r in chars if (r.get("name") or r.get("trigger"))] + [str(p.get("name")).strip() for p in people if p.get("name")]
     has_match_poses = any(p["match"] is not None or p.get("extra_matches") for p in prof["poses"])
@@ -687,11 +716,8 @@ def klein_refs(item, rules, can_edit, profile=None, max_refs=4):
     if not chars and not people:
         return []
     matched_chars = [r for r in characters_in(prompt, rules) if not _is_excluded_rule(r, excluded)]
-    addon_chars = [r for r in matched_chars if r.get("addon_first")]
-    if addon_chars:
-        needs_refs = bool(people or raw_ref_only or any(r.get("ref_always") for r in matched_chars))
-        if not (needs_refs and all(has_ref(r) for r in addon_chars)):
-            return []
+    if _addon_blocks_refs(matched_chars, people or raw_ref_only):
+        return []
     limit = max(1, int(max_refs or 4))
     chosen = (chars + people + ref_only)[:limit]
 
@@ -735,75 +761,49 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
 
     mode = edit_mode if edit_mode in VALID_EDIT_MODES else ""
     if mode and refs:
-        text = re.sub(r"\s{2,}", " ", without_tags(prompt)).replace(" ,", ",").replace(" .", ".").strip(" ,.")
+        text = _clean_spaces(without_tags(prompt), drop_dot_space=True, strip=" ,.")
         tag = _img_tag(1)
+        ref_note = "; ".join(
+            f"{_img_tag(idx)} shows {str(r.get('name') or 'the reference character').strip()}"
+            for idx, r in enumerate(refs[1:], 2)
+        )
         if mode == "scene_tweak":
-            extra_refs = [
-                f"{_img_tag(idx)} shows {str(r.get('name') or 'the reference character').strip()}"
-                for idx, r in enumerate(refs[1:], 2)
-            ]
-            if extra_refs:
-                ref_note = "; ".join(extra_refs)
-                return (
-                    f"Edit the scene in {tag}: {text}. "
-                    f"For character likeness reference, {ref_note}. "
-                    f"Apply every requested change clearly and visibly while keeping the rest of the composition, "
-                    f"characters, setting, lighting, and rendering style consistent with {tag}."
-                )
+            extra = f"For character likeness reference, {ref_note}. " if ref_note else ""
             return (
-                f"Edit the scene in {tag}: {text}. "
+                f"Edit the scene in {tag}: {text}. {extra}"
                 f"Apply every requested change clearly and visibly while keeping the rest of the composition, "
                 f"characters, setting, lighting, and rendering style consistent with {tag}."
             )
-        if mode == "derive":
-            m_target = re.search(r"\bportrait\s+of\s+([^,.;()\[\]]{1,60})", text, re.I)
-            target_name = m_target.group(1).strip() if m_target else f"the {prof['subject_noun']}"
-        else:
-            target_name = str(refs[0].get("name") or "").strip() or f"the {prof['subject_noun']}"
         if mode == "tweak":
-            extra_refs = [
-                f"{_img_tag(idx)} shows {str(r.get('name') or 'the reference character').strip()}"
-                for idx, r in enumerate(refs[1:], 2)
-            ]
-            if extra_refs:
-                ref_note = "; ".join(extra_refs)
+            if ref_note:
                 return (
                     f"Edit and transform the character portrait in {tag}: {text}. "
-                    f"For visual reference, {ref_note} — borrow only the traits requested from them and apply every requested change strongly and noticeably to the character in {tag}, "
+                    f"For visual reference, {ref_note} \u2014 borrow only the traits requested from them and apply every requested change strongly and noticeably to the character in {tag}, "
                     f"reshaping age, face, skin texture, hair, expression, or clothing wherever requested while keeping the rest consistent with {tag}."
                 )
             return (
                 f"Edit and transform the character portrait in {tag}: {text}. "
-                f"Apply every requested change strongly and noticeably — visibly reshaping age, face, skin texture, hair, expression, or clothing wherever the request calls for it — "
+                f"Apply every requested change strongly and noticeably \u2014 visibly reshaping age, face, skin texture, hair, expression, or clothing wherever the request calls for it \u2014 "
                 f"while keeping the unaffected parts and rendering style consistent with {tag}."
             )
         if mode == "derive":
+            m_target = re.search(r"\bportrait\s+of\s+([^,.;()\[\]]{1,60})", text, re.I)
+            target_name = m_target.group(1).strip() if m_target else f"the {prof['subject_noun']}"
             return (
                 f"Using {tag} only as a reference for rendering style and species anatomy, paint a brand-new distinct character: {text}. "
                 f"Match the rendering style and species anatomy of {tag}, while giving {target_name} their own distinct individual face, colouring, hair, and clothing, "
                 f"with a fresh pose, expression, lighting, and simple neutral background matching the requested framing."
             )
+        target_name = str(refs[0].get("name") or "").strip() or f"the {prof['subject_noun']}"
         return (
             f"{text}. {target_name} has the exact same face, colouring, hair, species features, outfit, and art style as the character in {tag}, "
             f"changing only their facial expression and upper-body mood posture to match this description."
         )
 
     text = _strip_pose_triggers(prompt, prof)
-    chars_for_strip = [r for r in refs if not r.get("ref_only") and not r.get("person")]
-    if len(chars_for_strip) > 1 and prof["generic_look_strip"]:
+    chars = [r for r in refs if not r.get("ref_only") and not r.get("person")]
+    if len(chars) > 1 and prof["generic_look_strip"]:
         text = _strip_generic_look(text, prof["generic_look_strip"])
-
-    def _strip_hint_sentence(src, needle_re):
-        # Removes a standalone appended hint sentence without touching sentence 0 or narrative action sentences.
-        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", src) if p.strip()]
-        if len(parts) <= 1:
-            return src
-        kept = [parts[0]]
-        for p in parts[1:]:
-            if needle_re.search(p):
-                continue
-            kept.append(p)
-        return " ".join(kept)
 
     def pictured_members(r):
         if any(x.get("trigger") == r.get("trigger") for x in refs):
@@ -819,7 +819,7 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
         if r.get("ref_only") and is_pic:
             # Visual reference already shows this species: drop redundant definitional species notes
             # without touching narrative action sentences, and bind cleanly by species noun (reserving `plain` for no-ref scenes).
-            text = _strip_hint_sentence(text, _species_note_re(r["trigger"]))
+            text = " ".join(_filter_hint_sentences(text, (_species_note_re(r["trigger"]),)))
             if members:
                 trig_word = str(r["trigger"]).strip()
                 who_raw = str(r.get("who") or "").strip()
@@ -839,23 +839,20 @@ def klein_prompt(prompt, refs, rules=(), profile=None, ref_tag_style="image", ed
                             f"{m_ref['name']} looks exactly like the {trig_word} in {_img_tag(m_idx)}: {DEFAULT_SAME_FEATURES}."
                         )
         elif r.get("plain") and not is_pic:
-            word = re.escape(str(r["trigger"]))
-            text = re.sub(r"\b" + word + r"s\b", str(r.get("plain_plural") or r["plain"] + "s"), text, flags=re.I)
-            text = re.sub(r"\b" + word + r"\b", str(r["plain"]), text, flags=re.I)
+            text = _apply_plain_species(text, r)
     for r in refs:
         trig_raw = str(r.get("trigger") or "").strip()
         name_raw = str(r.get("name") or "").strip()
         if not r.get("ref_only") and not r.get("person") and trig_raw and trig_raw.lower() != name_raw.lower():
             trig = re.escape(trig_raw)
             # Strip standalone Z-Image LoRA trigger hint sentences (e.g. "miratrig, ...") since ref models use the photo.
-            text = _strip_hint_sentence(text, re.compile(r"^" + trig + r"\b", re.I))
+            text = " ".join(_filter_hint_sentences(text, (re.compile(r"^" + trig + r"\b", re.I),)))
             text = re.sub(r"\b" + trig + r"\b,?\s*", "", text, flags=re.I)
-    text = re.sub(r"\s{2,}", " ", text).replace(" ,", ",").replace(" .", ".").strip(" ,.")
+    text = _clean_spaces(text, drop_dot_space=True, strip=" ,.")
 
     noun = prof["subject_noun"]
     same_default = prof["same_features"]
     lines = [text + "."]
-    chars = [r for r in refs if not r.get("ref_only") and not r.get("person")]
     lowered = text.lower()
     for n, r in enumerate(refs, 1):
         tag = _img_tag(n)
@@ -923,7 +920,7 @@ def detect_pose_state(prompt, named, profile=None):
     plain = _strip_pose_triggers(text, prof)
     if pose["strip"]:
         plain = pose["strip"].sub(r"\1" if pose["strip"].groups >= 1 else "", plain)
-    return pose["id"], re.sub(r"\s{2,}", " ", plain).replace(" ,", ",").strip()
+    return pose["id"], _clean_spaces(plain)
 
 
 def edit_passes(item, profile=None):
@@ -952,17 +949,10 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
     edit_mode = _edit_mode_of(raw)
     if edit_mode and raw.get("refs") is not False:
         raw_people = tagged_people(raw)
-        item = dict(raw, prompt=prompt, refs=True, _people=raw_people, _other_people=False)
-        ref_cap = min(max(1, int(max_refs or 4)), 3) if edit_mode in ("tweak", "scene_tweak") else 1
-        refs = [p for p in raw_people if p.get("ref") is not None][:ref_cap] if can_edit else []
+        refs = [p for p in raw_people if p.get("ref") is not None][:_ref_cap(edit_mode, max_refs)] if can_edit else []
         return dict(
-            item,
-            _pose_id=None,
-            _paint=prompt,
-            _chars=0,
-            _refs=refs,
-            _loras=(),
-            _skip_pose_edit=True,
+            raw, prompt=prompt, refs=True, _people=raw_people, _other_people=False,
+            _pose_id=None, _paint=prompt, _chars=0, _refs=refs, _loras=(), _skip_pose_edit=True,
         )
     excluded = _exclude_name_set(raw)
     active_rules = [r for r in rules if not _is_excluded_rule(r, excluded)] if excluded else rules
@@ -974,27 +964,28 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
             if re.search(r"\b" + re.escape(rule["name"]) + r"\b", subject, re.I) and not named_in(prompt, [rule]):
                 prompt = rule["trigger"] + ", " + prompt
     matched_chars = characters_in(prompt, active_rules)
-    char_names = {str(r.get("name") or "").strip().lower() for r in matched_chars if r.get("name")}
+    char_names = {_lower_name(r, "name") for r in matched_chars} - {""}
     raw_ref_names = [
         n.strip().lower() for n, _ in REF_TAG.findall(str(raw.get("prompt", "")))
         if n.strip() and n.strip().lower() not in excluded
     ]
     other_people = any(n not in char_names for n in raw_ref_names)
     raw_people = [] if raw.get("refs") is False else [
-        p for p in tagged_people(raw) if str(p.get("name") or "").strip().lower() not in excluded
+        p for p in tagged_people(raw) if _lower_name(p, "name") not in excluded
     ]
-    other_ref_people = [p for p in raw_people if str(p.get("name") or "").strip().lower() not in char_names]
+    other_ref_people = [p for p in raw_people if _lower_name(p, "name") not in char_names]
     has_ref_only = any(r.get("ref_only") and has_ref(r) for r in named_in(prompt, active_rules))
-    addon_chars = [r for r in matched_chars if r.get("addon_first")]
-    needs_refs = bool(can_edit and raw.get("refs") is not False and (
-        other_ref_people or has_ref_only or any(r.get("ref_always") for r in matched_chars)
-    ))
-    protected = bool(addon_chars) and not (needs_refs and all(has_ref(r) for r in addon_chars))
+    can_ref = bool(can_edit and raw.get("refs") is not False)
+    protected = (
+        _addon_blocks_refs(matched_chars, other_ref_people or has_ref_only)
+        if can_ref
+        else any(r.get("addon_first") for r in matched_chars)
+    )
     no_refs = (raw.get("refs") is False) or protected
     allow_edit = can_edit and not no_refs
     item = dict(raw, prompt=prompt, refs=not no_refs, _people=[] if no_refs else raw_people, _other_people=other_people)
-    spec_kind = str((item.get("image_model") or {}).get("kind") or "")
-    if protected and not (IMAGE_MODEL_SPECS.get(spec_kind) or {}).get("supportsLoras"):
+    _, spec_def = _spec_kind_def(item.get("image_model"), default_kind="")
+    if protected and not spec_def.get("supportsLoras"):
         item.pop("image_model", None)
     named = characters_in(item["prompt"], active_rules)
     pose_id, plain = detect_pose_state(item["prompt"], named, prof) if allow_edit else (None, item["prompt"])
@@ -1006,9 +997,7 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
     if not refs:
         for r in active_rules:
             if r.get("ref_only") and r.get("plain") and r.get("trigger"):
-                word = re.escape(str(r["trigger"]))
-                paint_prompt = re.sub(r"\b" + word + r"s\b", str(r.get("plain_plural") or r["plain"] + "s"), paint_prompt, flags=re.I)
-                paint_prompt = re.sub(r"\b" + word + r"\b", str(r["plain"]), paint_prompt, flags=re.I)
+                paint_prompt = _apply_plain_species(paint_prompt, r)
     # Place each active LoRA trigger inline right before its character's name so Z-Image binds it locally.
     for r in named:
         if r.get("path") in active_paths and r.get("trigger") and r.get("name"):
@@ -1020,7 +1009,7 @@ def prepare_item(raw, rules, can_edit, profile=None, max_refs=4):
     if len(named) > 1 and prof["generic_look_strip"]:
         # Remove the generic lookalike Picture Card note so it doesn't clone one character onto another.
         paint_prompt = _strip_generic_look(paint_prompt, prof["generic_look_strip"])
-    paint_prompt = re.sub(r"\s{2,}", " ", paint_prompt).replace(" ,", ",").strip(" ,")
+    paint_prompt = _clean_spaces(paint_prompt, strip=" ,")
     pose_obj = next((p for p in prof["poses"] if p["id"] == pose_id), None) if pose_id else None
     skip_field = pose_obj["skip_all_field"] if pose_obj else None
     skip_pose_edit = bool(
@@ -1079,21 +1068,37 @@ _MODEL_LOADERS = {
 }
 
 
+def _spec_kind_def(spec, default_kind="z-image-turbo"):
+    kind = str((spec or {}).get("kind") or default_kind)
+    return kind, (IMAGE_MODEL_SPECS.get(kind) or {})
+
+
+def _resolve_quantize(spec, kind_def, fallback_q):
+    q = spec.get("quantize")
+    if q is None and "quantize" in kind_def:
+        q = kind_def["quantize"]
+    return fallback_q if (q is None and fallback_q is not None) else q
+
+
+def _load_handle(spec, loras=(), fallback_spec=None):
+    try:
+        return _ModelHandle(load_custom_model(spec, loras), spec), spec, loras
+    except Exception:
+        if fallback_spec is None:
+            raise
+        gc.collect()
+        return _ModelHandle(load_custom_model(fallback_spec, ()), fallback_spec), fallback_spec, ()
+
+
 def load_custom_model(spec, loras=()):
     """Loads any supported mflux model described by `spec` ({path, kind, quantize, steps})."""
-    kind = str(spec.get("kind") or "z-image-turbo")
+    kind, kind_def = _spec_kind_def(spec)
     loader = _MODEL_LOADERS.get(kind)
     if not loader:
         raise ValueError(f"Unsupported image model kind: {kind}")
     mod_name, cls_name, cfg_method, fallback_q, supports_loras = loader
-    kind_def = IMAGE_MODEL_SPECS.get(kind) or {}
-    q = spec.get("quantize")
-    if q is None and "quantize" in kind_def:
-        q = kind_def["quantize"]
-    if q is None and fallback_q is not None:
-        q = fallback_q
     cls = getattr(importlib.import_module(mod_name), cls_name)
-    kwargs = {"model_path": spec.get("path") or None, "quantize": q}
+    kwargs = {"model_path": spec.get("path") or None, "quantize": _resolve_quantize(spec, kind_def, fallback_q)}
     if cfg_method:
         from mflux.models.common.config import ModelConfig
         kwargs["model_config"] = getattr(ModelConfig, cfg_method)()
@@ -1112,17 +1117,10 @@ class _WarmModelCache:
 
     @staticmethod
     def _make_key(spec, loras=()):
-        kind = str(spec.get("kind") or "z-image-turbo")
+        kind, kind_def = _spec_kind_def(spec)
         loader = _MODEL_LOADERS.get(kind)
-        fallback_q = loader[3] if loader else None
-        supports_loras = bool(loader[4]) if loader else False
-        kind_def = IMAGE_MODEL_SPECS.get(kind) or {}
-        q = spec.get("quantize")
-        if q is None and "quantize" in kind_def:
-            q = kind_def["quantize"]
-        if q is None and fallback_q is not None:
-            q = fallback_q
-        norm_loras = tuple((str(p), float(s)) for p, s in (loras or ())) if supports_loras else ()
+        q = _resolve_quantize(spec, kind_def, loader[3] if loader else None)
+        norm_loras = tuple((str(p), float(s)) for p, s in (loras or ())) if (loader and loader[4]) else ()
         return (kind, str(spec.get("path") or ""), q, norm_loras)
 
     def release(self):
@@ -1139,19 +1137,7 @@ class _WarmModelCache:
             return self._handle, True
         if self._handle is not None:
             self.release()
-        active_spec = spec
-        active_loras = loras
-        try:
-            model = load_custom_model(spec, loras)
-        except Exception:
-            if fallback_spec is None:
-                raise
-            gc.collect()
-            active_spec = fallback_spec
-            active_loras = ()
-            model = load_custom_model(fallback_spec, ())
-        handle = _ModelHandle(model, active_spec)
-        model = None
+        handle, active_spec, active_loras = _load_handle(spec, loras, fallback_spec)
         self._handle = handle
         self._key = self._make_key(active_spec, active_loras)
         return handle, False
@@ -1160,17 +1146,7 @@ class _WarmModelCache:
 @contextmanager
 def loaded_model(spec, loras=(), fallback_spec=None):
     """Loads an mflux model for the `with` block and guarantees Metal VRAM release on exit."""
-    active_spec = spec
-    try:
-        model = load_custom_model(spec, loras)
-    except Exception:
-        if fallback_spec is None:
-            raise
-        gc.collect()
-        active_spec = fallback_spec
-        model = load_custom_model(fallback_spec, ())
-    handle = _ModelHandle(model, active_spec)
-    model = None
+    handle, _, _ = _load_handle(spec, loras, fallback_spec)
     try:
         yield handle
     finally:
@@ -1179,8 +1155,7 @@ def loaded_model(spec, loras=(), fallback_spec=None):
 
 
 def generate_with_custom(model, spec, item, prompt, image_paths=None, seed_offset=0):
-    kind = str(spec.get("kind") or "z-image-turbo")
-    kind_def = IMAGE_MODEL_SPECS.get(kind) or {}
+    _, kind_def = _spec_kind_def(spec)
     seed = int(item["seed"]) + int(seed_offset)
     w, h = int(item["width"]), int(item["height"])
     steps = (
@@ -1215,8 +1190,7 @@ def _auto_specs(model_path, fallback_model=None):
     klein_def = IMAGE_MODEL_SPECS.get("flux2-klein-4b") or {}
     has_default = bool(model_path and os.path.exists(str(model_path)))
     if not has_default and isinstance(fallback_model, dict) and fallback_model.get("path"):
-        fb_kind = str(fallback_model.get("kind") or "z-image-turbo")
-        fb_def = IMAGE_MODEL_SPECS.get(fb_kind) or {}
+        fb_kind, fb_def = _spec_kind_def(fallback_model)
         zimage_spec = {
             "kind": fb_kind,
             "path": fallback_model.get("path"),
@@ -1245,44 +1219,39 @@ def _auto_specs(model_path, fallback_model=None):
     }
 
 
+def _path_spec(obj, key):
+    val = obj.get(key) if isinstance(obj, dict) else None
+    return val if isinstance(val, dict) and val.get("path") else None
+
+
 def plan_batches(job, rules, can_edit, can_qwen, profile):
     """Groups job items into spec-driven primary batches plus deferred auto reference-editor items."""
-    fallback_raw = job.get("fallback_model") if isinstance(job.get("fallback_model"), dict) and job["fallback_model"].get("path") else None
+    fallback_raw = _path_spec(job, "fallback_model")
     auto = _auto_specs(job.get("model"), fallback_raw)
-    fb_kind = str(fallback_raw.get("kind") or "") if fallback_raw else ""
-    fb_supports_refs = bool((IMAGE_MODEL_SPECS.get(fb_kind) or {}).get("supportsRefs")) if fallback_raw else False
+    fb_supports_refs = bool(_spec_kind_def(fallback_raw, default_kind="")[1].get("supportsRefs")) if fallback_raw else False
     # Prefer Qwen-Image 2.1 Turbo (Qwen3-VL, up to 6 refs, cleaner multi-subject separation) over FLUX.2 klein 4B,
     # falling back to a local ref-capable fallback_model when neither HF snapshot is installed.
-    if can_qwen:
-        ref_spec = auto["qwen"]
-    elif can_edit:
-        ref_spec = auto["klein"]
-    elif fb_supports_refs:
-        ref_spec = auto["zimage"]
-    else:
-        ref_spec = auto["klein"]
+    ref_spec = auto["qwen"] if can_qwen else (auto["klein"] if can_edit else (auto["zimage"] if fb_supports_refs else auto["klein"]))
     auto_can_edit = bool(can_qwen or can_edit or fb_supports_refs)
-    ref_spec_def = IMAGE_MODEL_SPECS.get(ref_spec["kind"]) or {}
-    auto_max_refs = int(ref_spec_def.get("maxRefs") or 4)
-    zimage_supports_loras = bool((IMAGE_MODEL_SPECS.get(str(auto["zimage"].get("kind") or "")) or {}).get("supportsLoras"))
+    auto_max_refs = int(_spec_kind_def(ref_spec)[1].get("maxRefs") or 4)
+    zimage_supports_loras = bool(_spec_kind_def(auto["zimage"], default_kind="")[1].get("supportsLoras"))
     custom_groups = {}
     auto_groups = {}
     klein_items = []
     for raw in job.get("items", []):
         try:
-            spec_raw = raw.get("image_model") if isinstance(raw.get("image_model"), dict) and raw["image_model"].get("path") else None
-            spec_kind = str(spec_raw.get("kind") or "z-image-turbo") if spec_raw else ""
-            spec_def = IMAGE_MODEL_SPECS.get(spec_kind) or {}
+            spec_raw = _path_spec(raw, "image_model")
+            spec_def = _spec_kind_def(spec_raw)[1] if spec_raw else {}
             item_can_edit = bool(spec_def.get("supportsRefs")) if spec_raw else auto_can_edit
             item_max_refs = int(spec_def.get("maxRefs") or 4) if spec_raw else auto_max_refs
             item = prepare_item(raw, rules, item_can_edit, profile, max_refs=item_max_refs)
         except Exception as error:
             emit(event="error", id=raw.get("id"), message=_fmt_err(error))
             continue
-        spec = item.get("image_model") if isinstance(item.get("image_model"), dict) and item["image_model"].get("path") else None
+        spec = _path_spec(item, "image_model")
         if spec:
-            kind = str(spec.get("kind") or "z-image-turbo")
-            loras = item["_loras"] if (IMAGE_MODEL_SPECS.get(kind) or {}).get("supportsLoras") else ()
+            kind, kind_def = _spec_kind_def(spec)
+            loras = item["_loras"] if kind_def.get("supportsLoras") else ()
             ckey = (kind, str(spec["path"]), spec.get("quantize"), spec.get("steps"), loras)
             custom_groups.setdefault(ckey, {
                 "spec": spec, "loras": loras, "fallback_spec": None, "allow_pose_edit": False, "items": [],
@@ -1305,8 +1274,7 @@ def plan_batches(job, rules, can_edit, can_qwen, profile):
 
 def _paint_group(handle, items, rules, profile, quality, to_edit):
     spec = handle.spec
-    kind = str(spec.get("kind") or "z-image-turbo")
-    kind_def = IMAGE_MODEL_SPECS.get(kind) or {}
+    kind, kind_def = _spec_kind_def(spec)
     supports_refs = bool(kind_def.get("supportsRefs"))
     max_refs = int(kind_def.get("maxRefs") or 4)
     ref_tag_style = str(kind_def.get("refTagStyle") or "image")
@@ -1316,8 +1284,7 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
         picture = None
         try:
             edit_mode = _edit_mode_of(item)
-            ref_cap = min(max_refs, 3) if edit_mode in ("tweak", "scene_tweak") else (1 if edit_mode else max_refs)
-            active_refs = (item.get("_refs") or [])[:ref_cap] if supports_refs else []
+            active_refs = (item.get("_refs") or [])[:_ref_cap(edit_mode, max_refs)] if supports_refs else []
             prompt = (
                 klein_prompt(
                     item["prompt"],
@@ -1361,6 +1328,15 @@ def _run_pose_edits(editor, to_edit, profile, quality):
         deliver(item, item["_began"], failed)
 
 
+@contextmanager
+def _acquire_model(spec, loras=(), fallback_spec=None, model_cache=None):
+    if model_cache is not None:
+        yield model_cache.acquire(spec, loras, fallback_spec)
+    else:
+        with loaded_model(spec, loras, fallback_spec) as handle:
+            yield handle, None
+
+
 def _run_model_batch(
     spec, items, work_fn, *,
     loras=(), fallback_spec=None, to_edit=None,
@@ -1370,20 +1346,13 @@ def _run_model_batch(
 ):
     entered = False
     try:
-        if model_cache is not None:
-            handle, reused = model_cache.acquire(spec, loras, fallback_spec)
+        with _acquire_model(spec, loras, fallback_spec, model_cache) as (handle, reused):
             entered = True
             if items and not told_loaded:
-                emit(event="loaded", seconds=round(time.time() - started, 2), reused=bool(reused))
+                extra = {"reused": bool(reused)} if reused is not None else {}
+                emit(event="loaded", seconds=round(time.time() - started, 2), **extra)
                 told_loaded = True
             work_fn(handle)
-        else:
-            with loaded_model(spec, loras, fallback_spec) as handle:
-                entered = True
-                if items and not told_loaded:
-                    emit(event="loaded", seconds=round(time.time() - started, 2))
-                    told_loaded = True
-                work_fn(handle)
     except Exception as error:
         if to_edit is not None and (entered or deliver_on_load_fail):
             _deliver_undelivered(to_edit, error)
@@ -1463,22 +1432,13 @@ def run_daemon():
             line = raw_line.strip()
             if not line:
                 continue
+            msg = None
             try:
                 msg = json.loads(line)
-            except Exception as error:
-                emit(event="fatal", message=_fmt_err(error))
-                emit(event="finished", seconds=0)
-                continue
-            cmd = msg.get("cmd") if isinstance(msg, dict) else None
-            if cmd == "unload":
-                cache.release()
-                emit(event="unloaded")
-                continue
-            if cmd == "shutdown":
-                cache.release()
-                emit(event="bye")
-                break
-            try:
+                if isinstance(msg, dict) and msg.get("cmd") == "shutdown":
+                    cache.release()
+                    emit(event="bye")
+                    break
                 run_job(msg, model_cache=cache)
             except Exception as error:
                 emit(event="fatal", message=_fmt_err(error))

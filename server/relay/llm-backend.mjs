@@ -586,6 +586,22 @@ function helperFail(status, errorText, extra = {}) {
     };
 }
 
+async function extractHelperSuccess(response, { usedGrammar = false, fellBack = false, allowRestored = false } = {}) {
+    const data = await response.json().catch(() => null);
+    const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.results?.[0]?.text ?? '';
+    return {
+        ok: true,
+        status: response.status,
+        data,
+        rawText,
+        text: splitReasoning(rawText).text.trim(),
+        restored: allowRestored && data?.depart_restored === true,
+        usedGrammar,
+        fellBack,
+        errorText: '',
+    };
+}
+
 /**
  * Shared background helper completion used by prompt-routes (/api/depart/helper),
  * voice/cast.mjs (LLM speaker casting), and voice/design.mjs (VoiceDesign traits).
@@ -652,19 +668,7 @@ export async function runHelperCompletion({
                 { code: errJson?.code || remoteRes?.code || '' },
             );
         }
-        const data = await remoteRes.json().catch(() => null);
-        const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? '';
-        return {
-            ok: true,
-            status: remoteRes.status,
-            data,
-            rawText,
-            text: splitReasoning(rawText).text.trim(),
-            restored: false,
-            usedGrammar: false,
-            fellBack: false,
-            errorText: '',
-        };
+        return extractHelperSuccess(remoteRes);
     }
 
     let modelName = knownModelName;
@@ -729,17 +733,5 @@ export async function runHelperCompletion({
         );
     }
 
-    const data = await response.json().catch(() => null);
-    const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.results?.[0]?.text ?? '';
-    return {
-        ok: true,
-        status: response.status,
-        data,
-        rawText,
-        text: splitReasoning(rawText).text.trim(),
-        restored: data?.depart_restored === true,
-        usedGrammar,
-        fellBack,
-        errorText: '',
-    };
+    return extractHelperSuccess(response, { usedGrammar, fellBack, allowRestored: true });
 }

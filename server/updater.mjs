@@ -11,7 +11,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { isPathContained, renameAtomicSync, runNpmAsync, safeChmodSync, safeMkdirSync } from './platform.mjs';
 import { assertTrustedHttpsUrl, fetchTrustedHttps } from './security/boundary.mjs';
-import { atomicWriteFileSync, isRealPathUnderParent, isSafeRegularFileUnderSync, readJsonObjectSync } from './util.mjs';
+import { atomicWriteFileSync, isRealPathUnderParent, isSafeRegularFileUnderSync, readBoundedBody, readJsonObjectSync } from './util.mjs';
 
 const INSTALL_MANIFEST = JSON.parse(
     fs.readFileSync(new URL('../scripts/install-manifest.json', import.meta.url), 'utf8'),
@@ -154,48 +154,6 @@ export function compareSemver(a, b) {
     return 0;
 }
 
-async function readBodyCapped(res, maxBytes) {
-    const rawCl = String(res.headers?.get?.('content-length') || '').trim();
-    if (rawCl) {
-        if (!/^\d+$/.test(rawCl) || Number(rawCl) > maxBytes) {
-            try { await res.body?.cancel?.(); } catch { /* ignore */ }
-            throw new PublicUpdateError('Download exceeds size limit.', 502);
-        }
-    }
-    if (res.body && typeof res.body.getReader === 'function') {
-        const reader = res.body.getReader();
-        const chunks = [];
-        let total = 0;
-        try {
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-                total += chunk.length;
-                if (total > maxBytes) {
-                    try { await reader.cancel(); } catch { /* ignore */ }
-                    throw new PublicUpdateError('Download exceeds size limit.', 502);
-                }
-                chunks.push(chunk);
-            }
-        } catch (err) {
-            if (err?.isPublic) throw err;
-            throw new PublicUpdateError(
-                err?.name === 'TimeoutError' || err?.name === 'AbortError'
-                    ? 'Timed out while downloading from GitHub.'
-                    : 'Interrupted while downloading from GitHub.',
-                502,
-            );
-        } finally {
-            try { reader.releaseLock?.(); } catch { /* ignore */ }
-        }
-        return Buffer.concat(chunks, total);
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw new PublicUpdateError('Download exceeds size limit.', 502);
-    return buf;
-}
-
 export async function fetchTrusted(rawUrl, { fetchImpl = globalThis.fetch, headers = {}, maxBytes = 2 * 1024 * 1024, timeoutMs = 20_000, signal = null } = {}) {
     if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
         throw new PublicUpdateError('Refusing update download while TLS verification is disabled (NODE_TLS_REJECT_UNAUTHORIZED=0).', 500);
@@ -225,7 +183,21 @@ export async function fetchTrusted(rawUrl, { fetchImpl = globalThis.fetch, heade
         try { await res.body?.cancel?.(); } catch { /* ignore */ }
         return { status: res.status, ok: false, headers: res.headers, buffer: Buffer.alloc(0) };
     }
-    const buf = await readBodyCapped(res, maxBytes);
+    let buf;
+    try {
+        buf = await readBoundedBody(res, maxBytes, {
+            strictContentLength: true,
+            onOverflow: () => new PublicUpdateError('Download exceeds size limit.', 502),
+        });
+    } catch (err) {
+        if (err?.isPublic) throw err;
+        throw new PublicUpdateError(
+            err?.name === 'TimeoutError' || err?.name === 'AbortError'
+                ? 'Timed out while downloading from GitHub.'
+                : 'Interrupted while downloading from GitHub.',
+            502,
+        );
+    }
     return { status: res.status, ok: true, headers: res.headers, buffer: buf };
 }
 

@@ -1,5 +1,5 @@
 // Build from the repository root with
-// swiftc -O server/relay/voice-cast.swift -o .depart-tts.noindex/voice-cast
+// swiftc -O server/relay/voice/apple/voice-cast.swift -o .depart-tts.noindex/voice-cast
 // One passage per process. No history, files, command line text or diagnostics.
 import Foundation
 import FoundationModels

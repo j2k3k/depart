@@ -34,7 +34,7 @@ function mentions(text, names) {
     return wordBoundaryRegex(names, 'iu', { boundary: '\\p{L}' }).test(text);
 }
 
-export function buildSceneVoices(turn, voiceCards = []) {
+function buildSceneVoices(turn, voiceCards = []) {
     if (!voiceCards?.length || !turn) return '';
     const { focus = '', recent = '' } = turn;
     const ranked = [];
@@ -76,7 +76,7 @@ export function buildSceneVoices(turn, voiceCards = []) {
     return '[Keep these characters distinct. Show traits through choices and wording. Let reactions change with events. Do not force anyone to speak.\n' + lines.join('\n') + ']';
 }
 
-export function buildTurnReminder(turn, {
+function buildTurnReminder(turn, {
     length = 'auto',
     adaptiveLength,
     freshPhrasing = true,

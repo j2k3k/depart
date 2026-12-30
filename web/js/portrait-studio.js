@@ -5,19 +5,15 @@
  * Candidates live only in relay RAM (`api/relay/paint/staged/<hex>.<ext>`) until Keep. Every exit
  * path (Discard, Try again, Edit request, close, story switch) discards them and scrubs <img src>.
  */
-import { orderExpressionSlots } from '../../shared/lib/pictures.js';
+import { NON_REF_MODEL_COPY, orderExpressionSlots, PORTRAIT_FRAMINGS, shortMoodLabel as shortLabel, TRY_PORTRAIT_COPY } from '../../shared/lib/pictures.js';
 import { html, raw } from './html.js';
 import { normalizeImageUrl } from './painter.js';
 
-export const NON_REF_COPY = "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
-export const TRY_COPY = 'Exit Try to paint, tweak, or upload portraits.';
+export { NON_REF_MODEL_COPY as NON_REF_COPY, TRY_PORTRAIT_COPY as TRY_COPY };
 export const NO_BASE_COPY = 'Paint or upload a portrait first.';
-const FRAMINGS = [['chest-up', 'Chest-up (default)'], ['head-shoulders', 'Head & shoulders'], ['full-body', 'Full body']];
 const LETTERS = ['A', 'B', 'C'];
 const ON = raw(' disabled');
 
-/** Short tile caption: slot label before ` / ` (`Very Scared / Upset` → `Very Scared`). */
-const shortLabel = (label) => String(label || '').split(' / ')[0].trim();
 const pic = (url, cls, alt) => {
     const u = normalizeImageUrl(url);
     return u ? html`<img class="${cls}" src="${u}" alt="${alt}" />` : '';
@@ -297,7 +293,7 @@ export function openPortraitStudio(ctx) {
             <div class="dep-field"><label id="psVersionsLbl">Versions</label>
                 <div class="dep-row-wrap dep-cand-actions" role="radiogroup" aria-labelledby="psVersionsLbl">${[1, 3].map(n => html`<button type="button" class="dep-chip${draft.count === n ? ' is-active' : ''}" role="radio" aria-checked="${draft.count === n ? 'true' : 'false'}" data-ps-count="${n}">${n === 1 ? '1 version' : '3 to compare'}</button>`)}</div></div>
             <details class="dep-studio-box"><summary>Advanced</summary><div class="dep-studio-inner"><div class="dep-field"><label for="psFraming">Framing</label>
-                <select id="psFraming" class="dep-select">${FRAMINGS.map(([v, l]) => html`<option value="${v}"${v === draft.framing ? raw(' selected') : ''}>${l}</option>`)}</select></div></div></details>
+                <select id="psFraming" class="dep-select">${Object.values(PORTRAIT_FRAMINGS).map(f => html`<option value="${f.id}"${f.id === draft.framing ? raw(' selected') : ''}>${f.label}</option>`)}</select></div></div></details>
         </div>`;
     }
     const pickTiles = () => [...cands.map((c, i) => ({ url: c.url, cap: cands.length > 1 ? LETTERS[i] : 'New' })), { url: src().url, cap: 'Original' }];

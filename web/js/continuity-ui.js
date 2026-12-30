@@ -48,7 +48,6 @@ export function createContinuityController({
     toast,
     runFaithfulHelper,
     persistStory,
-    persistBook,
     onRenderTools,
     reportEvent = () => {},
 }) {

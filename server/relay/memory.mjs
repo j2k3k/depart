@@ -288,6 +288,21 @@ export function createMemoryStore(limits = {}) {
 
 const pictureUrl = (story, name) => `${MEMORY_PICTURE_PREFIX}${story.id}/${name}`;
 
+/** Projects an in-memory Try story into its 9-field public metadata summary. */
+export function summarizeTry(s) {
+    return {
+        file: s.file,
+        avatar: s.avatar,
+        parent: s.parent,
+        book: s.book,
+        character: s.character,
+        shared: [...s.shared.keys()],
+        id: s.id,
+        saved: !!s.chat,
+        localOnly: Boolean(s.localOnly),
+    };
+}
+
 /** What /chat-stamp reports for a file, for a story held here. */
 export function chatStamp(story, withKeys = false) {
     const out = { exists: !!story.chat, stamp: `memory:${story.version}`, size: story.size || 0, mtime: story.created };

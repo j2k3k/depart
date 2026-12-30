@@ -277,7 +277,7 @@ export function mapRemoteUpstreamError({
         };
     }
     return {
-        status: status >= 500 && status <= 599 ? 502 : 502,
+        status: 502,
         code: 'remote_error',
         error: isTry
             ? 'Story model unavailable.'
@@ -848,6 +848,34 @@ export function createRemoteEngine(rawCfg = {}, {
         if (patch.maxContext !== undefined) maxContext = clampRemoteMaxContext(patch.maxContext, maxContext);
     }
 
+    function trackAbortController(user, signal) {
+        const reqCtl = new AbortController();
+        const ctlEntry = { ctl: reqCtl, user };
+        activeControllers.add(ctlEntry);
+        const onOuterAbort = () => reqCtl.abort();
+        if (signal?.aborted) reqCtl.abort();
+        else signal?.addEventListener?.('abort', onOuterAbort, { once: true });
+        return {
+            reqCtl,
+            cleanup() {
+                activeControllers.delete(ctlEntry);
+                signal?.removeEventListener?.('abort', onOuterAbort);
+            },
+        };
+    }
+
+    function mapError(opts) {
+        return mapRemoteUpstreamError({
+            apiKey,
+            providerLabel: providerHost,
+            isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
+            model,
+            isAdmin: true,
+            isTry: false,
+            ...opts,
+        });
+    }
+
     async function complete({
         body = {},
         ctx = {},
@@ -900,17 +928,7 @@ export function createRemoteEngine(rawCfg = {}, {
             }
         };
 
-        const reqCtl = new AbortController();
-        const ctlEntry = { ctl: reqCtl, user };
-        activeControllers.add(ctlEntry);
-        const onOuterAbort = () => reqCtl.abort();
-        if (signal?.aborted) reqCtl.abort();
-        else signal?.addEventListener?.('abort', onOuterAbort, { once: true });
-
-        const cleanupController = () => {
-            activeControllers.delete(ctlEntry);
-            signal?.removeEventListener?.('abort', onOuterAbort);
-        };
+        const { reqCtl, cleanup: cleanupController } = trackAbortController(user, signal);
 
         const subPath = protocol === 'anthropic' ? '/messages' : '/chat/completions';
         const jsonCacheKey = `${parsedUrl.baseUrl}|${targetModel}`;
@@ -953,17 +971,7 @@ export function createRemoteEngine(rawCfg = {}, {
                 } else {
                     cleanupController();
                     releaseSlot();
-                    const mapped = mapRemoteUpstreamError({
-                        status: opened.status,
-                        rawBody: probeErr,
-                        apiKey,
-                        providerLabel: providerHost,
-                        isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
-                        model: targetModel,
-                        isAdmin,
-                        isTry,
-                    });
-                    return buildErrorResponse(mapped);
+                    return buildErrorResponse(mapError({ status: opened.status, rawBody: probeErr, model: targetModel, isAdmin, isTry }));
                 }
             }
 
@@ -978,17 +986,7 @@ export function createRemoteEngine(rawCfg = {}, {
                 const { text: errRaw } = await readBoundedText(opened.res, MAX_ERROR_BYTES, { isTry }).catch(() => ({ text: '' }));
                 cleanupController();
                 releaseSlot();
-                const mapped = mapRemoteUpstreamError({
-                    status: opened.status,
-                    rawBody: errRaw,
-                    apiKey,
-                    providerLabel: providerHost,
-                    isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
-                    model: targetModel,
-                    isAdmin,
-                    isTry,
-                });
-                return buildErrorResponse(mapped);
+                return buildErrorResponse(mapError({ status: opened.status, rawBody: errRaw, model: targetModel, isAdmin, isTry }));
             }
 
             if (body.stream) {
@@ -1059,15 +1057,7 @@ export function createRemoteEngine(rawCfg = {}, {
         } catch (err) {
             cleanupController();
             releaseSlot();
-            const mapped = mapRemoteUpstreamError({
-                err,
-                apiKey,
-                providerLabel: providerHost,
-                isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
-                model: targetModel,
-                isAdmin,
-                isTry,
-            });
+            const mapped = mapError({ err, model: targetModel, isAdmin, isTry });
             if (mapped.code !== 'aborted' && !isTry) {
                 log(`Remote API error (${mapped.code}): ${mapped.error}`);
             }
@@ -1094,12 +1084,16 @@ export function createRemoteEngine(rawCfg = {}, {
         modelsCache.key = cacheKey;
         modelsCache.lastAttemptAt = now;
 
-        const reqCtl = new AbortController();
-        const ctlEntry = { ctl: reqCtl, user: '__models__' };
-        activeControllers.add(ctlEntry);
-        const onOuterAbort = () => reqCtl.abort();
-        if (signal?.aborted) reqCtl.abort();
-        else signal?.addEventListener?.('abort', onOuterAbort, { once: true });
+        const { reqCtl, cleanup } = trackAbortController('__models__', signal);
+        const listErr = (code, error, status, extra = null) => ({
+            ok: false,
+            models: modelsCache.models || [],
+            cached: false,
+            code,
+            error,
+            status,
+            ...(extra || {}),
+        });
 
         const headers = buildHeaders({ stream: false });
         delete headers['Content-Type'];
@@ -1114,27 +1108,18 @@ export function createRemoteEngine(rawCfg = {}, {
             });
             if (opened.status < 200 || opened.status >= 300) {
                 const { text: errRaw } = await readBoundedText(opened.res, MAX_ERROR_BYTES).catch(() => ({ text: '' }));
-                const mapped = mapRemoteUpstreamError({
-                    status: opened.status,
-                    rawBody: errRaw,
-                    apiKey,
-                    providerLabel: providerHost,
-                    isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
-                    model,
-                    isAdmin: true,
-                    isTry: false,
-                });
-                return { ok: false, models: modelsCache.models || [], cached: false, code: mapped.code, error: mapped.error, status: mapped.status };
+                const mapped = mapError({ status: opened.status, rawBody: errRaw });
+                return listErr(mapped.code, mapped.error, mapped.status);
             }
             const { text, truncated } = await readBoundedText(opened.res, MAX_MODELS_BYTES);
             if (truncated) {
-                return { ok: false, models: modelsCache.models || [], cached: false, code: 'remote_error', error: 'Remote model list exceeded size limit.', status: 502 };
+                return listErr('remote_error', 'Remote model list exceeded size limit.', 502);
             }
             let parsed;
             try {
                 parsed = JSON.parse(text);
             } catch {
-                return { ok: false, models: modelsCache.models || [], cached: false, code: 'remote_error', error: 'Remote API returned invalid JSON for /models.', status: 502 };
+                return listErr('remote_error', 'Remote API returned invalid JSON for /models.', 502);
             }
             const models = parseModelListPayload(parsed);
             modelCtxMap.clear();
@@ -1144,26 +1129,15 @@ export function createRemoteEngine(rawCfg = {}, {
             modelsCache = { key: cacheKey, fetchedAt: Date.now(), lastAttemptAt: Date.now(), models };
             return { ok: true, models, cached: false };
         } catch (err) {
-            const mapped = mapRemoteUpstreamError({
-                err,
-                apiKey,
-                providerLabel: providerHost,
-                isPrivateEndpoint: parsedUrl.isPrivateEndpoint,
-                isAdmin: true,
-                isTry: false,
-            });
-            return {
-                ok: false,
-                models: modelsCache.models || [],
-                cached: false,
-                code: mapped.code,
-                error: mapped.error,
-                status: mapped.status,
-                ...(mapped.suggestedHostPort ? { suggestedHostPort: mapped.suggestedHostPort } : {}),
-            };
+            const mapped = mapError({ err });
+            return listErr(
+                mapped.code,
+                mapped.error,
+                mapped.status,
+                mapped.suggestedHostPort ? { suggestedHostPort: mapped.suggestedHostPort } : null,
+            );
         } finally {
-            activeControllers.delete(ctlEntry);
-            signal?.removeEventListener?.('abort', onOuterAbort);
+            cleanup();
         }
     }
 

@@ -9,10 +9,7 @@ import { createHash } from 'node:crypto';
 import { resolveUserPath } from '../../platform.mjs';
 import { pickExisting } from '../../util.mjs';
 import { createMtimeDirCache, resolveVoiceDataDir } from './anchors.mjs';
-import { SAY_TONES } from '../../../shared/prompt-presets.mjs';
-
-const deliveries = SAY_TONES.filter(t => t.voice === 'delivery').map(t => t.key);
-const deliveryKeys = SAY_TONES.filter(t => t.voice).map(t => t.key);
+import { DELIVERY_KEYS, VOICE_STYLE_KEYS } from '../../../shared/prompt-presets.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -99,7 +96,7 @@ export function dramaticTakes(id, base, styleMap, hash, manifest, perfConfig = u
     const { cues, seeds, openings, alarms, reactionLines } = voicePerfConfig(perfConfig);
     if (!Object.hasOwn(cues, id) || !cues[id] || typeof cues[id] !== 'object' || Array.isArray(cues[id])) return styleMap;
     const tuned = { ...styleMap };
-    for (const delivery of deliveries) {
+    for (const delivery of DELIVERY_KEYS) {
         const take = styleMap[delivery];
         if (!take) continue;
         const source = cues[id][delivery];
@@ -196,9 +193,7 @@ export function withBreath(wav, take) {
     try {
         breath = validateWav(take.readBreath(), 48044);
         validateWav(wav, 4 * 1024 * 1024);
-        const joined = Buffer.concat([breath, wav.subarray(44)]);
-        joined.writeUInt32LE(joined.length - 8, 4);
-        joined.writeUInt32LE(joined.length - 44, 40);
+        const joined = updateWavSize(Buffer.concat([breath, wav.subarray(44)]));
         wav.fill(0);
         return joined;
     } catch { return wav; }
@@ -476,7 +471,7 @@ function parseRawPresetsDir(resolvedDir) {
         if (!base) return [];
         const audition = checkedTake(p.audition, false, resolvedDir);
         const rawStyles = {};
-        for (const key of deliveryKeys) {
+        for (const key of VOICE_STYLE_KEYS) {
             const alternate = checkedTake(p.styles?.[key], true, resolvedDir);
             if (alternate) rawStyles[key] = alternate;
         }

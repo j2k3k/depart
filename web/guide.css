@@ -341,11 +341,6 @@
   border-color: var(--dep-selection-edge);
   color: var(--dep-accent);
 }
-.dep-guide-badge.is-try {
-  border-color: var(--dep-try-edge);
-  background: var(--dep-try-bg);
-  color: var(--dep-try);
-}
 
 .dep-guide-note {
   padding: 10px 12px;
@@ -355,10 +350,6 @@
   color: var(--dep-text);
   font-size: 13.5px;
   line-height: 1.5;
-}
-.dep-guide-note.is-try {
-  border-color: var(--dep-try-edge);
-  background: var(--dep-try-bg);
 }
 
 /* Keyboard keycaps */

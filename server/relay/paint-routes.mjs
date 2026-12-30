@@ -6,10 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sanitize from 'sanitize-filename';
-import { safeMkdirSync } from '../platform.mjs';
 import { isPathUnderParent, isSafeRegularFileUnderSync } from '../util.mjs';
-import { assertSafeExistingPath, tryResolveChatPath, safeErrMsg } from '../story-files.mjs';
-import { MEDIA_SANDBOX_CSP } from '../middleware/security.mjs';
+import { assertSafeExistingPath, sendSandboxedImage, tryResolveChatPath, safeErrMsg, writeSafeUserImage } from '../story-files.mjs';
 import { MEMORY_PICTURE_PREFIX } from './memory.mjs';
 import { readHeader } from './cleanup.mjs';
 import { sanitizePaintItem } from './painter.mjs';
@@ -382,13 +380,7 @@ export function registerPaintRoutes(router, { painter, engine, memory, userKey, 
                 }
                 : (name, bytes) => {
                     if (!fs.existsSync(storyFile)) throw new Error('The story was deleted');
-                    safeMkdirSync(dir, { mode: 0o700 });
-                    if (!isSafeRegularFileUnderSync(dirs.userImages, dir, { expect: 'dir' })) {
-                        throw new Error('Invalid image folder');
-                    }
-                    const target = path.join(dir, name);
-                    if (!isPathUnderParent(dirs.userImages, target)) throw new Error('Invalid image path');
-                    fs.writeFileSync(target, bytes, { flag: 'wx', mode: 0o600 });
+                    writeSafeUserImage(dirs.userImages, dir, path.join(dir, name), bytes);
                     return `user/images/${character}/${name}`;
                 });
         try {
@@ -425,17 +417,7 @@ export function registerPaintRoutes(router, { painter, engine, memory, userKey, 
         if (!STAGED_FILE_RE.test(file)) return response.sendStatus(404);
         const entry = getStagedEntry(userKey(request), file);
         if (!entry) return response.sendStatus(404);
-        const ext = detectImageExtension(entry.bytes);
-        const mime = ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : 'image/jpeg');
-        response.set({
-            'Content-Type': mime,
-            'Cache-Control': 'no-store',
-            'Content-Security-Policy': MEDIA_SANDBOX_CSP,
-            'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer',
-        });
-        response.removeHeader('ETag');
-        response.end(entry.bytes);
+        sendSandboxedImage(response, entry.bytes, detectImageExtension);
     });
 
     router.post('/paint/staged/commit', (request, response) => {
@@ -498,11 +480,7 @@ export function registerPaintRoutes(router, { painter, engine, memory, userKey, 
         const committed = {};
         try {
             for (const step of plan) {
-                safeMkdirSync(step.dir, { mode: 0o700 });
-                if (!isSafeRegularFileUnderSync(dirs.userImages, step.dir, { expect: 'dir' })) {
-                    throw Object.assign(new Error('Invalid image folder'), { status: 400 });
-                }
-                fs.writeFileSync(step.target, step.entry.bytes, { flag: 'wx', mode: 0o600 });
+                writeSafeUserImage(dirs.userImages, step.dir, step.target, step.entry.bytes);
                 writtenTargets.push(step.target);
                 committed[step.rawUrl] = `user/images/${step.character}/${step.fileName}`;
             }

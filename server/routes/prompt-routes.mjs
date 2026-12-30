@@ -19,6 +19,19 @@ import {
 } from '../story-files.mjs';
 
 const MAX_CUSTOM_GRAMMAR_CHARS = 16384;
+const PUBLIC_ROUTE_ERROR_CODES = new Set(['remote-tries-blocked', 'local_unavailable', 'no_engine']);
+
+function sendPromptRouteError(req, res, err, fallback, {
+    tryFallback = fallback, defaultStatus = 500, ignoreAbort = false, fixedStatus = 0, includeCode = true,
+} = {}) {
+    if (ignoreAbort && (err?.name === 'AbortError' || res.writableEnded)) return;
+    const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
+    const code = includeCode && typeof err?.code === 'string' && err.code ? err.code : '';
+    const safeMsg = (code && PUBLIC_ROUTE_ERROR_CODES.has(code))
+        ? err.message
+        : (isTry ? tryFallback : safeErrMsg(err, fallback));
+    return res.status(fixedStatus || err?.status || defaultStatus).json({ error: safeMsg, ...(code ? { code } : {}) });
+}
 
 function isCompatBackend(relay) {
     return relay?.engine?.capabilities ? !relay.engine.capabilities.canSwitch : relay?.backend === 'openai-compat';
@@ -430,12 +443,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 capabilities: built.capabilities,
             });
         } catch (err) {
-            const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
-            const code = typeof err?.code === 'string' && err.code ? err.code : '';
-            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable' || code === 'no_engine')
-                ? err.message
-                : (isTry ? 'Prompt build failed' : safeErrMsg(err, 'Prompt build failed'));
-            return res.status(err.status || 500).json({ error: safeMsg, ...(code ? { code } : {}) });
+            return sendPromptRouteError(req, res, err, 'Prompt build failed');
         }
     });
 
@@ -581,9 +589,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             if (!upstream.ok) return res.status(upstream.status).end();
             return jumpResult ? res.json(jumpResult) : res.status(204).end();
         } catch (err) {
-            if (err?.name === 'AbortError' || res.writableEnded) return;
-            const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
-            return res.status(502).json({ error: isTry ? 'Pre-read unavailable' : safeErrMsg(err, 'Pre-read failed') });
+            return sendPromptRouteError(req, res, err, 'Pre-read failed', { tryFallback: 'Pre-read unavailable', fixedStatus: 502, ignoreAbort: true, includeCode: false });
         }
     });
 
@@ -677,13 +683,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 ...(grammar ? { usedGrammar: out.usedGrammar, grammarFallback: out.fellBack } : {}),
             });
         } catch (err) {
-            if (err?.name === 'AbortError' || res.writableEnded) return;
-            const isTry = !!(req.body?.tryId || req.headers['x-depart-try'] === '1');
-            const code = typeof err?.code === 'string' && err.code ? err.code : '';
-            const safeMsg = (code === 'remote-tries-blocked' || code === 'local_unavailable' || code === 'no_engine')
-                ? err.message
-                : (isTry ? 'Helper unavailable' : safeErrMsg(err, 'Helper failed'));
-            return res.status(err.status || 502).json({ error: safeMsg, ...(code ? { code } : {}) });
+            return sendPromptRouteError(req, res, err, 'Helper failed', { tryFallback: 'Helper unavailable', defaultStatus: 502, ignoreAbort: true });
         }
     });
 

@@ -39,7 +39,6 @@ ALLOWED_LANGUAGES = frozenset({
 })
 MAX_WAV_BYTES = 1024 * 1024
 DRAMATIC_DELIVERIES = frozenset({"yell", "beg", "cry", "scream", "pain", "gasp", "whine", "sob"})
-EVERYDAY_DELIVERIES = frozenset({"flirty", "playful", "tender", "warm", "angry", "scowl", "shy", "excited", "amused", "tearful"})
 SOFTEN_EXCLUDE = frozenset({"sob", "cry", "gasp", "whisper"})
 
 
@@ -113,9 +112,7 @@ def _similarity_tier(delivery, x_vector_only=False):
         return "whisper"
     if delivery in DRAMATIC_DELIVERIES:
         return "dramatic"
-    if delivery in EVERYDAY_DELIVERIES or x_vector_only:
-        return "everyday"
-    if delivery:
+    if delivery or x_vector_only:
         return "everyday"
     return "calm"
 

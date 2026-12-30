@@ -12,7 +12,7 @@
  */
 import { storyToText } from '../../shared/lib/text.js';
 import { storyRecap } from '../../shared/lib/memory.js';
-import { html } from './html.js';
+import { html, copyText } from './html.js';
 import { readingList, openFinder } from './finder.js';
 import { createSyncController } from './sync.js';
 import { isAppLocked } from './gate-ui.js';
@@ -62,6 +62,16 @@ export function createExtrasController({
     let activeFinder = null;
 
     const isLockedOrBecameHidden = (wasHidden = false) => isAppLocked({ includeHidden: !wasHidden });
+
+    async function copyWithToast(value, okMsg) {
+        const wasHidden = !!globalThis.document?.hidden;
+        const isLocked = () => isLockedOrBecameHidden(wasHidden);
+        if (await copyText(value, { isLocked })) {
+            toast(okMsg, 'ok');
+        } else if (!isLocked()) {
+            toast('Could not access clipboard', 'error');
+        }
+    }
 
     function reportEvent(category, code) {
         const cat = ALLOWED_CATEGORIES.has(String(category || '')) ? String(category) : 'app';
@@ -150,19 +160,7 @@ export function createExtrasController({
                 { label: 'Close', onClick: close => close() },
                 {
                     label: 'Copy text',
-                    onClick: async () => {
-                        const wasHidden = !!globalThis.document?.hidden;
-                        try {
-                            await navigator.clipboard.writeText(plain);
-                            if (!isLockedOrBecameHidden(wasHidden)) toast('Story copied to clipboard', 'ok');
-                        } catch {
-                            if (isLockedOrBecameHidden(wasHidden)) return;
-                            const ta = document.getElementById('sharePreview');
-                            ta?.select();
-                            document.execCommand?.('copy');
-                            toast('Copied text', 'ok');
-                        }
-                    },
+                    onClick: () => copyWithToast(plain, 'Story copied to clipboard'),
                 },
                 {
                     label: 'Download .txt',
@@ -313,15 +311,7 @@ export function createExtrasController({
                 {
                     label: 'Copy report',
                     primary: true,
-                    onClick: async () => {
-                        const wasHidden = !!globalThis.document?.hidden;
-                        try {
-                            await navigator.clipboard.writeText(text);
-                            if (!isLockedOrBecameHidden(wasHidden)) toast('Scrubbed report copied', 'ok');
-                        } catch {
-                            if (!isLockedOrBecameHidden(wasHidden)) toast('Could not access clipboard', 'error');
-                        }
-                    },
+                    onClick: () => copyWithToast(text, 'Scrubbed report copied'),
                 },
             ],
         });

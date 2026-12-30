@@ -18,10 +18,10 @@ const ALLOWED_ACTIONS = new Set(['save', 'rename', 'delete', 'import', 'keep']);
 const OPAQUE_STAMP_RE = /^[0-9:]{1,64}$/;
 const OPAQUE_REV_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
-export const DEFAULT_MAX_EVENT_STREAMS = 32;
-export const DEFAULT_MAX_USER_EVENT_STREAMS = 6;
-export const DEFAULT_ADMIN_EVENT_RESERVE = 6;
-export const DEFAULT_KEEPALIVE_MS = 25_000;
+const DEFAULT_MAX_EVENT_STREAMS = 32;
+const DEFAULT_MAX_USER_EVENT_STREAMS = 6;
+const DEFAULT_ADMIN_EVENT_RESERVE = 6;
+const DEFAULT_KEEPALIVE_MS = 25_000;
 
 function sanitizePayload(type, raw, seq) {
     const out = { type, seq, at: Date.now() };

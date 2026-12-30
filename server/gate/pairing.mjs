@@ -21,16 +21,16 @@ import { sha256, sha256hex, unlinkRegularFileSync } from './crypto-utils.mjs';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous symbols (no 0/O/1/I)
 const CODE_LEN = 16; // 16 * 5 = 80 bits entropy
-export const DEFAULT_REPAIR_TTL_MS = 5 * 60000;
-export const MAX_REPAIR_TTL_MS = 10 * 60000;
-export const DEFAULT_INVITE_TTL_MS = 24 * 60 * 60000;
-export const MAX_INVITE_TTL_MS = 72 * 60 * 60000;
+const DEFAULT_REPAIR_TTL_MS = 5 * 60000;
+const MAX_REPAIR_TTL_MS = 10 * 60000;
+const DEFAULT_INVITE_TTL_MS = 24 * 60 * 60000;
+const MAX_INVITE_TTL_MS = 72 * 60 * 60000;
 
 export function pairFilePath(statePath) {
     return path.join(path.dirname(statePath), 'pair.json');
 }
 
-export function normalizePairCode(raw) {
+function normalizePairCode(raw) {
     const cleaned = String(raw || '').toUpperCase().replace(/[\s-]+/g, '');
     if (cleaned.length !== CODE_LEN) return '';
     for (let i = 0; i < cleaned.length; i++) {
@@ -39,7 +39,7 @@ export function normalizePairCode(raw) {
     return cleaned;
 }
 
-export function formatPairCode(normalized) {
+function formatPairCode(normalized) {
     return String(normalized || '').replace(/(.{4})(?=.)/g, '$1-');
 }
 

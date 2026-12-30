@@ -1,6 +1,6 @@
 /** Story Card evidence, drafting and prompt composition. No browser, storage or network dependencies. */
 import {
-    capitalize, classifyMessage, FRESH_STOP, NOT_NAMES_ALONE, parseCardDraft, stripFencedOutput, stripThinkingTags,
+    capitalize, classifyMessage, collapseCtrlWhitespace, FRESH_STOP, NOT_NAMES_ALONE, parseCardDraft, stripFencedOutput, stripThinkingTags,
     TITLE_ABBREV_SRC, wordBoundaryRegex,
 } from './text.js';
 import { cardNames, cardEvidence, mentionSentences, isStructuredCard } from './memory.js';
@@ -15,6 +15,31 @@ export const CARD_CAST_FIELDS = Object.freeze([
     'depart_scale', 'depart_scale_note', 'depart_expression_cues', 'depart_mood_words', 'depart_delivery_mood_words',
 ]);
 
+function sanitizeMoodWordMap(rawMap, { normalizeKey, isSafeKey }) {
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return null;
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(rawMap)) {
+        if (count >= 16) break;
+        const key = normalizeKey(k);
+        if (!isSafeKey(key)) continue;
+        const words = parseMoodWords(v, { maxWords: 16, maxWordLen: 40 });
+        if (!words.length) continue;
+        const kept = [];
+        let len = 0;
+        for (const w of words) {
+            const nextLen = len ? len + 2 + w.length : w.length;
+            if (nextLen > 240) break;
+            kept.push(w);
+            len = nextLen;
+        }
+        if (!kept.length) continue;
+        out[key] = kept.join(', ');
+        count++;
+    }
+    return count > 0 ? out : null;
+}
+
 /**
  * Validates and sanitizes optional Cast & Portrait Studio Story Card fields,
  * omitting any empty or unrecognized keys so saved Story Cards have zero bloat.
@@ -26,63 +51,23 @@ export function sanitizeCardCastFields(raw) {
     const scale = typeof raw.depart_scale === 'string' ? raw.depart_scale.trim().toLowerCase() : '';
     if (scale && Object.hasOwn(CHARACTER_SCALES, scale)) out.depart_scale = scale;
 
-    const scaleNote = typeof raw.depart_scale_note === 'string'
-        ? raw.depart_scale_note.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
-        : '';
+    const scaleNote = typeof raw.depart_scale_note === 'string' ? collapseCtrlWhitespace(raw.depart_scale_note, 120) : '';
     if (scaleNote) out.depart_scale_note = scaleNote;
 
-    const exprCues = typeof raw.depart_expression_cues === 'string'
-        ? raw.depart_expression_cues.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
-        : '';
+    const exprCues = typeof raw.depart_expression_cues === 'string' ? collapseCtrlWhitespace(raw.depart_expression_cues, 300) : '';
     if (exprCues) out.depart_expression_cues = exprCues;
 
-    if (raw.depart_mood_words && typeof raw.depart_mood_words === 'object' && !Array.isArray(raw.depart_mood_words)) {
-        const moodMap = {};
-        let count = 0;
-        for (const [k, v] of Object.entries(raw.depart_mood_words)) {
-            if (count >= 16) break;
-            const key = String(k || '').trim();
-            if (!isSafeAltRefKey(key)) continue;
-            const words = parseMoodWords(v, { maxWords: 16, maxWordLen: 40 });
-            if (!words.length) continue;
-            const kept = [];
-            let len = 0;
-            for (const w of words) {
-                const nextLen = len ? len + 2 + w.length : w.length;
-                if (nextLen > 240) break;
-                kept.push(w);
-                len = nextLen;
-            }
-            if (!kept.length) continue;
-            moodMap[key] = kept.join(', ');
-            count++;
-        }
-        if (count > 0) out.depart_mood_words = moodMap;
-    }
+    const moodMap = sanitizeMoodWordMap(raw.depart_mood_words, {
+        normalizeKey: k => String(k || '').trim(),
+        isSafeKey: isSafeAltRefKey,
+    });
+    if (moodMap) out.depart_mood_words = moodMap;
 
-    if (raw.depart_delivery_mood_words && typeof raw.depart_delivery_mood_words === 'object' && !Array.isArray(raw.depart_delivery_mood_words)) {
-        const deliveryMap = {};
-        let count = 0;
-        for (const [k, v] of Object.entries(raw.depart_delivery_mood_words)) {
-            if (count >= 16) break;
-            const key = String(k || '').trim().toLowerCase();
-            if (!isSafeDeliverySlotKey(key)) continue;
-            const words = parseMoodWords(v, { maxWords: 16, maxWordLen: 40 });
-            if (!words.length) continue;
-            const kept = [];
-            let len = 0;
-            for (const w of words) {
-                const nextLen = len ? len + 2 + w.length : w.length;
-                if (nextLen > 240) break;
-                kept.push(w);
-                len = nextLen;
-            }
-            if (!kept.length) continue;
-            deliveryMap[key] = kept.join(', ');
-            count++;
-        }
-        if (count > 0) out.depart_delivery_mood_words = deliveryMap;
-    }
+    const deliveryMap = sanitizeMoodWordMap(raw.depart_delivery_mood_words, {
+        normalizeKey: k => String(k || '').trim().toLowerCase(),
+        isSafeKey: isSafeDeliverySlotKey,
+    });
+    if (deliveryMap) out.depart_delivery_mood_words = deliveryMap;
     return out;
 }
 

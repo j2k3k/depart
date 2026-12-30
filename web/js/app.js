@@ -213,7 +213,7 @@ const painter = createPainterController({
 
 const continuity = createContinuityController({
     store, toast, runFaithfulHelper: turnRunner.runFaithfulHelper,
-    persistStory: persistCurrentStory, persistBook: persistCurrentBook,
+    persistStory: persistCurrentStory,
     onRenderTools: () => {
         tools.render({ preserveActiveForm: true, onlyTab: 'memory' });
         if (store.state.ui.sceneOpen) sceneDrawer.render();

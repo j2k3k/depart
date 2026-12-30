@@ -1,4 +1,4 @@
-// Build with swiftc -O voice-tone.swift -o ../../.depart-tts.noindex/voice-tone
+// Build from the repository root with swiftc -O server/relay/voice/apple/voice-tone.swift -o .depart-tts.noindex/voice-tone
 // One story per process. A fresh session per line, including within a single plan.
 import Foundation
 import FoundationModels

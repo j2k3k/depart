@@ -2,8 +2,15 @@
  * Pure view helpers and step HTML templates for the unified Guided Setup Walkthrough (`/help#setup`).
  * Keeps rendering cleanly separated from state/network logic in `web/js/help.js`.
  */
-import { LOCAL_LLM_PRESETS, recommendModelsForMemory } from '../../shared/lib/recommended-models.js';
-import { REMOTE_PROVIDER_LIST, getRemoteProvider } from '../../shared/lib/remote-providers.js';
+import {
+    LOCAL_LLM_PRESETS,
+    LOCAL_LLM_PRESET_HINTS,
+    formatBytes,
+    formatHardwareSummary,
+    pickRecommendedStoryModels,
+    recommendModelsForMemory,
+} from '../../shared/lib/recommended-models.js';
+import { REMOTE_PROVIDER_LIST, filterRemoteModels, getRemoteProvider } from '../../shared/lib/remote-providers.js';
 import { parseLoopbackUrl } from '../../shared/lib/loopback.js';
 import { describeVoiceOption } from '../../shared/lib/voice-traits.js';
 import { html } from './html.js';
@@ -14,21 +21,6 @@ const VOICE_PREVIEW_QUOTE = 'The brass lantern swings gently in the evening mist
 
 export function isAppleSilicon(hw) {
     return hw?.platform === 'darwin' && hw?.arch !== 'x64';
-}
-
-function platformSummary(hw) {
-    if (!hw) return '';
-    const os = hw.platform === 'darwin'
-        ? (hw.arch === 'arm64' ? 'macOS · Apple Silicon' : 'macOS (Intel)')
-        : (hw.platform === 'win32' ? 'Windows' : (hw.platform === 'linux' ? 'Linux' : hw.platform || ''));
-    return [os, hw.totalMemoryGB ? `${hw.totalMemoryGB} GB RAM` : ''].filter(Boolean).join(' · ');
-}
-
-function formatSize(bytes) {
-    const n = Number(bytes) || 0;
-    if (n <= 0) return '0 MB';
-    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
-    return `${(n / 1048576).toFixed(1)} MB`;
 }
 
 function msgClass(msg) {
@@ -50,8 +42,8 @@ export function renderDownloadBanner(download) {
     if (!download || download.state === 'idle') return '';
     if (download.state === 'running') {
         const sizeLine = download.total > 0
-            ? `${formatSize(download.received)} / ${formatSize(download.total)} (${download.pct}%)`
-            : formatSize(download.received);
+            ? `${formatBytes(download.received)} / ${formatBytes(download.total)} (${download.pct}%)`
+            : formatBytes(download.received);
         return html`<div class="dep-setup-dl">
             <div class="dep-card-row">
                 <strong>${download.verifying ? `Checking ${download.label}. This can take a minute…` : `Downloading ${download.label}…`}</strong>
@@ -98,9 +90,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
     const rec = hw
         ? recommendModelsForMemory(hw.totalMemoryGB, { backend: storyDraft.preset, platform: hw.platform, arch: hw.arch })
         : recommendModelsForMemory(null, { backend: storyDraft.preset });
-    const picks = rec.models.filter(m => m.supportsBackend !== false);
-    const fitting = picks.filter(m => m.fits);
-    const shownModels = (fitting.length ? fitting : picks.slice(-2)).slice(0, 3);
+    const shownModels = pickRecommendedStoryModels(rec, 3, { fallbackTail: 2 });
     const storyMode = apiDraft?.mode || 'local'; // 'local' | 'hybrid' | 'api'
     const showLocalSection = storyMode !== 'api';
     const showApiSection = storyMode !== 'local';
@@ -115,12 +105,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
     const apiPreset = getRemoteProvider(apiDraft?.provider || 'openrouter');
     const privateHosts = Array.isArray(data?.api?.privateHosts) ? data.api.privateHosts : [];
     const apiModels = Array.isArray(apiDraft?.discoveredModels) ? apiDraft.discoveredModels : [];
-    const apiQuery = String(apiDraft?.modelFilter || '').trim().toLowerCase();
-    const apiTokens = apiQuery ? apiQuery.split(/\s+/).filter(Boolean) : [];
-    const filteredApiModels = apiTokens.length
-        ? apiModels.filter(m => apiTokens.every(t => `${m.id || ''} ${m.name || ''}`.toLowerCase().includes(t)))
-        : apiModels;
-    const shownApiModels = filteredApiModels.slice(0, 40);
+    const { items: shownApiModels, totalMatched: filteredApiCount } = filterRemoteModels(apiModels, apiDraft?.modelFilter, 40);
     const starterApiModels = apiPreset.starterModels || [];
 
     const starterModelsBlock = html`<div class="dep-setup-block">
@@ -235,7 +220,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
                 </div>
             </div>
             ${(apiModels.length > 0 || starterApiModels.length > 0) && html`<div class="dep-field">
-                <label for="hsApiModelFilter">Quick-pick model (${apiModels.length ? `showing ${shownApiModels.length} of ${filteredApiModels.length}` : 'suggested starters'})</label>
+                <label for="hsApiModelFilter">Quick-pick model (${apiModels.length ? `showing ${shownApiModels.length} of ${filteredApiCount}` : 'suggested starters'})</label>
                 ${apiModels.length > 0 && html`<input id="hsApiModelFilter" class="dep-input dep-mono" type="search" style="font-size:16px;" value="${apiDraft.modelFilter || ''}" placeholder="Filter models…" />`}
                 <div class="dep-model-picker-list" style="max-height:220px;">
                     ${(apiModels.length ? shownApiModels : starterApiModels.map(id => ({ id, contextLength: 0 }))).map(m => html`
@@ -298,7 +283,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
             </div>
             <div class="dep-row-wrap dep-items-center">
                 ${canLaunchLocal && !activeHit?.authRequired && !engineStarting && html`<button type="button" class="dep-btn dep-btn-sm dep-btn-primary" data-act="start-engine" ${navBusy || dlBusy ? 'disabled' : ''}>Start Story AI now</button>`}
-                ${hw && html`<span class="dep-muted dep-text-xs">${platformSummary(hw)} · ${rec.tierLabel}</span>`}
+                ${hw && html`<span class="dep-muted dep-text-xs">${formatHardwareSummary(hw)} \u00b7 ${rec.tierLabel}</span>`}
             </div>
         </div>`}
 
@@ -354,10 +339,7 @@ export function renderStoryStep({ data, storyDraft, apiDraft, download, engineLa
                             <strong>${p.label}</strong>
                             ${p.recommended && html`<span class="dep-setup-pill is-ready">Recommended</span>`}
                         </div>
-                        <div class="dep-muted dep-text-xs">${p.id === 'koboldcpp'
-                            ? 'Best overall: automatic model switching & Try Guard.'
-                            : (p.id === 'ollama' ? 'Ollama local server (port 11434).'
-                                : (p.id === 'lmstudio' ? 'LM Studio local server (port 1234).' : 'llama.cpp server (port 8080).'))}</div>
+                        <div class="dep-muted dep-text-xs">${LOCAL_LLM_PRESET_HINTS[p.id]?.short || LOCAL_LLM_PRESET_HINTS['llama-server'].short}</div>
                     </button>`)}
                 </div>
                 <div class="dep-grid-2">

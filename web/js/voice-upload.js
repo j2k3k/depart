@@ -10,6 +10,7 @@
  */
 import { isAppLocked } from './gate-ui.js';
 import { html } from './html.js';
+import { bytesToBase64 } from '../../shared/lib/text.js';
 
 const VOICE_UPLOAD_ACCEPT = 'audio/*,.wav,.mp3,.m4a,.mp4,.aac,.caf,.flac,.ogg,.webm,audio/mp4,audio/x-m4a,audio/mpeg,audio/wav,audio/aac,audio/x-caf,audio/ogg,audio/webm';
 const MAX_COMPRESSED_FILE_BYTES = 5 * 1024 * 1024;
@@ -143,15 +144,6 @@ export function encodeCanonicalWav24k(monoInput, srcRate, { startSec = 0, durati
     } finally {
         filtered.fill(0);
     }
-}
-
-function uint8ToBase64(bytes) {
-    let bin = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(bin);
 }
 
 async function decodeAudioBlob(blob, fileName = '') {
@@ -428,7 +420,7 @@ export function openVoiceUploadModal({
                             maxSec: maxDurationSec,
                         });
                         wavBytes = encoded.wav;
-                        const wavBase64 = uint8ToBase64(wavBytes);
+                        const wavBase64 = bytesToBase64(wavBytes);
                         uploadCtl = new AbortController();
                         const res = await uploadRequest({
                             wavBase64,

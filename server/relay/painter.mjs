@@ -433,15 +433,64 @@ export function createPainter(o) {
         };
         warmDaemon = daemon;
 
-        let buf = '';
         child.stdin.on('error', () => { /* early exit may close stdin */ });
-        child.stdout.on('data', (d) => {
-            buf += d.toString('utf8');
-            if (buf.length > 32 * 1024 * 1024) {
-                const err = new Error('Painter output too large');
+        attachNdjsonStdout(child.stdout, {
+            onOverflow: (err) => {
                 if (!isReady) { isReady = true; clearTimeout(readyTimer); rejectReady(err); }
                 daemon.activeHandler?.onFatal?.(err);
                 safeKill(child, 'SIGKILL');
+            },
+            onEvent: (ev) => {
+                if (ev.event === 'ready') {
+                    if (!isReady) {
+                        isReady = true;
+                        clearTimeout(readyTimer);
+                        resolveReady();
+                    }
+                    return;
+                }
+                if (ev.event === 'bye') return;
+                daemon.activeHandler?.onEvent?.(ev);
+            },
+        });
+        child.stderr?.on('data', (d) => {
+            daemon.errTail = (daemon.errTail + d.toString('utf8')).slice(-600);
+        });
+        const finishDaemon = (code, err) => {
+            clearTimeout(readyTimer);
+            if (!isReady) {
+                isReady = true;
+                if (err) rejectReady(err);
+                else {
+                    const detail = lastDetailLine(daemon.errTail) || 'no details';
+                    rejectReady(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
+                }
+            }
+            if (warmDaemon === daemon) warmDaemon = null;
+            daemon.activeHandler?.onClose?.(code, err);
+            cleanupScratch(daemon.scratch);
+            daemon.scratch = '';
+            resolveClosed();
+            notifyWarmReleased();
+        };
+        child.on('error', (err) => finishDaemon(null, err));
+        child.on('close', (code) => finishDaemon(code, null));
+
+        await readyPromise;
+        return daemon;
+    }
+
+    function lastDetailLine(text) {
+        return String(text || '').split('\n').filter(Boolean).slice(-1)[0] || '';
+    }
+
+    function attachNdjsonStdout(stdout, { shouldIgnore = null, onOverflow, onEvent }) {
+        let buf = '';
+        stdout.on('data', (d) => {
+            if (shouldIgnore?.()) return;
+            buf += d.toString('utf8');
+            if (buf.length > 32 * 1024 * 1024) {
+                onOverflow(new Error('Painter output too large'));
                 return;
             }
             let i;
@@ -451,63 +500,76 @@ export function createPainter(o) {
                 if (!line) continue;
                 let ev;
                 try { ev = JSON.parse(line); } catch { continue; }
-                if (ev.event === 'ready') {
-                    if (!isReady) {
-                        isReady = true;
-                        clearTimeout(readyTimer);
-                        resolveReady();
-                    }
-                    continue;
-                }
-                if (ev.event === 'bye' || ev.event === 'unloaded') continue;
-                daemon.activeHandler?.onEvent?.(ev);
+                if (onEvent(ev)) return;
             }
         });
-        child.stderr?.on('data', (d) => {
-            daemon.errTail = (daemon.errTail + d.toString('utf8')).slice(-600);
-        });
-        child.on('error', (err) => {
-            clearTimeout(readyTimer);
-            if (!isReady) { isReady = true; rejectReady(err); }
-            if (warmDaemon === daemon) warmDaemon = null;
-            daemon.activeHandler?.onClose?.(null, err);
-            cleanupScratch(daemon.scratch);
-            daemon.scratch = '';
-            resolveClosed();
-            notifyWarmReleased();
-        });
-        child.on('close', (code) => {
-            clearTimeout(readyTimer);
-            if (!isReady) {
-                isReady = true;
-                const detail = daemon.errTail.split('\n').filter(Boolean).slice(-1)[0] || 'no details';
-                rejectReady(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
-            }
-            if (warmDaemon === daemon) warmDaemon = null;
-            daemon.activeHandler?.onClose?.(code, null);
-            cleanupScratch(daemon.scratch);
-            daemon.scratch = '';
-            resolveClosed();
-            notifyWarmReleased();
-        });
+    }
 
-        await readyPromise;
-        return daemon;
+    function createPaintEventHandler(job, { isStopped, onYield, onFinished = null }) {
+        const stamp = paintTimestampSlug();
+        const names = new Map(job.items.map((it) => [it.id, `depart-${stamp}-${++job._fileSeq}-${it.seed}.jpg`]));
+        const completedIds = new Set();
+        let preempted = false;
+        let fatalMsg = '';
+
+        const maybeYield = () => {
+            if (completedIds.size >= job.items.length || !engine?.hasForegroundWaiters?.()) return false;
+            if (preempted || isStopped()) return false;
+            const remaining = job.items.filter(x => !completedIds.has(x.id));
+            if (!remaining.length) return false;
+            preempted = true;
+            job.items = remaining;
+            job._yielded = true;
+            onYield();
+            return true;
+        };
+
+        const handleEvent = (ev) => {
+            if (isStopped() || job.cancelled || preempted) return false;
+            if (ev.event === 'loaded') {
+                setPhase(job, 'painting');
+            } else if (ev.event === 'done') {
+                const it = job.items.find(x => x.id === ev.id);
+                if (it) completedIds.add(it.id);
+                try {
+                    if (!it || typeof ev.jpeg !== 'string') throw new Error('The painter sent no picture');
+                    const url = job.save(names.get(it.id), Buffer.from(ev.jpeg, 'base64'));
+                    job.results.push({ id: ev.id, url, seed: it.seed, seconds: ev.seconds, ...(ev.engine ? { engine: String(ev.engine) } : {}) });
+                } catch (error) {
+                    job.failed.push({ id: ev.id, message: redactJobError(job, error, { maxLen: 200 }) });
+                }
+                return maybeYield();
+            } else if (ev.event === 'error') {
+                if (ev.id) completedIds.add(ev.id);
+                job.failed.push({ id: ev.id, message: redactJobError(job, ev.message || '', { maxLen: 200 }) });
+                return maybeYield();
+            } else if (ev.event === 'fatal') {
+                fatalMsg = String(ev.message || '');
+            } else if (ev.event === 'finished' && onFinished) {
+                onFinished(fatalMsg);
+            }
+            return false;
+        };
+
+        return {
+            handleEvent,
+            isPreempted: () => preempted,
+            formatExitError(code, errTail) {
+                const detail = job.tryId ? 'no details' : (fatalMsg || lastDetailLine(errTail) || 'no details');
+                return new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300));
+            },
+        };
     }
 
     async function runDaemonPaintJob(job) {
         const batchStarted = Date.now();
         const deadline = batchStarted + T.base + T.perItem * job.items.length;
-        const completedIds = new Set();
-        let preempted = false;
         let daemon = null;
         try {
             const alreadyWarm = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
             setPhase(job, alreadyWarm ? 'painting' : 'loading-painter');
             daemon = await ensureWarmDaemon();
             if (job.cancelled) throw new Error('Cancelled');
-            const stamp = paintTimestampSlug();
-            const names = new Map(job.items.map((it) => [it.id, `depart-${stamp}-${++job._fileSeq}-${it.seed}.jpg`]));
             daemon.errTail = '';
             daemon.lastUser = job.user;
             daemon.lastTryId = job.tryId || '';
@@ -515,7 +577,6 @@ export function createPainter(o) {
 
             await new Promise((resolve, reject) => {
                 let settled = false;
-                let fatalMsg = '';
                 const finish = (err = null) => {
                     if (settled) return;
                     settled = true;
@@ -525,15 +586,17 @@ export function createPainter(o) {
                     if (err) reject(err);
                     else resolve();
                 };
-                const yieldBetweenItems = () => {
-                    if (preempted || settled) return;
-                    const remaining = job.items.filter(x => !completedIds.has(x.id));
-                    if (!remaining.length) return;
-                    preempted = true;
-                    job.items = remaining;
-                    job._yielded = true;
-                    void stopWarmDaemon({ force: true }).finally(() => finish());
-                };
+                const events = createPaintEventHandler(job, {
+                    isStopped: () => settled,
+                    onYield: () => { void stopWarmDaemon({ force: true }).finally(() => finish()); },
+                    onFinished: (fatal) => {
+                        if (fatal && !job.results.length) {
+                            return finish(new Error(redactJobError(job, fatal, { fallback: 'Painting failed' })));
+                        }
+                        job.items = [];
+                        finish();
+                    },
+                });
                 const timer = setTimeout(() => {
                     void stopWarmDaemon({ force: true });
                     finish(new Error('Painting took too long'));
@@ -545,51 +608,15 @@ export function createPainter(o) {
                         finish(err);
                     },
                     onClose(code, err) {
-                        if (preempted) return finish();
+                        if (events.isPreempted()) return finish();
                         if (job.cancelled) return finish(new Error('Cancelled'));
                         if (err) return finish(err);
-                        if (!job.results.length) {
-                            const detail = job.tryId
-                                ? 'no details'
-                                : (fatalMsg || daemon.errTail.split('\n').filter(Boolean).slice(-1)[0] || 'no details');
-                            return finish(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
-                        }
+                        if (!job.results.length) return finish(events.formatExitError(code, daemon.errTail));
                         job.items = [];
                         finish();
                     },
                     onEvent(ev) {
-                        if (settled || job.cancelled || preempted) return;
-                        if (ev.event === 'loaded') setPhase(job, 'painting');
-                        else if (ev.event === 'done') {
-                            const it = job.items.find(x => x.id === ev.id);
-                            if (it) completedIds.add(it.id);
-                            try {
-                                if (!it || typeof ev.jpeg !== 'string') throw new Error('The painter sent no picture');
-                                const url = job.save(names.get(it.id), Buffer.from(ev.jpeg, 'base64'));
-                                job.results.push({ id: ev.id, url, seed: it.seed, seconds: ev.seconds, ...(ev.engine ? { engine: String(ev.engine) } : {}) });
-                            } catch (error) {
-                                job.failed.push({ id: ev.id, message: redactJobError(job, error, { maxLen: 200 }) });
-                            }
-                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
-                                yieldBetweenItems();
-                                return;
-                            }
-                        } else if (ev.event === 'error') {
-                            if (ev.id) completedIds.add(ev.id);
-                            job.failed.push({ id: ev.id, message: redactJobError(job, ev.message || '', { maxLen: 200 }) });
-                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
-                                yieldBetweenItems();
-                                return;
-                            }
-                        } else if (ev.event === 'fatal') {
-                            fatalMsg = String(ev.message || '');
-                        } else if (ev.event === 'finished') {
-                            if (fatalMsg && !job.results.length) {
-                                return finish(new Error(redactJobError(job, fatalMsg, { fallback: 'Painting failed' })));
-                            }
-                            job.items = [];
-                            finish();
-                        }
+                        events.handleEvent(ev);
                     },
                 };
                 daemon.activeHandler = handler;
@@ -612,12 +639,8 @@ export function createPainter(o) {
         const deadline = batchStarted + T.base + T.perItem * job.items.length;
         let child = null;
         let scratch = '';
-        const completedIds = new Set();
-        let preempted = false;
         try {
             setPhase(job, 'loading-painter');
-            const stamp = paintTimestampSlug();
-            const names = new Map(job.items.map((it) => [it.id, `depart-${stamp}-${++job._fileSeq}-${it.seed}.jpg`]));
             scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-paint-'));
             safeChmodSync(scratch, 0o700);
             const paintEnv = buildPainterEnv(scratch);
@@ -629,7 +652,6 @@ export function createPainter(o) {
                 });
                 job.child = child;
                 child.stdin.on('error', () => { /* early exit may close stdin before write finishes */ });
-                let buf = '';
                 let errTail = '';
                 let abortErr = null;
                 let killFallback = null;
@@ -641,53 +663,18 @@ export function createPainter(o) {
                     killFallback = setTimeout(() => reject(abortErr), 5000);
                     killFallback.unref?.();
                 };
-                const yieldBetweenItems = () => {
-                    if (preempted || abortErr) return;
-                    const remaining = job.items.filter(x => !completedIds.has(x.id));
-                    if (!remaining.length) return;
-                    preempted = true;
-                    job.items = remaining;
-                    job._yielded = true;
-                    clearTimeout(killFallback);
-                    killFallback = terminateWithEscalation(child, 1500);
-                };
+                const events = createPaintEventHandler(job, {
+                    isStopped: () => Boolean(abortErr),
+                    onYield: () => {
+                        clearTimeout(killFallback);
+                        killFallback = terminateWithEscalation(child, 1500);
+                    },
+                });
                 const timer = setTimeout(() => failAndWaitClose(new Error('Painting took too long')), Math.max(1000, deadline - Date.now()));
-                child.stdout.on('data', (d) => {
-                    if (abortErr || preempted) return;
-                    buf += d.toString('utf8');
-                    if (buf.length > 32 * 1024 * 1024) { failAndWaitClose(new Error('Painter output too large')); return; }
-                    let i;
-                    while ((i = buf.indexOf('\n')) >= 0) {
-                        const line = buf.slice(0, i).trim();
-                        buf = buf.slice(i + 1);
-                        if (!line) continue;
-                        let ev;
-                        try { ev = JSON.parse(line); } catch { continue; }
-                        if (job.cancelled || preempted) continue;
-                        if (ev.event === 'loaded') setPhase(job, 'painting');
-                        else if (ev.event === 'done') {
-                            const it = job.items.find(x => x.id === ev.id);
-                            if (it) completedIds.add(it.id);
-                            try {
-                                if (!it || typeof ev.jpeg !== 'string') throw new Error('The painter sent no picture');
-                                const url = job.save(names.get(it.id), Buffer.from(ev.jpeg, 'base64'));
-                                job.results.push({ id: ev.id, url, seed: it.seed, seconds: ev.seconds, ...(ev.engine ? { engine: String(ev.engine) } : {}) });
-                            } catch (error) {
-                                job.failed.push({ id: ev.id, message: redactJobError(job, error, { maxLen: 200 }) });
-                            }
-                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
-                                yieldBetweenItems();
-                                return;
-                            }
-                        } else if (ev.event === 'error') {
-                            if (ev.id) completedIds.add(ev.id);
-                            job.failed.push({ id: ev.id, message: redactJobError(job, ev.message || '', { maxLen: 200 }) });
-                            if (completedIds.size < job.items.length && engine?.hasForegroundWaiters?.()) {
-                                yieldBetweenItems();
-                                return;
-                            }
-                        } else if (ev.event === 'fatal') errTail = String(ev.message || '');
-                    }
+                attachNdjsonStdout(child.stdout, {
+                    shouldIgnore: () => Boolean(abortErr || events.isPreempted()),
+                    onOverflow: failAndWaitClose,
+                    onEvent: events.handleEvent,
                 });
                 child.stderr?.on('data', (d) => { errTail = (errTail + d.toString('utf8')).slice(-600); });
                 child.on('error', (e) => { clearTimeout(timer); clearTimeout(killFallback); reject(abortErr || e); });
@@ -695,13 +682,10 @@ export function createPainter(o) {
                     clearTimeout(timer);
                     clearTimeout(killFallback);
                     job.child = null;
-                    if (preempted) return resolve();
+                    if (events.isPreempted()) return resolve();
                     if (abortErr) return reject(abortErr);
                     if (job.cancelled) return reject(new Error('Cancelled'));
-                    if (code !== 0 && !job.results.length) {
-                        const detail = job.tryId ? 'no details' : (errTail.split('\n').filter(Boolean).slice(-1)[0] || 'no details');
-                        return reject(new Error(`The painter stopped (${code}): ${detail}`.slice(0, 300)));
-                    }
+                    if (code !== 0 && !job.results.length) return reject(events.formatExitError(code, errTail));
                     job.items = [];
                     resolve();
                 });
@@ -732,24 +716,23 @@ export function createPainter(o) {
             list.push('no image painter is configured (set painter.provider to sd-webui or openai-images with a loopback endpoint)');
             return list;
         }
-        const adminPw = typeof o.adminPassword === 'function' ? o.adminPassword() : '';
-        if (useHttpProvider) {
-            if (!parseLoopbackUrl(o.endpoint)) {
-                list.push('painter endpoint must be a local loopback URL (127.0.0.1)');
-            }
-            if (engine && unloadLlmForHttp) {
-                if (!canUnloadLlm()) list.push('scene painting unload/reload requires KoboldCpp admin mode (or set painter.unloadLlm to false)');
-                else if (!adminPw) list.push('no KoboldCpp admin password file');
-            }
-            return list;
+        if (useHttpProvider && !parseLoopbackUrl(o.endpoint)) {
+            list.push('painter endpoint must be a local loopback URL (127.0.0.1)');
         }
-        if (engine && o.unloadLlm !== false) {
-            if (!canUnloadLlm()) list.push('scene painting unload/reload requires KoboldCpp admin mode');
-            else if (!adminPw) list.push('no KoboldCpp admin password file');
+        const needsUnload = Boolean(engine) && (useHttpProvider ? unloadLlmForHttp : o.unloadLlm !== false);
+        if (needsUnload) {
+            const adminPw = typeof o.adminPassword === 'function' ? o.adminPassword() : '';
+            if (!canUnloadLlm()) {
+                list.push(`scene painting unload/reload requires KoboldCpp admin mode${useHttpProvider ? ' (or set painter.unloadLlm to false)' : ''}`);
+            } else if (!adminPw) {
+                list.push('no KoboldCpp admin password file');
+            }
         }
-        if (!fs.existsSync(o.python)) list.push('local image painter runtime is not installed');
-        if (!(o.model && fs.existsSync(o.model)) && !hasAnyImageModel(o.imageModelsDir)) {
-            list.push('no local image model found (set painter.model or place models in image_models/)');
+        if (!useHttpProvider) {
+            if (!fs.existsSync(o.python)) list.push('local image painter runtime is not installed');
+            if (!(o.model && fs.existsSync(o.model)) && !hasAnyImageModel(o.imageModelsDir)) {
+                list.push('no local image model found (set painter.model or place models in image_models/)');
+            }
         }
         return list;
     }

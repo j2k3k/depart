@@ -7,15 +7,15 @@ import { isAppLocked } from './gate-ui.js';
 import { html } from './html.js';
 import { describeVoiceOption, NARRATOR_PRESETS, STANDARD_DELIVERY_SLOTS } from '../../shared/lib/voice-traits.js';
 
-function summarizeRecipe(recipe) {
+export function summarizeRecipe(recipe, { compact = false } = {}) {
     if (!recipe) return '';
     if (recipe.ttsVoice) {
-        const sp = Number.isFinite(recipe.speed) && Math.abs(recipe.speed - 1) >= 0.01 ? ` · ${recipe.speed.toFixed(2)}×` : '';
+        const sp = !compact && Number.isFinite(recipe.speed) && Math.abs(recipe.speed - 1) >= 0.01 ? ` \u00b7 ${recipe.speed.toFixed(2)}\u00d7` : '';
         return `${describeVoiceOption(recipe.ttsVoice).label}${sp}`;
     }
-    if (recipe.source === 'upload') return 'Uploaded custom clip';
-    if (recipe.directions) return recipe.directions.slice(0, 68) + (recipe.directions.length > 68 ? '…' : '');
-    return [recipe.accent, recipe.age, recipe.register, recipe.tone].filter(Boolean).join(' · ');
+    if (!compact && recipe.source === 'upload') return 'Uploaded custom clip';
+    if (!compact && recipe.directions) return recipe.directions.slice(0, 68) + (recipe.directions.length > 68 ? '\u2026' : '');
+    return [recipe.accent, recipe.age, recipe.register, recipe.tone].filter(Boolean).join(' \u00b7 ');
 }
 
 export function createVoiceStudioUi({
@@ -269,9 +269,7 @@ export function createVoiceStudioUi({
             if (advEl) advEl.addEventListener('toggle', () => { advAudioOpen = advEl.open; });
             const statusEl = inner.querySelector('#vsSettingsStatus');
             if (statusEl) {
-                if (loadFailed) statusEl.textContent = 'Could not load voice settings. Reopen this section to retry.';
-                else if (!settingsData) statusEl.textContent = 'Checking Read Aloud status…';
-                else statusEl.textContent = isTry ? 'Private to this Try. Global defaults & My Voices are read-only.' : 'Voice settings stay with this story; My Voices & your default Player Voice are private to your account.';
+                statusEl.textContent = isTry ? 'Private to this Try. Global defaults & My Voices are read-only.' : 'Voice settings stay with this story; My Voices & your default Player Voice are private to your account.';
             }
 
             const onRefresh = () => { void refresh(); };

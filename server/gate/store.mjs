@@ -21,8 +21,8 @@ const DAY = 86400000;
 export const SESSION_MAX_AGE = 30 * DAY;
 export const IDLE_CHOICES = [5, 20, 60, 240, 720];
 const DEFAULT_IDLE_MINUTES = 20;
-export const MAX_SESSIONS_PER_ACCOUNT = 10;
-export const MAX_SESSIONS_GLOBAL = 100;
+const MAX_SESSIONS_PER_ACCOUNT = 10;
+const MAX_SESSIONS_GLOBAL = 100;
 
 const LOCK_MAX_ATTEMPTS = 10;
 const LOCK_BACKOFF_MS = 20;
@@ -560,11 +560,6 @@ export function createGateStore({
         }
     }
 
-    function saveNow() {
-        saveStateNow();
-        saveSessionsNow();
-    }
-
     function flush() {
         if (sessionsTimer) {
             try { saveSessionsNow(); } catch { /* ignore */ }
@@ -595,7 +590,6 @@ export function createGateStore({
         saveStateNow,
         saveSessionsNow,
         saveSessionsSoon,
-        saveNow,
         saveSoon: saveSessionsSoon,
         flush,
         close,

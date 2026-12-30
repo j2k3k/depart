@@ -7,6 +7,13 @@ import { getPassageMedia, normalizeImageUrl } from './painter.js';
 import { formatStaticProseHtml, createLiveReveal } from './live-reveal.js';
 import { isAppLocked } from './gate-ui.js';
 
+function renderMediaNavHtml(index, total) {
+    if (total <= 1) return '<span class="dep-muted">Picture</span>';
+    return `<button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
+        <span class="dep-muted dep-mono">${index + 1} / ${total}</span>
+        <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>`;
+}
+
 export function createRenderer({
     listEl,
     scrollEl,
@@ -496,13 +503,7 @@ export function createRenderer({
             }
             if (art._mediaMetaSig !== mediaMetaSig) {
                 const nav = art._mediaEl.querySelector('.dep-media-nav');
-                if (nav) {
-                    nav.innerHTML = totalImgs > 1
-                        ? `<button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
-                           <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
-                           <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>`
-                        : '<span class="dep-muted">Picture</span>';
-                }
+                if (nav) nav.innerHTML = renderMediaNavHtml(media.index, totalImgs);
                 art._mediaMetaSig = mediaMetaSig;
             }
         } else {
@@ -511,12 +512,7 @@ export function createRenderer({
             box.innerHTML = `
                 <img class="dep-media-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(media.current.title || 'Story picture')}" loading="lazy" decoding="async" />
                 <div class="dep-media-bar">
-                    <div class="dep-media-nav">
-                        ${totalImgs > 1 ? `
-                            <button type="button" class="dep-chip" data-img-act="prev" aria-label="Previous picture">&lsaquo;</button>
-                            <span class="dep-muted dep-mono">${media.index + 1} / ${totalImgs}</span>
-                            <button type="button" class="dep-chip" data-img-act="next" aria-label="Next picture">&rsaquo;</button>` : '<span class="dep-muted">Picture</span>'}
-                    </div>
+                    <div class="dep-media-nav">${renderMediaNavHtml(media.index, totalImgs)}</div>
                     <div class="dep-media-ops">
                         <button type="button" class="dep-chip" data-img-act="add" title="Paint another" aria-label="Paint another version">+</button>
                         <button type="button" class="dep-chip" data-img-act="guide" title="Paint another with a note" aria-label="Tweak or paint another with a note">Tweak</button>

@@ -877,7 +877,7 @@ test('voice alignment regressions: reactionMask speaker alignment, long-story sp
     const maskA = [];
     const plannedA = withReactions(rawA, { record: maskA });
     assert.deepEqual(maskA, [false], 'Adjacent reaction matching resolved speaker must be suppressed');
-    const replayedA = passage({ is_user: false, mes: textA }, 'full', null, maskA);
+    const replayedA = passage({ is_user: false, mes: textA }, 'full', maskA);
     assert.equal(replayedA.length, plannedA.length, 'Replayed speakChunk spans must align 1:1 with planned spans');
     assert.equal(replayedA.some(s => s.reaction), false);
 
@@ -886,7 +886,7 @@ test('voice alignment regressions: reactionMask speaker alignment, long-story sp
     rawB.find(s => s.dialogue && s.text.includes('Please')).speaker = 'Elena';
     const maskB = [];
     const plannedB = withReactions(rawB, { record: maskB });
-    const replayedB = passage({ is_user: false, mes: textB }, 'full', null, maskB);
+    const replayedB = passage({ is_user: false, mes: textB }, 'full', maskB);
     assert.equal(replayedB.length, plannedB.length);
 
     // 2. speechContext decodes 2*LOOKBACK turns so priorStamp & ctx.history.recent() work past message 12
@@ -3257,10 +3257,8 @@ test('speaker attribution: possessive action-beat lead-in, anaphoric role-epithe
     }
 });
 
-// V8: listen-player pre-delete pin (flipped in Wave 1B)
-test('V8: listen-player pre-delete pin (legacy preset, playerMode off, user default, and story override)', async (t) => {
-    const { savePlayerDefault, deletePlayerDefault, saveLibraryEntry } = await import('../server/relay/voice/library.mjs');
-
+// V8: removed dead action 'listen-player' is rejected
+test('V8: removed dead action listen-player is rejected by dispatch and handle', async (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-listen-player-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const chatsDir = path.join(tmp, 'chats', 'Narrator');
@@ -3278,125 +3276,41 @@ test('V8: listen-player pre-delete pin (legacy preset, playerMode off, user defa
         user: { directories: dirs },
         body: { avatar: 'Narrator.png', file: 'ListenPlayer', tryId: '', integrity: 'int-lp-1', ...body },
     });
+    const relay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-lp',
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async () => Buffer.alloc(0),
+            pause() {},
+            close() {},
+        },
+        catalog: () => [],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => relay.close());
 
-    const legacyWav = makePcmWav({ frames: 12000, fillByte: 0x11 });
-    const defWav = makePcmWav({ frames: 12000, fillByte: 0x22 });
-    const directWav = makePcmWav({ frames: 12000, fillByte: 0x33 });
-    const storyWav = makePcmWav({ frames: 12000, fillByte: 0x44 });
-    const legacyPlayer = {
-        id: 'Hero',
-        forPlayer: true,
-        seed: 77,
-        transcript: 'Legacy player.',
-        read: () => Buffer.from(legacyWav),
+    await assert.rejects(() => relay.dispatch(req({ action: 'listen-player' })), /Unavailable/);
+    await assert.rejects(
+        () => relay.dispatch(req({ action: 'listen-player', target: { kind: 'player', scope: 'story' } })),
+        /Unknown action/,
+    );
+
+    let statusCode = 200;
+    let payload = null;
+    const res = {
+        headersSent: false,
+        writableFinished: false,
+        once() {},
+        set() {},
+        status(code) { statusCode = code; return this; },
+        json(obj) { payload = obj; this.writableFinished = true; },
     };
-
-    const mlxRelay = createVoiceRelay({
-        memory: createMemoryStore(),
-        userKey: () => 'u-lp',
-        worker: {
-            available: () => true,
-            idleForPreview: () => true,
-            render: async () => Buffer.from(storyWav),
-            pause() {},
-            close() {},
-        },
-        catalog: () => [legacyPlayer],
-        infer: async () => null,
-        cast: async () => null,
-    });
-    t.after(() => mlxRelay.close());
-
-    // 1. Legacy forPlayer catalog fallback
-    const resLegacy = await mlxRelay.dispatch(req({ action: 'listen-player' }));
-    assert.equal(Buffer.from(resLegacy.wav, 'base64').equals(legacyWav), true);
-
-    // 2. playerMode === 'off' rejects with voice_missing
-    await mlxRelay.dispatch(req({ action: 'settings', playerMode: 'off' }));
-    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
-    await mlxRelay.dispatch(req({ action: 'settings', playerMode: 'inherit' }));
-
-    // 3. User player default with WAV audio
-    const baseRecipe = newRecipe(voiceFields({ accent: 'neutral' }));
-    savePlayerDefault(dirs.root, { recipe: baseRecipe, transcript: 'Default sample.', audio: Buffer.from(defWav) });
-    const resDefWav = await mlxRelay.dispatch(req({ action: 'listen-player' }));
-    assert.equal(Buffer.from(resDefWav.wav, 'base64').equals(defWav), true);
-
-    // 4. User player default with audio: null -> directTts synthesizes, MLX throws voice_missing
-    const oaiRecipe = newRecipe({ ...voiceFields({ accent: 'neutral' }), source: 'openai', ttsVoice: 'nova', speed: 1.05 });
-    savePlayerDefault(dirs.root, { recipe: oaiRecipe, transcript: 'Direct default.', audio: null });
-    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
-
-    const directCalls = [];
-    const directRelay = createVoiceRelay({
-        memory: createMemoryStore(),
-        userKey: () => 'u-lp',
-        worker: {
-            directTts: true,
-            available: () => true,
-            idleForPreview: () => true,
-            render: async (job) => { directCalls.push(job); return Buffer.from(directWav); },
-            pause() {},
-            close() {},
-        },
-        catalog: () => [legacyPlayer],
-        infer: async () => null,
-        cast: async () => null,
-    });
-    t.after(() => directRelay.close());
-
-    const resDefDirect = await directRelay.dispatch(req({ action: 'listen-player' }));
-    assert.equal(Buffer.from(resDefDirect.wav, 'base64').equals(directWav), true);
-    assert.equal(directCalls.at(-1)?.voiceHint?.ttsVoice, 'nova');
-    deletePlayerDefault(dirs.root);
-
-    // 5. Story-level @player override with WAV audio
-    const prevStory = await mlxRelay.dispatch(req({
-        action: 'preview',
-        target: { kind: 'player', scope: 'story' },
-        directions: 'Warm tenor',
-    }));
-    await mlxRelay.dispatch(req({
-        action: 'attach',
-        target: { kind: 'player', scope: 'story' },
-        ticket: prevStory.ticket,
-    }));
-    const resStoryWav = await mlxRelay.dispatch(req({ action: 'listen-player' }));
-    assert.equal(Buffer.from(resStoryWav.wav, 'base64').equals(storyWav), true);
-
-    // 6. Story-level @player override with audio: null (via library-load of OpenAI-TTS entry)
-    const libEntry = saveLibraryEntry(dirs.root, {
-        name: 'OAI Player',
-        recipe: newRecipe({ ...voiceFields({ accent: 'neutral' }), source: 'openai', ttsVoice: 'onyx', speed: 0.95 }),
-        transcript: 'Direct story player.',
-        audio: null,
-    });
-    await mlxRelay.dispatch(req({
-        action: 'library-load',
-        libraryId: libEntry.id,
-        target: { kind: 'player', scope: 'story' },
-    }));
-    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
-
-    const directStoryRelay = createVoiceRelay({
-        memory: createMemoryStore(),
-        userKey: () => 'u-lp',
-        worker: {
-            directTts: true,
-            available: () => true,
-            idleForPreview: () => true,
-            render: async (job) => { directCalls.push(job); return Buffer.from(directWav); },
-            pause() {},
-            close() {},
-        },
-        catalog: () => [legacyPlayer],
-        infer: async () => null,
-        cast: async () => null,
-    });
-    t.after(() => directStoryRelay.close());
-    const resStoryDirect = await directStoryRelay.dispatch(req({ action: 'listen-player' }));
-    assert.equal(Buffer.from(resStoryDirect.wav, 'base64').equals(directWav), true);
-    assert.equal(directCalls.at(-1)?.voiceHint?.ttsVoice, 'onyx');
+    await relay.handle(req({ action: 'listen-player' }), res);
+    assert.equal(statusCode, 409);
+    assert.deepEqual(payload, { error: 'voice_unavailable' });
 });
 
 test('Voice Studio action listen across narrator, player, card, temp, standalone default, and resolveOpaqueSourceWav blend sources', async (t) => {

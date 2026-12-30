@@ -1,6 +1,6 @@
 /**
  * In-page story reader & finder overlay (`#dep_finder`).
- * Mounted directly on `document.body` (below `#gateCover` in z-index) so it tracks
+ * Mounted inside `#app` (with `document.body` fallback, below `#gateCover` in z-index) so it tracks
  * iOS `--app-h`/`--app-y` cleanly without touching the library or model.
  */
 import { classifyMessage, stripThinkingTags } from '../../shared/lib/text.js';
@@ -93,7 +93,6 @@ export function openFinder(rows, stillHere, onClose = () => {}, { query = '', re
     const usable = () => panel.isConnected
         && !panel.inert
         && !isAppLocked()
-        && !document.body.classList.contains('dgate-locked')
         && stillHere();
     const label = row => (row.player ? 'Your turn' : 'Narrator') + ' · ' + (row.index + 1);
     const focus = el => el?.focus({ preventScroll: true });

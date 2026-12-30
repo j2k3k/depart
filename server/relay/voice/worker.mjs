@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildPythonSubprocessEnv, parseLoopbackUrl, safeKill, venvPythonPath } from '../../platform.mjs';
+import { readBoundedBody } from '../../util.mjs';
 import { anySignal } from '../llm-backend.mjs';
 import { TENANT_LIMITS } from '../tenant.mjs';
 import {
@@ -30,6 +31,13 @@ const KOKORO_VOICE_RE = /^[abefhijpz][fm]_[a-z0-9-]+$/i;
 const KOKORO_TERM_RE = /^([a-zA-Z0-9._-]{1,64})(?:\((\d+(?:\.\d{1,2})?)\))?$/;
 const MAX_TTS_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_VOICE_LIST_BYTES = 256 * 1024;
+const BOUNDED_AUDIO_OPTS = Object.freeze({ zeroFill: true, onOverflow: () => new SpeechError('worker_audio') });
+
+export function getEngineInfo(worker, opts) {
+    return worker?.engineInfo ? worker.engineInfo(opts) : Promise.resolve({
+        kind: worker?.directTts ? 'openai-tts' : 'mlx', model: '', defaultVoice: '', supportsBlend: false, voices: [],
+    });
+}
 
 const installedAt = (workerRoot, workerPython) => [workerPython, 'model/model.safetensors', 'base/model.safetensors']
     .every(file => fs.existsSync(path.resolve(workerRoot, file)));
@@ -200,45 +208,6 @@ export function chooseOpenAiVoice(request, defaultVoice, map = {}, { catalog = n
         || 'alloy';
 }
 
-async function readBoundedBuffer(res, maxBytes) {
-    const cl = Number(res.headers?.get?.('content-length') || 0);
-    if (cl > maxBytes) {
-        await res.body?.cancel?.().catch(() => {});
-        throw new SpeechError('worker_audio');
-    }
-    if (res.body && typeof res.body.getReader === 'function') {
-        const reader = res.body.getReader();
-        const chunks = [];
-        let total = 0;
-        try {
-            for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-                total += buf.length;
-                if (total > maxBytes) {
-                    await reader.cancel().catch(() => {});
-                    throw new SpeechError('worker_audio');
-                }
-                chunks.push(buf);
-            }
-            return Buffer.concat(chunks, total);
-        } catch (err) {
-            await reader.cancel().catch(() => {});
-            throw err;
-        } finally {
-            for (const c of chunks) c.fill(0);
-            try { reader.releaseLock(); } catch { /* already released */ }
-        }
-    }
-    const raw = Buffer.from(await res.arrayBuffer());
-    if (raw.length > maxBytes) {
-        raw.fill(0);
-        throw new SpeechError('worker_audio');
-    }
-    return raw;
-}
-
 function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voiceMap, fetchImpl = globalThis.fetch }) {
     let closed = false;
     let inFlight = 0;
@@ -287,7 +256,7 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
                 await res.body?.cancel?.().catch(() => {});
                 return voiceCache.voices;
             }
-            const raw = await readBoundedBuffer(res, MAX_VOICE_LIST_BYTES);
+            const raw = await readBoundedBody(res, MAX_VOICE_LIST_BYTES, BOUNDED_AUDIO_OPTS);
             const data = JSON.parse(raw.toString('utf8'));
             raw.fill(0);
             const rawList = Array.isArray(data?.voices) ? data.voices : (Array.isArray(data) ? data : []);
@@ -374,7 +343,7 @@ function createOpenAiSpeechWorker({ endpoint, model, defaultVoice, apiKey, voice
                 await res.body?.cancel?.().catch(() => {});
                 throw new SpeechError('worker_audio');
             }
-            rawBuf = await readBoundedBuffer(res, MAX_TTS_RESPONSE_BYTES);
+            rawBuf = await readBoundedBody(res, MAX_TTS_RESPONSE_BYTES, BOUNDED_AUDIO_OPTS);
             const wav = normalizeAudioTo24kWav(rawBuf);
             try {
                 if (piece && wav.length > 44 + 4800) {

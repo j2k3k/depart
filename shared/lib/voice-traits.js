@@ -222,7 +222,7 @@ export const DELIVERY_TO_SLOT = Object.freeze(Object.assign(Object.create(null),
     gasp: 'excited',
 }));
 
-export const VOICE_CATALOG = Object.freeze({
+const VOICE_CATALOG = Object.freeze({
     af_heart: { label: 'Heart — Warm, expressive American female (Recommended)', tone: 'Warm, natural storytelling voice with gentle emotional range.' },
     af_bella: { label: 'Bella — Soft, gentle American female', tone: 'Calm, intimate voice suited for atmospheric or quiet scenes.' },
     af_sky: { label: 'Sky — Bright, lively American female', tone: 'Crisp, upbeat pacing that keeps dialogue feeling energetic.' },
@@ -254,7 +254,7 @@ export const VOICE_CATALOG = Object.freeze({
     onyx: { label: 'Onyx — Deep, authoritative male', tone: 'Low, cinematic male narrator.' },
 });
 
-export const KOKORO_PREFIX_DESC = Object.freeze({
+const KOKORO_PREFIX_DESC = Object.freeze({
     af: 'American female', am: 'American male', bf: 'British female', bm: 'British male',
     ef: 'Spanish female', em: 'Spanish male', ff: 'French female', hf: 'Hindi female',
     hm: 'Hindi male', if: 'Italian female', im: 'Italian male', jf: 'Japanese female',

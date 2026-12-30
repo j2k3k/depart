@@ -6,20 +6,12 @@
  * auto-escaping `html` templates, and disables disk-mutating New/Import/Rename/Delete inside a Try.
  */
 import { SCENARIOS } from '../../shared/lib/scenarios.js';
+import { bytesToBase64 } from '../../shared/lib/text.js';
 import { html, raw, setHtml } from './html.js';
 import { renderWorldRuleSourceOptions, importWorldRuleChoice } from './world-rules-model.js';
 
 export function storyKey(avatar, file) {
     return JSON.stringify([String(avatar || ''), String(file || '')]);
-}
-
-function bytesToBase64(bytes) {
-    const CHUNK = 8192;
-    const parts = [];
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
-    }
-    return btoa(parts.join(''));
 }
 
 function readStoryRef(el) {

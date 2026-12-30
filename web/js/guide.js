@@ -8,8 +8,7 @@
  *   XSS-safe longest-first `<mark>` highlighting, scroll-spy TOC, copy buttons,
  *   and accessible focus-trapped screenshot zoom.
  */
-import { RECONNECT_URL, readSavedAccount, watchAccountSwitch } from '../../shared/lib/account-session.js';
-import { applyDocumentTheme, colorSchemeQuery, readSavedThemePref } from './theme.js';
+import { initCodeCopyButtons, syncDocsSession, syncDocsTheme } from './docs-common.js';
 
 export function tokenizeQuery(raw) {
     return String(raw || '')
@@ -89,50 +88,6 @@ function highlightTerms(root, terms) {
     }
 }
 
-async function copyText(text, btn) {
-    const clean = String(text || '').trim();
-    if (!clean) return;
-    let ok = false;
-    try {
-        await navigator.clipboard.writeText(clean);
-        ok = true;
-    } catch {
-        try {
-            const ta = document.createElement('textarea');
-            ta.value = clean;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            ok = document.execCommand?.('copy') ?? false;
-            ta.remove();
-        } catch { ok = false; }
-    }
-    if (ok && btn) {
-        const prev = (btn.dataset.copyLabel ||= btn.textContent);
-        clearTimeout(btn._copyTimer);
-        btn.textContent = 'Copied';
-        btn._copyTimer = setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1600);
-    }
-}
-
-function initCopyButtons(root) {
-    root.querySelectorAll('pre').forEach((pre) => {
-        if (pre.parentElement?.classList.contains('dep-code-wrap')) return;
-        const wrap = document.createElement('div');
-        wrap.className = 'dep-code-wrap';
-        pre.parentNode.insertBefore(wrap, pre);
-        wrap.appendChild(pre);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'dep-chip dep-code-copy';
-        btn.textContent = 'Copy';
-        btn.setAttribute('aria-label', 'Copy command snippet');
-        btn.addEventListener('click', () => { void copyText(pre.textContent || '', btn); });
-        wrap.appendChild(btn);
-    });
-}
-
 function initLightbox() {
     const lb = document.getElementById('guideLightbox');
     const lbImg = document.getElementById('guideLbImg');
@@ -187,54 +142,13 @@ function initLightbox() {
     return { isOpen: () => !lb.hidden, close };
 }
 
-function syncGateAndVersion() {
-    let expectedHandle = readSavedAccount()?.handle || '';
-    const onAccountChanged = () => globalThis.location?.replace?.(RECONNECT_URL);
-
-    watchAccountSwitch({
-        getExpectedHandle: () => expectedHandle,
-        onChanged: onAccountChanged,
-    });
-
-    const probeSession = () => fetch('/api/ping', { cache: 'no-store', credentials: 'same-origin' })
-        .then((r) => {
-            if (r.status === 401 || r.status === 403) {
-                onAccountChanged();
-                return null;
-            }
-            return r.ok ? r.json() : null;
-        })
-        .then((data) => {
-            if (!data) return;
-            const liveHandle = String(data.account?.handle || '').trim();
-            if (expectedHandle && liveHandle && liveHandle !== expectedHandle) {
-                onAccountChanged();
-                return;
-            }
-            if (liveHandle) expectedHandle = liveHandle;
-            const ver = typeof data?.version === 'string' && data.version.trim() ? `v${data.version.trim()}` : '';
-            if (!ver) return;
-            const badge = document.getElementById('guideVersion');
-            const foot = document.getElementById('aboutFooterVer');
-            if (badge) badge.textContent = ver;
-            if (foot) foot.textContent = ver;
-        })
-        .catch(() => {});
-
-    void probeSession();
-    document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) void probeSession();
-    });
-    window.addEventListener('pageshow', (e) => {
-        if (e.persisted) void probeSession();
-    });
-}
-
 function bootGuidePage() {
-    const applyTheme = () => applyDocumentTheme(readSavedThemePref(), { setBackground: true });
-    applyTheme();
-    colorSchemeQuery?.addEventListener?.('change', applyTheme);
-    syncGateAndVersion();
+    syncDocsTheme();
+    syncDocsSession({
+        versionIds: ['guideVersion', 'aboutFooterVer'],
+        watchGate: true,
+        readHandle: (data) => String(data.account?.handle || '').trim(),
+    });
 
     const contentEl = document.getElementById('guideContent');
     const searchEl = document.getElementById('guideSearch');
@@ -262,7 +176,7 @@ function bootGuidePage() {
         window.addEventListener('resize', syncToolbarHeight);
     }
 
-    initCopyButtons(contentEl);
+    initCodeCopyButtons(contentEl, { ariaLabel: 'Copy command snippet' });
     const lightbox = initLightbox();
 
     const chapters = [...contentEl.querySelectorAll('.dep-guide-chapter')].map((el) => {

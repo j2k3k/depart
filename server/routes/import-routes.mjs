@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-    storyStamp, storySaved, checkStoryWrite, StoryConflict,
+    storyStamp, storySaved, checkStoryWrite, commitStoryLines, StoryConflict,
 } from '../storage-core.mjs';
 import { createStoryCatalog } from '../story-catalog.mjs';
 import { commitFiles } from '../commit-files.mjs';
@@ -107,35 +107,6 @@ export function registerImportRoutes(router, {
         return typeof defaultPlayerName === 'function' ? defaultPlayerName(userHandle) : (defaultPlayerName || 'Traveler');
     };
 
-    function commitImportedStory(dirs, avatar, filePath, lines) {
-        let toWrite = lines;
-        const dep = lines[0]?.chat_metadata?.depart;
-        const forkOf = dep?.forkOf;
-        if (forkOf && typeof forkOf === 'object' && !forkOf.temporary && !dep?.tryId
-            && forkOf.chat && !forkOf.parentIntegrity) {
-            const parentIntegrity = storyCatalog.resolveParentIntegrity(dirs, avatar, forkOf);
-            if (parentIntegrity) {
-                const h0 = lines[0];
-                toWrite = [
-                    {
-                        ...h0,
-                        chat_metadata: {
-                            ...h0.chat_metadata,
-                            depart: { ...dep, forkOf: { ...forkOf, parentIntegrity } },
-                        },
-                    },
-                    ...lines.slice(1),
-                ];
-            }
-        }
-        const serialized = serializeJsonl(toWrite);
-        checkStoryWrite(filePath, toWrite, serialized);
-        atomicWriteFileSync(filePath, serialized);
-        storyCatalog.indexStoryFromLines(dirs, avatar, filePath, toWrite, serialized);
-        storySaved(filePath, toWrite, storyEvents);
-        return storyStamp(filePath);
-    }
-
     router.post('/import/story', (req, res) => {
         try {
             const dirs = req.user.directories;
@@ -161,7 +132,12 @@ export function registerImportRoutes(router, {
                 n => resolveChatPath(dirs, avatar, n),
                 { overwrite: Boolean(req.body?.overwrite), label: 'story' },
             );
-            const stamp = commitImportedStory(dirs, avatar, filePath, parsed);
+            const stamp = commitStoryLines(dirs, avatar, filePath, parsed, {
+                storyEvents,
+                storyCatalog,
+                backup: false,
+                backfillParentIntegrity: true,
+            });
             ensureCharacterCardExists(dirs, avatar, charCardCache);
             publishEvent?.('story-saved', { action: 'import', ...(stamp && stamp !== 'missing' ? { stamp } : {}) }, { userHandle: tenantContext(req).user });
             return res.json({ ok: true, file_name: `${targetName}.jsonl`, stamp, count: Math.max(0, parsed.length - 1) });

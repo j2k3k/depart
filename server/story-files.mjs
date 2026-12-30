@@ -6,8 +6,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isPathUnderParent, isRealPathUnderParent, safeFileName, safeUnlinkUnder } from './util.mjs';
-import { safeChmodSync } from './platform.mjs';
+import {
+    isPathUnderParent, isRealPathUnderParent, isSafeRegularFileUnderSync,
+    safeFileName, safeUnlinkUnder,
+} from './util.mjs';
+import { safeChmodSync, safeMkdirSync } from './platform.mjs';
+import { MEDIA_SANDBOX_CSP } from './middleware/security.mjs';
 import { MEMORY_URL_RE, STAGED_URL_RE } from '../shared/lib/constants.js';
 
 export { MEMORY_URL_RE };
@@ -85,6 +89,46 @@ export function assertSafeExistingPath(parentDir, targetPath, {
         throw Object.assign(new Error(`Invalid ${label}`), { status: invalidStatus });
     }
     return lst;
+}
+
+/**
+ * Safely writes a new user image inside `subDir` under `parentDir`.
+ * Rejects lexical traversal and symlinked directories (including TOCTOU races
+ * across `safeMkdirSync`) with HTTP 400 errors, and uses exclusive create
+ * (`flag: 'wx', mode: 0o600`) so existing files or symlinks are never overwritten.
+ */
+export function writeSafeUserImage(parentDir, subDir, targetPath, bytes) {
+    if (!parentDir || !subDir || !isPathUnderParent(parentDir, subDir)) {
+        throw Object.assign(new Error('Invalid image folder'), { status: 400 });
+    }
+    assertSafeExistingPath(parentDir, subDir, { expect: 'dir', label: 'image folder' });
+    safeMkdirSync(subDir, { mode: 0o700 });
+    if (!isSafeRegularFileUnderSync(parentDir, subDir, { expect: 'dir' })) {
+        throw Object.assign(new Error('Invalid image folder'), { status: 400 });
+    }
+    if (!targetPath || !isPathUnderParent(parentDir, targetPath) || !isPathUnderParent(subDir, targetPath)) {
+        throw Object.assign(new Error('Invalid image path'), { status: 400 });
+    }
+    fs.writeFileSync(targetPath, bytes, { flag: 'wx', mode: 0o600 });
+}
+
+/**
+ * Serves an in-memory image buffer with strict sandbox headers (`MEDIA_SANDBOX_CSP`,
+ * `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+ * no `ETag`) and a `Content-Type` inferred via `detectExt(bytes)` (defaults to `image/jpeg`).
+ */
+export function sendSandboxedImage(res, bytes, detectExt) {
+    const ext = typeof detectExt === 'function' ? detectExt(bytes) : '';
+    const mime = ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : 'image/jpeg');
+    res.set({
+        'Content-Type': mime,
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': MEDIA_SANDBOX_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+    });
+    res.removeHeader('ETag');
+    res.end(bytes);
 }
 
 export function resolveChatPath(dirs, avatarUrl, fileName) {

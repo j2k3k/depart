@@ -16,6 +16,57 @@ export const LOCAL_LLM_PRESETS = Object.freeze([
     Object.freeze({ id: 'llama-server', label: 'llama-server', backend: 'openai-compat', host: '127.0.0.1', port: 8080 }),
 ]);
 
+export const LOCAL_LLM_PRESET_HINTS = Object.freeze({
+    koboldcpp: Object.freeze({
+        short: 'Best overall: automatic model switching & Try Guard.',
+        detail: 'Recommended for Windows, macOS, and Linux: hot model switching and crash-proof Try Guard. Start KoboldCpp on port 5011, or put KoboldCpp and a .gguf model in your models folder.',
+        cli: '',
+    }),
+    ollama: Object.freeze({
+        short: 'Ollama local server (port 11434).',
+        detail: 'Beta (OpenAI-compatible). Install Ollama, run a model (e.g. "ollama pull llama3.1:8b"), and keep Ollama running on port 11434.',
+        cli: 'Install Ollama (https://ollama.com), run e.g. "ollama pull qwen3:8b", and keep Ollama running on port 11434.',
+    }),
+    lmstudio: Object.freeze({
+        short: 'LM Studio local server (port 1234).',
+        detail: 'Beta (OpenAI-compatible). Open LM Studio, load a model, and start the Local Server on port 1234.',
+        cli: 'Open LM Studio, load a model, and start the Local Server on port 1234.',
+    }),
+    'llama-server': Object.freeze({
+        short: 'llama.cpp server (port 8080).',
+        detail: 'Beta (OpenAI-compatible). Start llama.cpp\'s llama-server locally on port 8080 (with --slots enabled for best performance).',
+        cli: 'Start llama.cpp\'s llama-server locally on port 8080 (pass --slots for best performance).',
+    }),
+});
+
+/** Formats a byte count into MB (1 decimal) or GB (2 decimals) for download progress readouts. */
+export function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return '0 MB';
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+    return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+/** Formats host OS/arch, memory, and optional tier label into a concise hardware summary line. */
+export function formatHardwareSummary(hw, {
+    includeMemory = true,
+    memoryFirst = false,
+    memoryUnit = 'RAM',
+    intelLabel = 'macOS (Intel)',
+    fallbackPlatform = true,
+    tierLabel = '',
+} = {}) {
+    if (!hw) return '';
+    const os = hw.platform === 'darwin'
+        ? (hw.arch === 'arm64' ? 'macOS \u00b7 Apple Silicon' : intelLabel)
+        : (hw.platform === 'win32'
+            ? 'Windows'
+            : (hw.platform === 'linux' ? 'Linux' : (fallbackPlatform ? (hw.platform || '') : '')));
+    const mem = includeMemory && hw.totalMemoryGB ? `${hw.totalMemoryGB} GB ${memoryUnit}` : '';
+    const parts = memoryFirst ? [mem, os, tierLabel] : [os, mem, tierLabel];
+    return parts.filter(Boolean).join(' \u00b7 ');
+}
+
 export function resolveLlmPreset(presets, backend, port, currentPreset = '') {
     const list = Array.isArray(presets) && presets.length ? presets : LOCAL_LLM_PRESETS;
     const exact = list.find(p => p.backend === backend && Number(p.port) === Number(port));
@@ -274,4 +325,24 @@ export function recommendModelsForMemory(totalMemoryGB, { backend = 'koboldcpp',
             tts,
         },
     };
+}
+
+/**
+ * Picks up to `limit` backend-compatible recommended story models for the given memory (or
+ * an existing `recommendModelsForMemory()` result), falling back when no models fit memory.
+ */
+export function pickRecommendedStoryModels(memoryGB, limit = 3, opts = {}) {
+    const isRec = Boolean(memoryGB && typeof memoryGB === 'object' && Array.isArray(memoryGB.models));
+    const options = (limit && typeof limit === 'object') ? limit : (opts && typeof opts === 'object' ? opts : {});
+    const rawLimit = (limit && typeof limit === 'object') ? (limit.limit ?? 3) : limit;
+    const cap = Number.isFinite(Number(rawLimit)) && Number(rawLimit) >= 0 ? Math.floor(Number(rawLimit)) : 3;
+    const rec = isRec ? memoryGB : recommendModelsForMemory(memoryGB, options);
+    const compatible = (Array.isArray(rec?.models) ? rec.models : []).filter(m => m.supportsBackend !== false);
+    const fitting = compatible.filter(m => m.fits);
+    if (fitting.length) return fitting.slice(0, cap);
+    const fallbackTail = Number(options.fallbackTail);
+    if (Number.isFinite(fallbackTail) && fallbackTail > 0) {
+        return compatible.slice(-Math.floor(fallbackTail)).slice(0, cap);
+    }
+    return (compatible.length ? compatible : (Array.isArray(rec?.models) ? rec.models : [])).slice(0, cap);
 }

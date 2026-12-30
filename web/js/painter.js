@@ -10,6 +10,12 @@
  */
 import { MEMORY_PICTURE_PREFIX } from '../../shared/lib/constants.js';
 import {
+    TRY_PORTRAIT_COPY,
+    NON_REF_MODEL_COPY,
+    shortMoodLabel,
+    parseRefTag,
+    buildKindMembers,
+    collectSeeBackground,
     matchPictureCards,
     shownPictureCards,
     resolveExpressionSlots,
@@ -29,12 +35,10 @@ import {
     applyGuidedNoteToPrompt,
     resolveScenePortraitRefs,
 } from '../../shared/lib/pictures.js';
-import { escapeRegex, wordBoundaryRegex } from '../../shared/lib/text.js';
+import { bytesToBase64, escapeRegex, wordBoundaryRegex } from '../../shared/lib/text.js';
 
 const STAGED_IMG_RE = /^\/api\/relay\/paint\/staged\/[0-9a-f]{32}\.(?:jpe?g|png|webp)$/i;
 const RASTER_IMG_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif)$/i;
-const TRY_PORTRAIT_COPY = 'Exit Try to paint, tweak, or upload portraits.';
-const shortSlotLabel = (label) => String(label || '').split(' / ')[0].trim();
 import { transactBookEntry, transactMeta, transactPassage } from './persistence.js';
 import { anySignal } from './api.js';
 import { createLightboxController } from './lightbox.js';
@@ -102,7 +106,7 @@ export function describeRefOffReason(offReason, modelFallback) {
     if (offReason === 'auto-no-ref') {
         return 'Tweak and Expressions need a reference-capable mflux model (Qwen-Image-2.1 or FLUX.2-klein) installed. Repaint or upload a photo instead.';
     }
-    return modelFallback || "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
+    return modelFallback || NON_REF_MODEL_COPY;
 }
 
 export function normalizeImageUrl(url) {
@@ -149,8 +153,9 @@ export function createPainterController({
     const deletingImages = new Set();
     let pendingFlip = null; // { gen, msgIndex, msg, savedIdx, timer }
     let imageModels = { available: false, checked: false, standard: [], nsfw: [], defaultStandard: '', defaultNsfw: '' };
+    const emptyPaintCaps = () => ({ provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] });
     // Cached ping capabilities (refreshed on story open / World Rules save) so previewNextShot() stays synchronous.
-    let paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
+    let paintCaps = emptyPaintCaps();
     // Unkept in-RAM relay candidates: `${book}::${uid}` -> { [slotKey]: { url, prompt, seed } | { failed, message } }
     const stagedPoses = new Map();
     const pendingStaged = new Set();
@@ -368,81 +373,6 @@ export function createPainterController({
         };
     }
 
-    function buildKindMembers(picCards, entries) {
-        const members = {};
-        const norm = (v) => String(v || '').toLowerCase().replace(/[-\s]+/g, ' ');
-        for (const card of Array.isArray(picCards) ? picCards : []) {
-            if (!card || card.off || card.named) continue;
-            const cardName = String(card.name || card.keys?.[0] || '').trim();
-            const keys = (Array.isArray(card.keys) ? card.keys : []).map(k => norm(k).trim()).filter(k => k.length >= 2);
-            if (!cardName || !keys.length) continue;
-            const re = wordBoundaryRegex(keys, 'u');
-            const names = [];
-            for (const item of entries || []) {
-                const e = item?.entry || item;
-                const ename = String(e?.comment || '').trim();
-                if (!ename || e?.depart_type === 'location') continue;
-                // Check only appearance + opening identity/species lines so mentioning pets or other
-                // creatures later in a character's biography never misclassifies them as that species.
-                const hay = norm(entryIdentityText(e));
-                if (hay && re.test(hay)) names.push(ename);
-            }
-            if (names.length) members[cardName] = [...new Set(names)];
-        }
-        return members;
-    }
-
-    const SEE_STOPWORDS = new Set([
-        'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'near', 'next', 'beside',
-        'outside', 'inside', 'behind', 'front', 'through', 'across', 'toward', 'towards', 'looking',
-        'looks', 'look', 'standing', 'stands', 'stand', 'sitting', 'sits', 'sit', 'walking', 'walks',
-        'holding', 'holds', 'watching', 'watches', 'staring', 'stares', 'window', 'door', 'room',
-        'house', 'family', 'his', 'her', 'their', 'this', 'that', 'them', 'they', 'there', 'where',
-        'when', 'while', 'about', 'around', 'against', 'above', 'below', 'between', 'after', 'before',
-        'close', 'wide', 'shot', 'view', 'scene', 'show', 'showing', 'draw', 'paint', 'picture',
-    ]);
-
-    function collectSeeBackground(seeText, alreadyIncludedText) {
-        const cleanSee = String(seeText || '').trim();
-        if (!cleanSee) return '';
-        const rawTokens = cleanSee.match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
-        const terms = [...new Set(rawTokens.map(w => w.replace(/^'+|'+$/g, '').toLowerCase()))]
-            .filter(w => w.length >= 3 && !SEE_STOPWORDS.has(w))
-            .filter(w => !wordBoundaryRegex(w, 'iu').test(String(alreadyIncludedText || '')));
-        if (!terms.length) return '';
-        const termRe = wordBoundaryRegex(terms, 'iu');
-        const snippets = [];
-        const seen = new Set();
-        const pushSnippet = (text) => {
-            const clean = String(text || '').replace(/\s+/g, ' ').trim();
-            if (!clean || seen.has(clean)) return;
-            seen.add(clean);
-            snippets.push(clean);
-        };
-        const meta = store.state.session.lines.length ? store.getMeta() : {};
-        for (const sent of String(meta.storySummary || '').split(/(?<=[.!?])\s+|\r?\n/)) {
-            if (sent && termRe.test(sent)) pushSnippet(sent);
-        }
-        for (const mem of (Array.isArray(meta.memories) ? meta.memories.slice(-12) : [])) {
-            const txt = String(mem?.text || mem?.summary || '');
-            for (const sent of txt.split(/(?<=[.!?])\s+|\r?\n/)) {
-                if (sent && termRe.test(sent)) pushSnippet(sent);
-            }
-        }
-        const recent = store.getMessages().filter(m => m && !m.is_system).slice(-45);
-        for (let i = recent.length - 1; i >= 0 && snippets.length < 8; i--) {
-            const mes = String(recent[i].mes || '');
-            if (!termRe.test(mes)) continue;
-            for (const sent of mes.split(/(?<=[.!?])\s+|\r?\n/)) {
-                if (sent && termRe.test(sent)) {
-                    pushSnippet(sent.slice(0, 260));
-                    if (snippets.length >= 8) break;
-                }
-            }
-        }
-        return snippets.slice(0, 6).join(' ').slice(0, 1200);
-    }
-
     /* -------------------------------------------------------------- */
     /* Image Model Catalog                                            */
     /* -------------------------------------------------------------- */
@@ -463,19 +393,11 @@ export function createPainterController({
                 defaultStandard: standard[0]?.id || 'auto',
                 defaultNsfw: nsfw[0]?.id || '',
             };
-            if (ping) {
-                paintCaps = {
-                    provider: typeof ping.provider === 'string' ? ping.provider : '',
-                    autoSupportsRefs: typeof ping.autoSupportsRefs === 'boolean' ? ping.autoSupportsRefs : undefined,
-                    autoMaxRefs: Number(ping.autoMaxRefs) > 0 ? Number(ping.autoMaxRefs) : 0,
-                    loraChars: Array.isArray(ping.loraChars) ? ping.loraChars : [],
-                };
-            } else {
-                paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
-            }
+            paintCaps = emptyPaintCaps();
+            updatePaintCapsFromPing(ping);
         } catch {
             imageModels = { available: false, checked: true, standard: [], nsfw: [], defaultStandard: 'auto', defaultNsfw: '' };
-            paintCaps = { provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] };
+            paintCaps = emptyPaintCaps();
         }
         return imageModels;
     }
@@ -496,13 +418,17 @@ export function createPainterController({
         const cleanGuide = String(guideNote || '').replace(/\s+/g, ' ').trim().slice(0, 400);
         const combinedSeeText = [String(seeText || '').trim(), cleanGuide].filter(Boolean).join('. ');
         const hasSee = Boolean(combinedSeeText);
-        const priorNarration = store.getMessages()
+        const messages = store.getMessages();
+        const priorNarration = messages
             .filter(m => m && !m.is_system && !m.is_user && String(m.mes || '').trim() !== targetTrim)
             .slice(-3)
             .map(m => String(m.mes || '').trim())
             .join('\n\n')
             .slice(-3600);
-        const seeBackground = hasSee ? collectSeeBackground(combinedSeeText, [passageText, priorNarration].filter(Boolean).join('\n')) : '';
+        const meta = store.state.session.lines.length ? store.getMeta() : {};
+        const seeBackground = hasSee
+            ? collectSeeBackground(combinedSeeText, [passageText, priorNarration].filter(Boolean).join('\n'), { meta, messages })
+            : '';
         const shot = buildShotCast({ passageText, seeText: combinedSeeText, priorNarration, seeBackground, mature, overrides: seeOverrides });
         const triggers = resolvePainterDetailTriggers();
         const playerName = String(store.getMeta().playerName || s.userName || 'the player').trim();
@@ -1152,21 +1078,15 @@ export function createPainterController({
             const sourceTags = allowSourceRefs ? extractRefTags(rawSourcePrompt) : [];
             const keptSourceTags = cleanCustomPrompt
                 ? sourceTags.filter((tag) => {
-                    const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(tag);
-                    const tagName = m ? m[1].trim() : '';
+                    const tagName = parseRefTag(tag)?.name || '';
                     return tagName && wordBoundaryRegex([tagName], 'iu').test(cleanCustomPrompt);
                 })
                 : sourceTags;
             const baseText = cleanCustomPrompt || stripRefTags(rawSourcePrompt);
             if (baseText) {
-                const usedUrls = keptSourceTags.map((tag) => {
-                    const m = /=\s*([^\]]+?)\s*\]$/.exec(tag);
-                    return m ? m[1].trim() : '';
-                }).filter(Boolean);
-                const usedNames = keptSourceTags.map((tag) => {
-                    const m = /^\[ref:\s*([^=[\]]+?)\s*=/i.exec(tag);
-                    return m ? m[1].trim() : '';
-                }).filter(Boolean);
+                const parsedKept = keptSourceTags.map(parseRefTag).filter(Boolean);
+                const usedUrls = parsedKept.map(p => p.url);
+                const usedNames = parsedKept.map(p => p.name);
                 const refHeadroom = allowSourceRefs && caps.refsEnabled ? Math.max(0, caps.maxRefs - keptSourceTags.length) : 0;
                 const extraRefs = refHeadroom > 0
                     ? collectMentionedPortraitRefs([cleanGuideNote, cleanCustomPrompt].filter(Boolean).join(' '), {
@@ -1470,7 +1390,6 @@ export function createPainterController({
         }
     }
 
-    const NON_REF_MODEL_COPY = "Your image model can't paint from a reference. Set Standard image model to Auto in the AI tab.";
     const stagedKey = (bookName, cardUid) => `${String(bookName || '')}::${Number(cardUid)}`;
 
     function getStagedPoses(bookName, cardUid) {
@@ -1607,12 +1526,8 @@ export function createPainterController({
         }
         if (typeof file.arrayBuffer === 'function') {
             const bytes = new Uint8Array(await file.arrayBuffer());
-            let bin = '';
-            for (let i = 0; i < bytes.length; i += 0x8000) {
-                bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-            }
             const mime = file.type || 'image/jpeg';
-            return `data:${mime};base64,${globalThis.btoa(bin)}`;
+            return `data:${mime};base64,${bytesToBase64(bytes)}`;
         }
         throw new Error('Image upload is not supported in this browser.');
     }
@@ -1625,16 +1540,14 @@ export function createPainterController({
         return res.url;
     }
 
-    async function uploadCardPortrait(cardUid, file, onUpdated, { bookName = '', poseKey = '', poseLabel = '' } = {}) {
+    async function runPortraitUpload({ file, tryMessage, precheck = null, extraRec = null, save, savedMessage, onUpdated }) {
         const { session } = store.state;
         if (session.tryId) {
-            toast('Exit Try to upload saved portrait photos.', 'info');
+            toast(tryMessage, 'info');
             return;
         }
+        if (precheck && !precheck()) return;
         const gen = session.generation;
-        const targetBookData = typeof store.getBookData === 'function' ? store.getBookData(bookName) : session.bookData;
-        const entry = targetBookData?.entries?.[cardUid];
-        if (!entry) return;
         let url = '';
         try {
             url = await uploadPortraitFile(file);
@@ -1646,28 +1559,52 @@ export function createPainterController({
             api.deleteImage?.({ path: url })?.catch?.(() => {});
             return;
         }
-        const rec = { url, uploaded: true, ...(poseLabel ? { label: poseLabel } : {}), createdAt: Date.now() };
+        const rec = { url, uploaded: true, ...(extraRec || {}), createdAt: Date.now() };
         let oldUrl = '';
         await commitPaintedImage({
             newUrl: url,
             tryId: '',
-            save: () => transactBookEntry(store, persistBook, cardUid, (entries) => {
-                const targetEntry = (entries[cardUid] ||= entry);
-                if (poseKey) {
-                    targetEntry.depart_pose_portraits ||= {};
-                    oldUrl = targetEntry.depart_pose_portraits[poseKey]?.url || '';
-                    targetEntry.depart_pose_portraits[poseKey] = rec;
-                } else {
-                    oldUrl = getCardPortrait(targetEntry)?.url || '';
-                    targetEntry.depart_portrait = rec;
-                }
-            }, { bookName, toast, errorMessage: 'Could not save portrait' }),
+            save: () => save(rec, (prevUrl) => { oldUrl = prevUrl; }),
             getReplacedUrl: () => oldUrl,
             onConflicted: () => onUpdated?.(),
             onSaved: () => {
-                toast(poseLabel ? `${poseLabel} photo saved` : 'Portrait photo saved', 'ok');
+                toast(savedMessage, 'ok');
                 onUpdated?.();
             },
+        });
+    }
+
+    async function runPortraitRemove({ save, removedMessage, onUpdated }) {
+        const { session } = store.state;
+        let oldUrl = '';
+        const out = await save((prevUrl) => { oldUrl = prevUrl; });
+        if (out.status === 'conflicted') { onUpdated?.(); return; }
+        if (out.status !== 'saved') return;
+        if (oldUrl) api.deleteImage?.({ path: oldUrl, tryId: session.tryId || '' })?.catch?.(() => {});
+        toast(removedMessage, 'ok');
+        onUpdated?.();
+    }
+
+    async function uploadCardPortrait(cardUid, file, onUpdated, { bookName = '', poseKey = '', poseLabel = '' } = {}) {
+        const entry = getBookEntry(bookName, cardUid);
+        await runPortraitUpload({
+            file,
+            tryMessage: 'Exit Try to upload saved portrait photos.',
+            precheck: () => Boolean(entry),
+            extraRec: poseLabel ? { label: poseLabel } : null,
+            save: (rec, setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {
+                const targetEntry = (entries[cardUid] ||= entry);
+                if (poseKey) {
+                    targetEntry.depart_pose_portraits ||= {};
+                    setOldUrl(targetEntry.depart_pose_portraits[poseKey]?.url || '');
+                    targetEntry.depart_pose_portraits[poseKey] = rec;
+                } else {
+                    setOldUrl(getCardPortrait(targetEntry)?.url || '');
+                    targetEntry.depart_portrait = rec;
+                }
+            }, { bookName, toast, errorMessage: 'Could not save portrait' }),
+            savedMessage: poseLabel ? `${poseLabel} photo saved` : 'Portrait photo saved',
+            onUpdated,
         });
     }
 
@@ -1678,62 +1615,25 @@ export function createPainterController({
             toast('Shared Story Card books are read-only inside a Try.', 'info');
             return;
         }
-        let oldUrl = '';
-        const out = await transactBookEntry(store, persistBook, cardUid, (entries) => {
-            const targetEntry = entries[cardUid];
-            if (!targetEntry) return false;
-            if (poseKey) {
-                oldUrl = targetEntry.depart_pose_portraits?.[poseKey]?.url || '';
-                if (!oldUrl) return false;
-                delete targetEntry.depart_pose_portraits[poseKey];
-                if (!Object.keys(targetEntry.depart_pose_portraits).length) delete targetEntry.depart_pose_portraits;
-            } else {
-                oldUrl = getCardPortrait(targetEntry)?.url || '';
-                if (!oldUrl) return false;
-                delete targetEntry.depart_portrait;
-            }
-        }, { bookName, toast, errorMessage: 'Could not remove portrait' });
-        if (out.status === 'conflicted') { onUpdated?.(); return; }
-        if (out.status !== 'saved') return;
-        if (oldUrl) api.deleteImage?.({ path: oldUrl, tryId: session.tryId || '' })?.catch?.(() => {});
-        toast(poseKey ? 'Expression portrait removed' : 'Portrait removed', 'ok');
-        onUpdated?.();
-    }
-
-    async function paintPosePortrait(cardUid, poseSlot, onUpdated, { bookName = '' } = {}) {
-        const { session } = store.state;
-        if (session.tryId) {
-            toast(TRY_PORTRAIT_COPY, 'info');
-            return;
-        }
-        const entry = getBookEntry(bookName, cardUid);
-        if (!entry || !poseSlot?.key) return;
-        const basePort = getCardPortrait(entry);
-        if (!basePort?.url) {
-            toast('Paint or upload a portrait first.', 'info');
-            return;
-        }
-        const name = String(entry.comment || 'Character').trim();
-        const baseUrl = String(basePort.url).replace(/^\/+/, '');
-        const cues = String(entry.depart_expression_cues || '').replace(/\s+/g, ' ').trim();
-        const body = `${formatPortraitFraming('chest-up', name)}, ${poseSlot.paintPrompt || poseSlot.label}${cues ? `, ${cues}` : ''}, neutral uncluttered background, sharp focus on face`;
-        await runPortraitPaint({
-            kind: 'pose-portrait',
-            idPrefix: `pose-${cardUid}-${poseSlot.key}`,
-            name: `${name} (${poseSlot.label})`,
-            looks: poseSlot.paintPrompt || poseSlot.label,
-            bodyOverride: body,
-            refTagsList: [formatRefTag(name, baseUrl)].filter(Boolean),
-            useRefs: true,
-            editMode: 'pose',
-            emptyMessage: 'Add a base portrait first.',
+        await runPortraitRemove({
+            save: (setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {
+                const targetEntry = entries[cardUid];
+                if (!targetEntry) return false;
+                if (poseKey) {
+                    const prev = targetEntry.depart_pose_portraits?.[poseKey]?.url || '';
+                    if (!prev) return false;
+                    setOldUrl(prev);
+                    delete targetEntry.depart_pose_portraits[poseKey];
+                    if (!Object.keys(targetEntry.depart_pose_portraits).length) delete targetEntry.depart_pose_portraits;
+                } else {
+                    const prev = getCardPortrait(targetEntry)?.url || '';
+                    if (!prev) return false;
+                    setOldUrl(prev);
+                    delete targetEntry.depart_portrait;
+                }
+            }, { bookName, toast, errorMessage: 'Could not remove portrait' }),
+            removedMessage: poseKey ? 'Expression portrait removed' : 'Portrait removed',
             onUpdated,
-            savePortrait: (rec, setOldUrl) => transactBookEntry(store, persistBook, cardUid, (entries) => {
-                const targetEntry = (entries[cardUid] ||= entry);
-                targetEntry.depart_pose_portraits ||= {};
-                setOldUrl(targetEntry.depart_pose_portraits[poseSlot.key]?.url || '');
-                targetEntry.depart_pose_portraits[poseSlot.key] = { ...rec, label: poseSlot.label };
-            }, { bookName, toast, errorMessage: 'Could not save expression portrait' }),
         });
     }
 
@@ -1741,11 +1641,6 @@ export function createPainterController({
         const { session } = store.state;
         if (session.tryId) {
             toast(TRY_PORTRAIT_COPY, 'info');
-            return { status: 'blocked' };
-        }
-        const isExtra = Boolean(bookName && bookName !== session.book);
-        if (isExtra && session.tryId) {
-            toast('Shared Story Card books are read-only inside a Try.', 'info');
             return { status: 'blocked' };
         }
         const gen = session.generation;
@@ -1859,7 +1754,7 @@ export function createPainterController({
                 if (!Object.keys(liveMap).length) stagedPoses.delete(key);
             }
             if (out.status === 'saved') {
-                toast(picks.length === 1 ? `${shortSlotLabel(picks[0].label || picks[0].slotKey)} updated` : `Saved ${picks.length} expression portraits`, 'ok');
+                toast(picks.length === 1 ? `${shortMoodLabel(picks[0].label || picks[0].slotKey)} updated` : `Saved ${picks.length} expression portraits`, 'ok');
             }
             onUpdated?.();
         }
@@ -1909,7 +1804,7 @@ export function createPainterController({
             const item = {
                 id,
                 _slotKey: slot.key,
-                _label: shortSlotLabel(slot.label),
+                _label: shortMoodLabel(slot.label),
                 prompt,
                 width: 768,
                 height: 1024,
@@ -1978,7 +1873,7 @@ export function createPainterController({
         } else if (failCount > 0) {
             toast(`Painted ${gotCount} of ${slotList.length} — tap the red tile to retry`, 'info');
         } else {
-            toast(gotCount === 1 ? `${shortSlotLabel(slotList[0].label)} ready to review` : `${gotCount} new expressions ready to review`, 'ok');
+            toast(gotCount === 1 ? `${shortMoodLabel(slotList[0].label)} ready to review` : `${gotCount} new expressions ready to review`, 'ok');
         }
         onUpdated?.();
         return out;
@@ -2086,58 +1981,33 @@ export function createPainterController({
     }
 
     async function uploadPlayerPortrait(file, onUpdated) {
-        const { session } = store.state;
-        if (!session.lines.length) return;
-        if (session.tryId) {
-            toast('Exit Try to upload a saved player portrait.', 'info');
-            return;
-        }
-        const gen = session.generation;
-        let url = '';
-        try {
-            url = await uploadPortraitFile(file);
-        } catch (err) {
-            if (store.isCurrent(gen)) toast(err?.message || 'Could not upload portrait', 'error');
-            return;
-        }
-        if (!store.isCurrent(gen)) {
-            api.deleteImage?.({ path: url })?.catch?.(() => {});
-            return;
-        }
-        const rec = { url, uploaded: true, createdAt: Date.now() };
-        let oldUrl = '';
-        await commitPaintedImage({
-            newUrl: url,
-            tryId: '',
-            save: () => transactMeta(store, persistStory, (curMeta) => {
+        if (!store.state.session.lines.length) return;
+        await runPortraitUpload({
+            file,
+            tryMessage: 'Exit Try to upload a saved player portrait.',
+            save: (rec, setOldUrl) => transactMeta(store, persistStory, (curMeta) => {
                 curMeta.portraits ||= {};
-                oldUrl = curMeta.portraits.player?.url || '';
+                setOldUrl(curMeta.portraits.player?.url || '');
                 curMeta.portraits.player = rec;
             }, { toast, errorMessage: 'Could not save portrait' }),
-            getReplacedUrl: () => oldUrl,
-            onConflicted: () => onUpdated?.(),
-            onSaved: () => {
-                toast('Player portrait saved', 'ok');
-                onUpdated?.();
-            },
+            savedMessage: 'Player portrait saved',
+            onUpdated,
         });
     }
 
     async function removePlayerPortrait(onUpdated) {
-        const { session } = store.state;
-        if (!session.lines.length) return;
-        let oldUrl = '';
-        const out = await transactMeta(store, persistStory, (curMeta) => {
-            oldUrl = curMeta.portraits?.player?.url || '';
-            if (!oldUrl) return false;
-            delete curMeta.portraits.player;
-            if (!Object.keys(curMeta.portraits).length) delete curMeta.portraits;
-        }, { toast, errorMessage: 'Could not remove portrait' });
-        if (out.status === 'conflicted') { onUpdated?.(); return; }
-        if (out.status !== 'saved') return;
-        if (oldUrl) api.deleteImage?.({ path: oldUrl, tryId: session.tryId || '' })?.catch?.(() => {});
-        toast('Player portrait removed', 'ok');
-        onUpdated?.();
+        if (!store.state.session.lines.length) return;
+        await runPortraitRemove({
+            save: (setOldUrl) => transactMeta(store, persistStory, (curMeta) => {
+                const prev = curMeta.portraits?.player?.url || '';
+                if (!prev) return false;
+                setOldUrl(prev);
+                delete curMeta.portraits.player;
+                if (!Object.keys(curMeta.portraits).length) delete curMeta.portraits;
+            }, { toast, errorMessage: 'Could not remove portrait' }),
+            removedMessage: 'Player portrait removed',
+            onUpdated,
+        });
     }
 
     async function paintPortrait(cardUid, onUpdated, { bookName = '' } = {}) {
@@ -2228,7 +2098,6 @@ export function createPainterController({
         flushPendingFlip,
         deletePassageImage,
         paintPortrait,
-        paintPosePortrait,
         paintMissingExpressions,
         paintPortraitVariants,
         commitStagedPortraits,

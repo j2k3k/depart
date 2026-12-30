@@ -1908,7 +1908,6 @@ test('live-session regressions: settings-SSE stamp echo skip, GBNF continuity sc
         toast: () => {},
         runFaithfulHelper: runner.runFaithfulHelper,
         persistStory: async () => true,
-        persistBook: async () => true,
         onRenderTools: () => {},
     });
     const completed = await cont.catchUpMemories({ maxBlocks: 1 });

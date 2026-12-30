@@ -4,12 +4,15 @@
  * My Voices library modal. Reuses `modals.js`, `renderTraitGrid`/`readTraitGrid`, and `.dep-cand-*` CSS.
  */
 import { html, raw } from './html.js';
+import { collapseCtrlWhitespace } from '../../shared/lib/text.js';
 import { describeVoiceOption, QWEN_LANGUAGES, VOICE_TRAITS, VOICE_VIBE_CHIPS } from '../../shared/lib/voice-traits.js';
 import { renderTraitGrid, readTraitGrid } from './world-rules-model.js';
+import { summarizeRecipe } from './voice-studio-ui.js';
 import { openVoiceUploadModal } from './voice-upload.js';
 
 const LETTERS = ['A', 'B', 'C'];
 const randomBatchId = () => `vb_${Math.random().toString(36).slice(2, 12)}`;
+const normLibName = (s) => collapseCtrlWhitespace(s || '', 60);
 
 function groupOpenAiVoices(voices = []) {
     const groups = new Map();
@@ -64,7 +67,6 @@ export function openVoiceStudioModal({
         ? [{ ticket: initialStaged.ticket, wav: initialStaged.wav, recipe: initialStaged.recipe, transcript: initialStaged.transcript, label: 'Uploaded clip' }, ...origCand()]
         : [];
 
-    const normLibName = (s) => String(s || '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
     const parseTtsBlend = (rawExpr, fallbackVoice) => {
         const expr = String(rawExpr || fallbackVoice || '').trim();
         const parseTerm = (part) => {
@@ -617,7 +619,7 @@ export function openMyVoicesModal({
                             <div class="dep-card dep-card-compact dep-stack-xs"><div class="dep-card-row">
                                 <div class="dep-minw-0">
                                     <strong>${item.name}</strong>
-                                    <div class="dep-muted dep-text-2xs dep-truncate">${item.recipe?.ttsVoice ? describeVoiceOption(item.recipe.ttsVoice).label : [item.recipe?.accent, item.recipe?.age, item.recipe?.register, item.recipe?.tone].filter(Boolean).join(' · ')}</div>
+                                    <div class="dep-muted dep-text-2xs dep-truncate">${summarizeRecipe(item.recipe, { compact: true })}</div>
                                 </div>
                                 <div class="dep-row-wrap dep-no-shrink">
                                     <button type="button" class="dep-chip" data-lib-play="${item.id}" ${lockedRow ? 'disabled' : ''}>${playingId === item.id ? 'Stop' : 'Play'}</button>
@@ -686,11 +688,10 @@ export function openMyVoicesModal({
         const commitRename = async (id) => {
             if (busyId || closed) return;
             const cur = items.find(i => i.id === id);
-            const norm = s => String(s || '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
-            const next = norm(renameDraft);
+            const next = normLibName(renameDraft);
             if (!next) { toast?.('Give this voice a name.', 'info'); return; }
             if (next === cur?.name) { renamingId = ''; render(); return; }
-            if (items.some(i => i.id !== id && norm(i.name).toLowerCase() === next.toLowerCase())) {
+            if (items.some(i => i.id !== id && normLibName(i.name).toLowerCase() === next.toLowerCase())) {
                 toast?.('A voice with that name already exists.', 'info');
                 return;
             }

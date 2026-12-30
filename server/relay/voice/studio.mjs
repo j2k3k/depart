@@ -9,7 +9,6 @@ import {
     defaultAuditionTextForLanguage,
     isSafeDeliverySlotKey,
     STANDARD_DELIVERY_SLOTS,
-    STANDARD_DELIVERY_SLOTS_BY_KEY,
     VOICE_TRAITS,
 } from '../../../shared/lib/voice-traits.js';
 import { anySignal } from '../llm-backend.mjs';
@@ -35,8 +34,8 @@ import {
     SpeechError,
 } from './presets.mjs';
 import { splitSpeech } from './script.mjs';
-import { hash, safe, check, lookup, target as cardTarget, findCard, speakers, encode } from './playback.mjs';
-import { validateOpenAiVoiceExpr } from './worker.mjs';
+import { hash, safe, check, lookup, target as cardTarget, findCard, speakers, encode, resolveDirectTtsDelivery } from './playback.mjs';
+import { getEngineInfo, validateOpenAiVoiceExpr } from './worker.mjs';
 
 const SILENT_REF_WAV = silentRefWav();
 const isSilentPlaceholder = (buf) => !buf || (Buffer.isBuffer(buf) && (buf.length <= 1024 || buf.equals(SILENT_REF_WAV)));
@@ -47,22 +46,23 @@ const BATCH_ID_RE = /^[a-zA-Z0-9_-]{4,48}$/;
 const cleanBatchId = (raw) => (BATCH_ID_RE.test(String(raw || '').trim()) ? String(raw).trim() : randomBytes(8).toString('hex'));
 const forbidden = (detail = 'Cannot modify saved voice defaults or library during a Try.') =>
     Object.assign(new SpeechError('voice_forbidden'), { status: 403, detail });
-const scopeTag = (user, ctx, standalone) => {
+const stageScopeFor = (user, ctx, standalone) => {
     const stand = Boolean(standalone && !ctx?.held);
     return {
-        _user: user || ctx?.user || '',
-        _tryId: stand ? '' : (ctx?.tryId || ''),
-        _ctxKey: stand ? '' : (ctx?.key || ''),
+        user: user || ctx?.user || '',
+        ctxKey: stand ? '' : (ctx?.key || ''),
+        tryId: stand ? '' : (ctx?.tryId || ''),
     };
+};
+const scopeTag = (user, ctx, standalone) => {
+    const s = stageScopeFor(user, ctx, standalone);
+    return { _user: s.user, _tryId: s.tryId, _ctxKey: s.ctxKey };
 };
 const clampBlend = (raw, fallback) => (Number.isFinite(Number(raw)) ? Math.min(1, Math.max(0, Number(raw))) : fallback);
 
 function putStaged(stage, { user, ctx, t, row = null, standalone = false, batchId = '', phase = 'ready', audio, recipe, auditionText = '' }) {
-    const stand = Boolean(standalone && !ctx?.held);
     return stage.put({
-        user: user || ctx?.user || '',
-        ctxKey: stand ? '' : (ctx?.key || ''),
-        tryId: stand ? '' : (ctx?.tryId || ''),
+        ...stageScopeFor(user, ctx, standalone),
         targetKind: t.kind,
         targetId: t.id,
         cardKey: row?.key || t.row?.key || '',
@@ -270,18 +270,14 @@ function buildRecipeFromBody(body, baseFields, fallbackRecipe = null) {
 
 function renderDirectTts({ worker, anchors, user, ctx, standalone, signal, worldRules = null }, recipe, text, slotKey = '') {
     const req = synthesisRequest(recipe, null, anchors);
-    const stdMeta = slotKey && Object.hasOwn(STANDARD_DELIVERY_SLOTS_BY_KEY, slotKey) ? STANDARD_DELIVERY_SLOTS_BY_KEY[slotKey] : null;
-    const customMeta = (!stdMeta && slotKey && Array.isArray(worldRules?.voiceDeliveries))
-        ? worldRules.voiceDeliveries.find(d => d?.key === slotKey)
-        : null;
-    const moodHint = stdMeta?.openaiMoodHint || customMeta?.instructHint || '';
+    const { moodHint, speedNudge } = resolveDirectTtsDelivery(slotKey, worldRules);
     const instruct = [req.instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
     return worker.render({
         text: text || req.text || defaultAuditionTextForLanguage(recipe.language || 'english'),
         voiceHint: {
             instruct,
             ttsVoice: recipe.ttsVoice || '',
-            speed: (recipe.speed ?? 1.0) * (stdMeta?.openaiSpeedNudge || 1.0),
+            speed: (recipe.speed ?? 1.0) * speedNudge,
             seed: recipe.seed,
             autoVariety: false,
         },
@@ -506,9 +502,7 @@ export async function handleStudioAction({
     const session = ctx?.session || null;
     const store = ctx?.store || null;
     const deliverySlots = resolveDeliverySlots(worldRules);
-    const engineInfo = worker?.engineInfo ? await worker.engineInfo({ signal }) : {
-        kind: worker?.directTts ? 'openai-tts' : 'mlx', model: '', defaultVoice: '', supportsBlend: false, voices: [],
-    };
+    const engineInfo = await getEngineInfo(worker, { signal });
 
     if (action === 'recent') {
         const recent = [];
@@ -621,9 +615,10 @@ export async function handleStudioAction({
     if (action === 'revoice') {
         if (worker && !worker.available()) throw new SpeechError('voice_missing');
         if (worker?.directTts) throw new Error('Revoice is only used for MLX voices');
-        const scopeFilter = isStandaloneDefault
-            ? { user, ctxKey: '', tryId: '', targetKind: t.kind, targetId: t.id, slotKey: t.slot, phase: 'design' }
-            : { user: ctx.user, ctxKey: ctx.key, tryId: ctx.tryId || '', targetKind: t.kind, targetId: t.id, slotKey: t.slot, phase: 'design' };
+        const scopeFilter = {
+            ...stageScopeFor(user, ctx, isStandaloneDefault),
+            targetKind: t.kind, targetId: t.id, slotKey: t.slot, phase: 'design',
+        };
         const designEntry = check(stage.take(String(body.designTicket || ''), scopeFilter));
         const blendSpec = body.blendFrom || (t.slot ? { kind: t.kind, scope: t.scope, card: t.cardRef, id: t.id } : null);
         const identitySrc = await resolveOpaqueSourceWav(blendSpec, {
@@ -683,7 +678,7 @@ export async function handleStudioAction({
         const keepSiblings = Boolean(body.keepSiblings);
         const batchId = cleanBatchId(body.batchId);
         const designOnly = body.phase === 'design' && !worker?.directTts;
-        if (ctx) { ctx.hasVoices = true; ctx.audition = null; }
+        if (ctx) ctx.hasVoices = true;
         const existingRec = isStandaloneDefault
             ? readPlayerDefault(userRoot, { includeAudio: false })?.recipe
             : (session?.info(id)?.recipe || null);
@@ -819,7 +814,6 @@ export async function handleStudioAction({
             }
         }
         if (signal.aborted || (ctx && !ctx.current())) { stage?.discard(sample.ticket); live(); }
-        if (ctx) ctx.audition = { ticket: sample.ticket, id, revision: row?.revision, key: row?.key };
         return { ...audition(sample), ...(row ? { target: cardTarget(row) } : {}) };
     }
 
@@ -852,11 +846,8 @@ export async function handleStudioAction({
             } finally {
                 audioCopy?.fill?.(0);
             }
-            stage.discard(ticket, { user, tryId: '' });
-            for (const dt of discardList) stage.discard(dt, { user, tryId: '' });
-            if (staged.batchId) {
-                stage.discardWhere(e => e.user === user && e.tryId === '' && ctxKeys.includes(e.ctxKey) && e.batchId === staged.batchId);
-            }
+            stage.discardSpec({ tickets: [ticket, ...discardList] }, { user, tryId: '' });
+            if (staged.batchId) stage.discardSpec({ batchId: staged.batchId }, { user, tryId: '', ctxKeys });
             if (ctx) changedVoices(ctx);
             return { ok: true };
         }
@@ -874,6 +865,11 @@ export async function handleStudioAction({
         const sourceId = fromTemp ? rawSourceId : id;
         const targetKinds = fromTemp ? (sourceId !== id ? ['temp'] : ['temp', 'card']) : [t.kind];
         const acceptAnyCtx = t.kind === 'player' && !isTry && !ctx.held;
+        const stageScope = {
+            user: ctx.user,
+            ...(acceptAnyCtx ? { ctxKeys: ['', ctx.key] } : { ctxKey: ctx.key }),
+            tryId: ctx.tryId || '',
+        };
         const batchIdsToClean = new Set();
         let librarySaved = null;
         let committed = 0;
@@ -883,9 +879,7 @@ export async function handleStudioAction({
                 const sk = item?.slot ? String(item.slot).trim().toLowerCase() : '';
                 if (sk && !isSafeDeliverySlotKey(sk)) check(false);
                 const stagedBefore = stage?.get(tk, {
-                    user: ctx.user,
-                    ...(acceptAnyCtx ? { ctxKeys: ['', ctx.key] } : { ctxKey: ctx.key }),
-                    tryId: ctx.tryId || '',
+                    ...stageScope,
                     targetKinds,
                     targetId: sourceId,
                     slotKey: sk,
@@ -910,9 +904,7 @@ export async function handleStudioAction({
                 }
             }
             if (batchTickets.length > 1 && batchIdsToClean.size) {
-                stage?.discardWhere(e => e.user === ctx.user && e.tryId === (ctx.tryId || '')
-                    && (acceptAnyCtx ? (e.ctxKey === '' || e.ctxKey === ctx.key) : e.ctxKey === ctx.key)
-                    && batchIdsToClean.has(e.batchId));
+                for (const bid of batchIdsToClean) stage?.discardSpec({ batchId: bid }, stageScope);
             }
             if (committed > 0 && t.kind === 'player' && session.getPlayerMode() === 'off') {
                 session.setPlayerMode('custom');

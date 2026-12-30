@@ -180,6 +180,81 @@ export function readJsonObjectSync(filePath, {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 }
 
+function toBufferView(value) {
+    if (Buffer.isBuffer(value)) return value;
+    if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    return Buffer.from(value);
+}
+
+/**
+ * Reads an HTTP Response body with a strict byte ceiling, pre-rejecting oversized
+ * Content-Length headers, cancelling overflowing streams, and supporting non-stream
+ * arrayBuffer() / text() fallbacks.
+ */
+export async function readBoundedBody(res, maxBytes, {
+    strictContentLength = false,
+    zeroFill = false,
+    cancelOnReadError = true,
+    onOverflow = null,
+} = {}) {
+    const makeOverflowError = () => (
+        typeof onOverflow === 'function'
+            ? onOverflow()
+            : Object.assign(new Error('Response body exceeds size limit'), { code: 'BODY_TOO_LARGE' })
+    );
+    const rawCl = String(res?.headers?.get?.('content-length') || '').trim();
+    if (rawCl) {
+        const over = strictContentLength
+            ? (!/^\d+$/.test(rawCl) || Number(rawCl) > maxBytes)
+            : (Number(rawCl) > maxBytes);
+        if (over) {
+            try { await res.body?.cancel?.(); } catch { /* ignore */ }
+            throw makeOverflowError();
+        }
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        let overflowed = false;
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value) continue;
+                const chunk = toBufferView(value);
+                total += chunk.length;
+                if (total > maxBytes) {
+                    overflowed = true;
+                    if (zeroFill) chunk.fill(0);
+                    try { await reader.cancel(); } catch { /* ignore */ }
+                    throw makeOverflowError();
+                }
+                chunks.push(chunk);
+            }
+            return Buffer.concat(chunks, total);
+        } catch (err) {
+            if (!overflowed && cancelOnReadError) {
+                try { await reader.cancel(); } catch { /* ignore */ }
+            }
+            throw err;
+        } finally {
+            if (zeroFill) {
+                for (const c of chunks) c.fill(0);
+            }
+            try { reader.releaseLock?.(); } catch { /* ignore */ }
+        }
+    }
+    const buf = typeof res.arrayBuffer === 'function'
+        ? toBufferView(await res.arrayBuffer())
+        : (typeof res.text === 'function' ? Buffer.from(await res.text(), 'utf8') : Buffer.alloc(0));
+    if (buf.length > maxBytes) {
+        if (zeroFill) buf.fill(0);
+        throw makeOverflowError();
+    }
+    return buf;
+}
+
 /**
  * Quiet GET JSON fetch with timeout, 256 KiB streaming cap, and `redirect: 'error'`.
  * Never throws; returns `{ ok, status, json }`.
@@ -192,38 +267,16 @@ export async function fetchJsonQuiet(url, { headers = {}, timeoutMs = 1500, maxB
             signal: AbortSignal.timeout(timeoutMs),
             redirect: 'error',
         });
-        const cl = Number(res.headers?.get?.('content-length') || 0);
-        if (cl > maxBytes) {
-            try { await res.body?.cancel?.(); } catch { /* ignore */ }
-            return { ok: false, status: res.status, json: null };
-        }
-        let raw = '';
-        if (res.body && typeof res.body.getReader === 'function') {
-            const reader = res.body.getReader();
-            const chunks = [];
-            let total = 0;
-            try {
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-                    total += chunk.length;
-                    if (total > maxBytes) {
-                        try { await reader.cancel(); } catch { /* ignore */ }
-                        return { ok: false, status: res.status, json: null };
-                    }
-                    chunks.push(chunk);
-                }
-            } finally {
-                try { reader.releaseLock?.(); } catch { /* ignore */ }
-            }
-            raw = Buffer.concat(chunks, total).toString('utf8');
-        } else {
-            raw = await res.text().catch(() => '');
-            if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        let buf;
+        try {
+            buf = await readBoundedBody(res, maxBytes);
+        } catch (err) {
+            if (err?.code === 'BODY_TOO_LARGE') {
                 return { ok: false, status: res.status, json: null };
             }
+            throw err;
         }
+        const raw = buf.toString('utf8');
         let json = null;
         try { json = raw ? JSON.parse(raw) : null; } catch { json = null; }
         return { ok: res.ok, status: res.status, json };
