@@ -10,7 +10,7 @@
  */
 import { CARD_EXTRA_FIELDS, sanitizeCardCastFields } from '../../shared/lib/cards.js';
 import { VOICE_TRAITS as TRAITS, NARRATOR_PRESETS, NARRATOR_PRESETS_BY_ID } from '../../shared/lib/voice-traits.js';
-import { html, raw, setHtml } from './html.js';
+import { html, raw, setHtml, downloadBlob } from './html.js';
 import { transactMeta } from './persistence.js';
 import {
     DEFAULT_REGIONAL_ANCHORS,
@@ -371,11 +371,9 @@ export function openWorldRulesManager({ store, api, toast, openModal, voices, on
         onAll('#btnWrExportJson', () => {
             const clean = validateDraftForSave();
             if (!clean) return;
-            const url = URL.createObjectURL(new Blob([JSON.stringify(clean, null, 2) + '\n'], { type: 'application/json' }));
-            const a = Object.assign(document.createElement('a'), { href: url, download: `${clean.id || 'world-pack'}.worldpack.json` });
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            toast(`Exported ${a.download}`, 'ok');
+            const filename = `${clean.id || 'world-pack'}.worldpack.json`;
+            downloadBlob(new Blob([JSON.stringify(clean, null, 2) + '\n'], { type: 'application/json' }), filename);
+            toast(`Exported ${filename}`, 'ok');
         });
         onAll('[data-wr-load-pack]', async el => {
             try {

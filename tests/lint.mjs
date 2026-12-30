@@ -878,7 +878,9 @@ function checkUnusedCss() {
             }
         }
     });
-    const usedVars = new Set([...css.matchAll(/var\(\s*(--dep-[a-z0-9-]+)/g)].map(m => m[1]));
+    const guideCssPath = path.join(ROOT, 'web', 'guide.css');
+    const guideCss = fs.existsSync(guideCssPath) ? fs.readFileSync(guideCssPath, 'utf8') : '';
+    const usedVars = new Set([...`${css}\n${guideCss}`.matchAll(/var\(\s*(--dep-[a-z0-9-]+)/g)].map(m => m[1]));
     const seenVar = new Set();
     lines.forEach((line, idx) => {
         for (const m of line.matchAll(/(--dep-[a-z0-9-]+)\s*:/g)) {
@@ -890,6 +892,39 @@ function checkUnusedCss() {
             }
         }
     });
+    if (guideCss) {
+        const guideSources = [
+            path.join(ROOT, 'web', 'guide.html'),
+            path.join(ROOT, 'web', 'js', 'guide.js'),
+            path.join(ROOT, 'web', 'js', 'docs-common.js'),
+        ].filter(f => fs.existsSync(f));
+        const guideHaystack = guideSources.map(f => fs.readFileSync(f, 'utf8')).join('\n');
+        const seenGuide = new Set();
+        const guideLines = guideCss.split('\n');
+        guideLines.forEach((line, idx) => {
+            for (const m of line.matchAll(/\.((?:dep)-[a-z0-9-]+|dep_[a-z0-9_]+|is-[a-z0-9-]+)/g)) {
+                const cls = m[1];
+                if (seenGuide.has(cls)) continue;
+                seenGuide.add(cls);
+                const clsRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(cls)}(?![A-Za-z0-9_-])`);
+                if (!clsRe.test(guideHaystack)) {
+                    issues.push({ rel: 'web/guide.css', rule: 'no-unused-css', line: idx + 1, col: m.index + 1, msg: `Guide CSS class '.${cls}' is never referenced in web/guide.html or guide scripts` });
+                }
+            }
+        });
+        const guideUsedVars = new Set([...guideCss.matchAll(/var\(\s*(--(?:dep|guide)-[a-z0-9-]+)/g)].map(m => m[1]));
+        const seenGuideVar = new Set();
+        guideLines.forEach((line, idx) => {
+            for (const m of line.matchAll(/(--(?:dep|guide)-[a-z0-9-]+)\s*:/g)) {
+                const v = m[1];
+                if (seenGuideVar.has(v)) continue;
+                seenGuideVar.add(v);
+                if (!guideUsedVars.has(v) && !guideHaystack.includes(v)) {
+                    issues.push({ rel: 'web/guide.css', rule: 'no-unused-css', line: idx + 1, col: m.index + 1, msg: `Guide CSS custom property '${v}' is never used` });
+                }
+            }
+        });
+    }
     const gateCssPath = path.join(ROOT, 'server', 'gate', 'ui', 'gate.css');
     if (fs.existsSync(gateCssPath)) {
         const gateCss = fs.readFileSync(gateCssPath, 'utf8');

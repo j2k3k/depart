@@ -79,3 +79,28 @@ export async function copyText(text, { isLocked = null, trim = false } = {}) {
         }
     }
 }
+
+/**
+ * Triggers a browser file download for `blob` as `filename`.
+ * Appends `<a download>` to `document.body` before clicking (required by Safari/Firefox),
+ * removes it cleanly in `finally`, and schedules `URL.revokeObjectURL`.
+ */
+export function downloadBlob(blob, filename) {
+    const doc = globalThis.document;
+    const UrlApi = globalThis.URL;
+    if (!doc?.createElement || !doc?.body || typeof UrlApi?.createObjectURL !== 'function') return false;
+    const url = UrlApi.createObjectURL(blob);
+    const a = doc.createElement('a');
+    a.href = url;
+    a.download = String(filename || 'download');
+    try {
+        doc.body.appendChild(a);
+        a.click();
+    } finally {
+        if (typeof a.remove === 'function') a.remove();
+        else doc.body.removeChild?.(a);
+        const timer = setTimeout(() => { try { UrlApi.revokeObjectURL?.(url); } catch { /* ignore */ } }, 1000);
+        timer?.unref?.();
+    }
+    return true;
+}

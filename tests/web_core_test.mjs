@@ -5424,10 +5424,10 @@ test('W0-E Shared client helpers: library.js base64 chunks, extras.js copyText/c
         ]);
         const replacedUrls = [];
         const pingQueue = [
-            { status: 200, ok: true, body: { version: '0.1.11', account: { handle: 'alice' }, user: { handle: 'alice' } } },
+            { status: 200, ok: true, body: { version: '0.1.11', user: { handle: 'alice' } } },
             { status: 401, ok: false, body: {} },
             { status: 403, ok: false, body: {} },
-            { status: 200, ok: true, body: { version: '0.1.11', account: { handle: 'bob' }, user: { handle: 'bob' } } },
+            { status: 200, ok: true, body: { version: '0.1.11', user: { handle: 'bob' } } },
         ];
         let pingCalls = 0;
         let clipShouldFail = false;
@@ -5507,7 +5507,7 @@ test('W0-E Shared client helpers: library.js base64 chunks, extras.js copyText/c
             assert.equal(pingCalls, 3);
             assert.equal(replacedUrls.at(-1), RECONNECT_URL, '403 on persisted pageshow must redirect to RECONNECT_URL');
 
-            // Account mismatch redirect (supplies both account.handle and user.handle so both HEAD & Lane B work)
+            // Account mismatch redirect using real /api/ping user.handle payload
             fireL(docListeners, 'visibilitychange');
             await flushTicks();
             assert.equal(pingCalls, 4);
@@ -6513,5 +6513,501 @@ test('W0-E CSS invariants & finder.js isAppLocked() smoke test', async () => {
             assert.equal(winKeyListeners.length, 0, 'Closing finder must remove window keydown listener');
             closeFinder();
         });
+    }
+});
+
+test('B-SETUP-1: syncDocsSession and /guide detect live account switch via /api/ping data.user.handle', async () => {
+    const { RECONNECT_URL } = await import('../shared/lib/account-session.js');
+    const { syncDocsSession } = await import('../web/js/docs-common.js');
+
+    const flushTicks = async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    class NoopBroadcastChannel {
+        constructor() { this.onmessage = null; }
+        postMessage() {}
+        close() {}
+        addEventListener() {}
+        removeEventListener() {}
+    }
+
+    // 1. Direct syncDocsSession({ watchGate: true }) with real /api/ping shape (user.handle only, no data.account)
+    {
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const replacedUrls = [];
+        const badgeEl = { textContent: 'v0.0.0' };
+        const pingQueue = [
+            { status: 200, ok: true, body: { ok: true, version: '0.1.11', user: { handle: 'alice', username: 'alice', role: 'admin', isAdmin: true } } },
+            { status: 200, ok: true, body: { ok: true, version: '0.1.11', user: { handle: 'bob', username: 'bob', role: 'member', isAdmin: false } } },
+        ];
+        const mockDoc = {
+            hidden: false,
+            getElementById: (id) => (id === 'aboutFooterVer' ? badgeEl : null),
+            addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+        };
+        const mockWin = {
+            addEventListener: (ev, fn) => (winListeners.get(ev) || winListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+        };
+        await withMockGlobals({
+            document: mockDoc,
+            window: mockWin,
+            localStorage: makeMemoryStorage(),
+            location: { replace: (u) => replacedUrls.push(u) },
+            BroadcastChannel: NoopBroadcastChannel,
+            fetch: async (url) => {
+                assert.equal(url, '/api/ping');
+                const next = pingQueue.shift();
+                return { status: next.status, ok: next.ok, json: async () => next.body };
+            },
+        }, async () => {
+            syncDocsSession({ versionIds: ['aboutFooterVer'], watchGate: true });
+            await flushTicks();
+            assert.equal(badgeEl.textContent, 'v0.1.11');
+            assert.deepEqual(replacedUrls, [], 'Initial /api/ping should seed expectedHandle without redirecting');
+
+            for (const fn of docListeners.get('visibilitychange') || []) fn();
+            await flushTicks();
+            assert.deepEqual(replacedUrls, [RECONNECT_URL], 'Changing data.user.handle on /api/ping must redirect to RECONNECT_URL');
+        });
+    }
+
+    // 2. Full /guide boot with real /api/ping shape (user.handle only, no data.account)
+    {
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const replacedUrls = [];
+        const pingQueue = [
+            { status: 200, ok: true, body: { ok: true, version: '0.1.11', user: { handle: 'alice', username: 'alice', role: 'admin', isAdmin: true } } },
+            { status: 200, ok: true, body: { ok: true, version: '0.1.11', user: { handle: 'bob', username: 'bob', role: 'member', isAdmin: false } } },
+        ];
+        const contentEl = {
+            querySelectorAll: () => [],
+            querySelector: () => null,
+        };
+        const mockDoc = {
+            hidden: false,
+            activeElement: null,
+            body: { style: { overflow: '' } },
+            documentElement: { dataset: {}, style: { backgroundColor: '', setProperty() {}, getPropertyValue: () => '' } },
+            getElementById: (id) => (id === 'guideContent' ? contentEl : null),
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+        };
+        const mockWin = {
+            addEventListener: (ev, fn) => (winListeners.get(ev) || winListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+            matchMedia: () => ({ matches: false, addEventListener() {} }),
+        };
+        await withMockGlobals({
+            document: mockDoc,
+            window: mockWin,
+            localStorage: makeMemoryStorage([['depart_gate_account', JSON.stringify({ handle: 'alice' })]]),
+            location: { search: '', hash: '', replace: (u) => replacedUrls.push(u) },
+            BroadcastChannel: NoopBroadcastChannel,
+            fetch: async (url) => {
+                assert.equal(url, '/api/ping');
+                const next = pingQueue.shift();
+                return { status: next.status, ok: next.ok, json: async () => next.body };
+            },
+        }, async () => {
+            await import('../web/js/guide.js?b_setup_1=1');
+            await flushTicks();
+            assert.deepEqual(replacedUrls, []);
+
+            for (const fn of docListeners.get('visibilitychange') || []) fn();
+            await flushTicks();
+            assert.deepEqual(replacedUrls, [RECONNECT_URL], '/guide must detect live account switch from data.user.handle');
+        });
+    }
+});
+
+test('B-SETUP-2: /guide lightbox blurs focused descendant inside .dep-docs-shell before setting shell.inert = true', async () => {
+    const orderLog = [];
+    let activeEl = null;
+
+    const makeNode = (tag, { id = '', className = '' } = {}) => {
+        const kids = [];
+        const listeners = new Map();
+        const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
+        let inertVal = false;
+        const node = {
+            tagName: String(tag).toUpperCase(),
+            id,
+            children: kids,
+            dataset: {},
+            hidden: false,
+            src: '',
+            currentSrc: '',
+            alt: '',
+            textContent: '',
+            parentNode: null,
+            style: { overflow: '', setProperty() {}, getPropertyValue: () => '' },
+            classList: {
+                add: (...cs) => cs.forEach((c) => classes.add(c)),
+                remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                contains: (c) => classes.has(c),
+            },
+            get inert() { return inertVal; },
+            set inert(v) {
+                inertVal = Boolean(v);
+                if (id === 'b2Shell') orderLog.push(`inert:${inertVal}`);
+            },
+            appendChild(child) {
+                child.parentNode = node;
+                kids.push(child);
+                return child;
+            },
+            contains(target) {
+                if (!target) return false;
+                let cur = target;
+                while (cur) {
+                    if (cur === node) return true;
+                    cur = cur.parentNode;
+                }
+                return false;
+            },
+            focus() {
+                activeEl = node;
+                orderLog.push(`focus:${id || tag}`);
+            },
+            blur() {
+                orderLog.push(`blur:${id || tag}`);
+                if (activeEl === node) activeEl = null;
+            },
+            addEventListener(ev, fn) {
+                (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn);
+            },
+            dispatch(ev, payload = {}) {
+                const event = { target: node, preventDefault() {}, stopPropagation() {}, ...payload };
+                for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+                return event;
+            },
+            matches(sel) {
+                const s = sel.trim();
+                if (s === 'img' || s === 'figure' || s === 'figcaption') return node.tagName === s.toUpperCase();
+                if (s.startsWith('.')) return classes.has(s.slice(1));
+                if (s.startsWith('#')) return node.id === s.slice(1);
+                return false;
+            },
+            closest(sel) {
+                let cur = node;
+                while (cur) {
+                    if (cur.matches(sel)) return cur;
+                    cur = cur.parentNode;
+                }
+                return null;
+            },
+            querySelectorAll(selector) {
+                const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+                const out = [];
+                const walk = (n) => {
+                    for (const c of n.children || []) {
+                        if (parts.some((p) => c.matches(p))) out.push(c);
+                        walk(c);
+                    }
+                };
+                walk(node);
+                return out;
+            },
+            querySelector(selector) { return node.querySelectorAll(selector)[0] || null; },
+        };
+        return node;
+    };
+
+    const docRoot = makeNode('div', { id: 'b2Root' });
+    const shell = makeNode('div', { id: 'b2Shell', className: 'dep-docs-shell' });
+    const contentEl = makeNode('main', { id: 'guideContent' });
+    const figure = makeNode('figure');
+    const figBtn = makeNode('button', { id: 'b2FigBtn', className: 'dep-guide-figure-btn' });
+    const figImg = makeNode('img');
+    figImg.src = '/assets/guide/shot.png';
+    figImg.alt = 'Shot alt';
+    figBtn.appendChild(figImg);
+    figure.appendChild(figBtn);
+    contentEl.appendChild(figure);
+    shell.appendChild(contentEl);
+
+    const outsideBtn = makeNode('button', { id: 'b2OutsideBtn' });
+    const lb = makeNode('div', { id: 'guideLightbox' });
+    lb.hidden = true;
+    const lbStage = makeNode('div', { id: 'guideLbStage' });
+    const lbImg = makeNode('img', { id: 'guideLbImg' });
+    const lbCap = makeNode('p', { id: 'guideLbCap' });
+    const lbClose = makeNode('button', { id: 'guideLbClose' });
+    lbStage.appendChild(lbImg);
+    lb.appendChild(lbStage);
+    lb.appendChild(lbCap);
+    lb.appendChild(lbClose);
+    const body = makeNode('body');
+    docRoot.appendChild(shell);
+    docRoot.appendChild(outsideBtn);
+    docRoot.appendChild(lb);
+    docRoot.appendChild(body);
+
+    class NoopBroadcastChannel {
+        constructor() { this.onmessage = null; }
+        postMessage() {}
+        close() {}
+        addEventListener() {}
+        removeEventListener() {}
+    }
+
+    const mockDoc = {
+        hidden: false,
+        body,
+        documentElement: { dataset: {}, style: { backgroundColor: '', setProperty() {}, getPropertyValue: () => '' } },
+        get activeElement() { return activeEl; },
+        getElementById: (id) => docRoot.querySelector(`#${id}`),
+        querySelector: (sel) => docRoot.querySelector(sel),
+        querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const mockWin = {
+        addEventListener() {},
+        removeEventListener() {},
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+
+    await withMockGlobals({
+        document: mockDoc,
+        window: mockWin,
+        localStorage: makeMemoryStorage(),
+        location: { search: '', hash: '', replace() {} },
+        BroadcastChannel: NoopBroadcastChannel,
+        fetch: async () => ({ status: 200, ok: true, json: async () => ({ ok: true, version: '0.1.11', user: { handle: 'alice' } }) }),
+    }, async () => {
+        await import('../web/js/guide.js?b_setup_2=1');
+
+        // 1. Focused descendant inside shell MUST be blurred strictly before shell.inert = true
+        figBtn.focus();
+        orderLog.length = 0;
+        figBtn.dispatch('click');
+        const blurIdx = orderLog.indexOf('blur:b2FigBtn');
+        const inertIdx = orderLog.indexOf('inert:true');
+        assert.notEqual(blurIdx, -1, 'Focused descendant inside shell must call activeElement.blur()');
+        assert.notEqual(inertIdx, -1, 'Opening lightbox must set shell.inert = true');
+        assert.ok(blurIdx < inertIdx, `activeElement.blur() must run BEFORE shell.inert = true (got ${JSON.stringify(orderLog)})`);
+        assert.equal(lb.hidden, false);
+        assert.equal(activeEl, lbClose);
+
+        // Close and verify an element outside shell is NOT blurred
+        lbClose.dispatch('click');
+        assert.equal(lb.hidden, true);
+        assert.equal(shell.inert, false);
+
+        outsideBtn.focus();
+        orderLog.length = 0;
+        figBtn.dispatch('click');
+        assert.equal(orderLog.includes('blur:b2OutsideBtn'), false, 'Elements outside shell must not be blurred');
+        assert.equal(orderLog.includes('inert:true'), true);
+    });
+});
+
+test('B-UI-2: downloadBlob appends <a download> to document.body before click, removes it, and powers world-rules-ui.js and extras.js', async () => {
+    const htmlMod = await import('../web/js/html.js');
+    const { openWorldRulesManager } = await import('../web/js/world-rules-ui.js');
+
+    function makeDownloadEnv({ throwOnClick = false } = {}) {
+        const ops = [];
+        const timers = [];
+        const createdAnchors = [];
+        const createdBlobs = [];
+        let nextUrlId = 1;
+        const bodyChildren = new Set();
+
+        const mockDoc = {
+            hidden: false,
+            getElementById: () => null,
+            body: {
+                appendChild(el) {
+                    bodyChildren.add(el);
+                    el.isConnected = true;
+                    ops.push('appendChild');
+                    return el;
+                },
+                removeChild(el) {
+                    bodyChildren.delete(el);
+                    el.isConnected = false;
+                    ops.push('removeChild');
+                    return el;
+                },
+            },
+            createElement(tag) {
+                const el = {
+                    tagName: String(tag).toUpperCase(),
+                    href: '',
+                    download: '',
+                    isConnected: false,
+                    attachedAtClick: false,
+                    click() {
+                        el.attachedAtClick = bodyChildren.has(el);
+                        ops.push('click');
+                        if (throwOnClick) throw new Error('click failed');
+                    },
+                    remove() {
+                        bodyChildren.delete(el);
+                        el.isConnected = false;
+                        ops.push('remove');
+                    },
+                };
+                if (tag === 'a') createdAnchors.push(el);
+                return el;
+            },
+        };
+        const mockUrl = {
+            createObjectURL(blob) {
+                const url = `blob:mock-${nextUrlId++}`;
+                createdBlobs.push({ url, blob });
+                ops.push(`createObjectURL:${url}`);
+                return url;
+            },
+            revokeObjectURL(url) {
+                ops.push(`revokeObjectURL:${url}`);
+            },
+        };
+        const mockSetTimeout = (fn, ms) => {
+            timers.push({ fn, ms });
+            return timers.length;
+        };
+        return { ops, timers, createdAnchors, createdBlobs, bodyChildren, mockDoc, mockUrl, mockSetTimeout };
+    }
+
+    // 1. world-rules-ui.js Export JSON must append <a> to document.body BEFORE click and remove it afterwards
+    {
+        const env = makeDownloadEnv();
+        const wrStore = createStore({ storage: null });
+        wrStore.beginSession({
+            avatar: 'N.png',
+            file: 'Main',
+            lines: [{ chat_metadata: { depart: { title: 'Main', worldRules: { enabled: true, id: 'harbor', name: 'Harbor Pack' } } } }],
+        });
+        let modalSpec = null;
+        const toasts = [];
+        const exportListeners = [];
+        const fakeBody = {
+            innerHTML: '',
+            contains: () => false,
+            querySelector: () => null,
+            querySelectorAll(sel) {
+                if (sel === '#btnWrExportJson') {
+                    return [{ addEventListener: (ev, fn) => { if (ev === 'click') exportListeners.push(fn); } }];
+                }
+                return [];
+            },
+        };
+        await withMockGlobals({
+            document: env.mockDoc,
+            URL: env.mockUrl,
+            setTimeout: env.mockSetTimeout,
+        }, () => {
+            openWorldRulesManager({
+                store: wrStore,
+                api: { listWorldRuleSources: async () => ({ packs: [], anchors: [], dramaticPresets: [] }) },
+                toast: (m, k) => toasts.push({ m, k }),
+                openModal: (spec) => { modalSpec = spec; },
+                voices: {},
+                onApplied: async () => ({ status: 'saved' }),
+            });
+            modalSpec.onMount(fakeBody);
+            assert.equal(exportListeners.length, 1, '#btnWrExportJson click listener must be mounted');
+            exportListeners[0]();
+            modalSpec.onClose();
+        });
+        assert.equal(env.createdAnchors.length, 1);
+        assert.equal(env.createdAnchors[0].download, 'harbor.worldpack.json');
+        assert.equal(env.createdAnchors[0].attachedAtClick, true, 'world-rules-ui.js must append <a download> to document.body BEFORE a.click()');
+        assert.equal(env.bodyChildren.size, 0, 'world-rules-ui.js must remove <a download> from document.body after click');
+        const appendIdx = env.ops.indexOf('appendChild');
+        const clickIdx = env.ops.indexOf('click');
+        const removeIdx = env.ops.indexOf('remove');
+        assert.ok(appendIdx >= 0 && clickIdx > appendIdx && removeIdx > clickIdx, `Expected appendChild -> click -> remove (got ${JSON.stringify(env.ops)})`);
+        assert.equal(env.timers.length, 1);
+        env.timers[0].fn();
+        assert.equal(env.ops.at(-1), 'revokeObjectURL:blob:mock-1');
+        assert.equal(toasts.at(-1)?.m, 'Exported harbor.worldpack.json');
+    }
+
+    // 2. extras.js Share/Export Download .txt must use the same body-attached download lifecycle
+    {
+        const env = makeDownloadEnv();
+        const store = createStore({ storage: null });
+        store.beginSession({
+            avatar: 'N.png',
+            file: 'Harbor Tale',
+            lines: [
+                { chat_metadata: { depart: { title: 'Harbor Tale' } } },
+                { is_user: false, mes: 'The fog lifts over the quay.' },
+            ],
+        });
+        let modalSpec = null;
+        const toasts = [];
+        await withMockGlobals({
+            document: env.mockDoc,
+            URL: env.mockUrl,
+            setTimeout: env.mockSetTimeout,
+            navigator: {},
+        }, () => {
+            const extras = createExtrasController({
+                store,
+                api: {},
+                toast: (m, k) => toasts.push({ m, k }),
+                openModal: (spec) => { modalSpec = spec; },
+                closeModal: () => {},
+            });
+            extras.openShareModal();
+            const dlBtn = modalSpec.buttons.find((b) => b.label === 'Download .txt');
+            assert.ok(dlBtn);
+            dlBtn.onClick();
+            extras.destroy();
+        });
+        assert.equal(env.createdAnchors.length, 1);
+        assert.equal(env.createdAnchors[0].download, 'Harbor Tale.txt');
+        assert.equal(env.createdAnchors[0].attachedAtClick, true, 'extras.js must append <a download> to document.body BEFORE a.click()');
+        assert.equal(env.bodyChildren.size, 0, 'extras.js must remove <a download> after click');
+        assert.equal(env.timers.length, 1);
+        env.timers[0].fn();
+        assert.equal(env.ops.at(-1), 'revokeObjectURL:blob:mock-1');
+        assert.equal(toasts.at(-1)?.m, 'Downloaded Harbor Tale.txt');
+    }
+
+    // 3. Direct downloadBlob(blob, filename) contract including cleanup when click throws
+    {
+        assert.equal(typeof htmlMod.downloadBlob, 'function', 'web/js/html.js must export downloadBlob');
+        const env = makeDownloadEnv();
+        const blob = new Blob(['hello'], { type: 'text/plain' });
+        let ok = false;
+        await withMockGlobals({
+            document: env.mockDoc,
+            URL: env.mockUrl,
+            setTimeout: env.mockSetTimeout,
+        }, () => {
+            ok = htmlMod.downloadBlob(blob, 'sample.txt');
+        });
+        assert.equal(ok, true);
+        assert.deepEqual(env.ops, ['createObjectURL:blob:mock-1', 'appendChild', 'click', 'remove']);
+        assert.equal(env.createdAnchors[0].download, 'sample.txt');
+        assert.equal(env.createdAnchors[0].attachedAtClick, true);
+        env.timers[0].fn();
+        assert.equal(env.ops.at(-1), 'revokeObjectURL:blob:mock-1');
+
+        const errEnv = makeDownloadEnv({ throwOnClick: true });
+        await withMockGlobals({
+            document: errEnv.mockDoc,
+            URL: errEnv.mockUrl,
+            setTimeout: errEnv.mockSetTimeout,
+        }, () => {
+            assert.throws(() => htmlMod.downloadBlob(blob, 'boom.txt'), /click failed/);
+        });
+        assert.equal(errEnv.bodyChildren.size, 0, 'downloadBlob must clean up anchor in finally even if click throws');
+        assert.equal(errEnv.timers.length, 1, 'downloadBlob must still schedule revokeObjectURL if click throws');
+        errEnv.timers[0].fn();
+        assert.equal(errEnv.ops.at(-1), 'revokeObjectURL:blob:mock-1');
     }
 });

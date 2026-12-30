@@ -12,7 +12,7 @@
  */
 import { storyToText } from '../../shared/lib/text.js';
 import { storyRecap } from '../../shared/lib/memory.js';
-import { html, copyText } from './html.js';
+import { html, copyText, downloadBlob } from './html.js';
 import { readingList, openFinder } from './finder.js';
 import { createSyncController } from './sync.js';
 import { isAppLocked } from './gate-ui.js';
@@ -167,14 +167,7 @@ export function createExtrasController({
                     primary: !canWebShare,
                     onClick: () => {
                         const blob = new Blob([plain], { type: 'text/plain;charset=utf-8' });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = safeFile;
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                        downloadBlob(blob, safeFile);
                         toast(`Downloaded ${safeFile}`, 'ok');
                     },
                 },

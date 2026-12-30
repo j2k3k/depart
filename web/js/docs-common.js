@@ -60,7 +60,7 @@ export function applyVersionBadges(version, ids = ['aboutFooterVer']) {
 export function syncDocsSession({
     versionIds = ['aboutFooterVer'],
     watchGate = false,
-    readHandle = (data) => String(data?.account?.handle || '').trim(),
+    readHandle = (data) => String(data?.user?.handle || '').trim(),
 } = {}) {
     let expectedHandle = watchGate ? (readSavedAccount()?.handle || '') : '';
     const onAccountChanged = () => globalThis.location?.replace?.(RECONNECT_URL);

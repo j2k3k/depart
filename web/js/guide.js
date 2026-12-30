@@ -105,7 +105,13 @@ function initLightbox() {
         lbImg.alt = img.alt || '';
         const cap = img.closest('figure')?.querySelector('figcaption')?.textContent?.trim() || img.alt || '';
         if (lbCap) lbCap.textContent = cap;
-        if (shell) shell.inert = true;
+        if (shell) {
+            const active = document.activeElement;
+            if (active && shell.contains?.(active)) {
+                try { active.blur?.(); } catch { /* ignore */ }
+            }
+            shell.inert = true;
+        }
         lb.hidden = false;
         document.body.style.overflow = 'hidden';
         lbClose?.focus();
@@ -147,7 +153,6 @@ function bootGuidePage() {
     syncDocsSession({
         versionIds: ['guideVersion', 'aboutFooterVer'],
         watchGate: true,
-        readHandle: (data) => String(data.account?.handle || '').trim(),
     });
 
     const contentEl = document.getElementById('guideContent');
