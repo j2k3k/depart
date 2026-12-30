@@ -283,37 +283,22 @@ export function openVoiceStudioModal({
                 createdCardForTemp = cardObj;
                 attachTarget = { kind: 'card', scope: 'story', card: cardObj };
             }
-            let uniqueLibName = !isTry && !isDelivery && alsoSaveLib ? normLibName(libSaveName) : '';
-            if (uniqueLibName) {
-                const libRes = await voiceCall({ action: 'library-list' }).catch(() => null);
-                if (closed) return;
-                const taken = new Set((libRes?.items || []).map(it => normLibName(it?.name).toLowerCase()).filter(Boolean));
-                if (taken.has(uniqueLibName.toLowerCase())) {
-                    let n = 2;
-                    let candName = '';
-                    while (n <= 99) {
-                        const sfx = ` (${n})`;
-                        candName = `${uniqueLibName.slice(0, Math.max(1, 60 - sfx.length)).trimEnd()}${sfx}`;
-                        if (!taken.has(candName.toLowerCase())) break;
-                        n++;
-                    }
-                    uniqueLibName = candName || uniqueLibName;
-                }
-            }
-            await voiceCall({
+            const libName = !isTry && !isDelivery && alsoSaveLib ? normLibName(libSaveName) : '';
+            const res = await voiceCall({
                 action: 'attach',
                 target: attachTarget,
                 ...(sourceId ? { sourceId } : {}),
                 ...(attachTarget.card ? { card: attachTarget.card } : {}),
                 ticket: picked.ticket,
                 discardTickets: cands.filter((c, idx) => idx !== sel && c.ticket).map(c => c.ticket),
-                ...(uniqueLibName ? { alsoSaveLibrary: { name: uniqueLibName } } : {}),
+                ...(libName ? { alsoSaveLibrary: { name: libName } } : {}),
             });
             if (closed) return;
             cands = []; confirming = false; saving = false;
             ui.close({ force: true });
-            toast?.('Voice saved', 'ok');
-            onSaved?.({ scope: keepScope, recipe: picked.recipe });
+            const savedLibName = res?.libraryItem?.name || res?.item?.name || '';
+            toast?.(savedLibName ? `Voice saved (My Voices: ${savedLibName})` : 'Voice saved', 'ok');
+            onSaved?.({ scope: keepScope, recipe: picked.recipe, ...(savedLibName ? { libraryName: savedLibName } : {}) });
         } catch (err) {
             saving = false;
             if (!closed) {

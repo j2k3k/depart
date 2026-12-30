@@ -3927,3 +3927,188 @@ test('Voice backend gates: StagedPool/cancelPreview discard + cross-user guard, 
         });
     }
 });
+
+test('B-VOICE-2: direct openai-tts renderDirectTts clamps nudged speed to [0.75, 1.35] matching playback.mjs', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-bvoice2-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'ClampBook.json'), JSON.stringify({
+        entries: {
+            0: { uid: 0, comment: 'Clara', depart_type: 'character', key: ['Clara'], content: 'Harbourmaster.' },
+        },
+    }));
+    fs.writeFileSync(path.join(chatsDir, 'ClampStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-bv2-1', book: 'ClampBook', depart: { title: 'ClampStory' } } },
+        { is_user: false, mes: '"Watch the tide," Clara said.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const renderedJobs = [];
+    const directWav = makePcmWav({ frames: 12000, fillByte: 0x31 });
+    const relay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-bv2',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            directTts: true,
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => {
+                renderedJobs.push(job);
+                return Buffer.from(directWav);
+            },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => relay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const req = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'ClampStory', tryId: '', integrity: 'int-bv2-1', ...body },
+    });
+    const info = await relay.dispatch(req({ action: 'info', card: { book: 'ClampBook', uid: 0, name: 'Clara' } }));
+    const card = info.target;
+
+    // Upper bound: recipe speed 1.35 * excited nudge 1.07 = 1.4445 -> must clamp to 1.35
+    await relay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card, slot: 'excited' },
+        card,
+        ttsVoice: 'af_heart',
+        speed: 1.35,
+    }));
+    assert.equal(renderedJobs.at(-1).voiceHint.speed, 1.35, 'upper nudged speed must clamp to 1.35');
+
+    // Lower bound: recipe speed 0.75 * tearful nudge 0.91 = 0.6825 -> must clamp to 0.75
+    await relay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card, slot: 'tearful' },
+        card,
+        ttsVoice: 'af_heart',
+        speed: 0.75,
+    }));
+    assert.equal(renderedJobs.at(-1).voiceHint.speed, 0.75, 'lower nudged speed must clamp to 0.75');
+
+    // In-range rounding: 1.1 * 1.07 = 1.177 -> rounds to 2 decimals (1.18) matching playback.mjs
+    await relay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card, slot: 'excited' },
+        card,
+        ttsVoice: 'af_heart',
+        speed: 1.1,
+    }));
+    assert.equal(renderedJobs.at(-1).voiceHint.speed, 1.18, 'in-range nudged speed must round to 2 decimals');
+
+    // Standalone player default attach with alsoSaveLibrary returns server-deduplicated libraryItem.name
+    const reqStand = (body) => ({ user: { directories: dirs }, body });
+    const p1 = await relay.dispatch(reqStand({ action: 'preview', target: { kind: 'player', scope: 'default' }, ttsVoice: 'af_heart', speed: 1.0 }));
+    const a1 = await relay.dispatch(reqStand({ action: 'attach', target: { kind: 'player', scope: 'default' }, ticket: p1.ticket, alsoSaveLibrary: { name: 'Hero Default' } }));
+    assert.equal(a1.libraryItem?.name, 'Hero Default');
+    const p2 = await relay.dispatch(reqStand({ action: 'preview', target: { kind: 'player', scope: 'default' }, ttsVoice: 'af_heart', speed: 1.0 }));
+    const a2 = await relay.dispatch(reqStand({ action: 'attach', target: { kind: 'player', scope: 'default' }, ticket: p2.ticket, alsoSaveLibrary: { name: 'Hero Default' } }));
+    assert.equal(a2.libraryItem?.name, 'Hero Default (2)');
+});
+
+test('B-VOICE-3: studio action listen on unattached World Pack narrator plays worldRules.narrator.preset matching playback.mjs', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-bvoice3-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'PackBook.json'), JSON.stringify({ entries: {} }));
+
+    const packRules = normalizeWorldRules({
+        enabled: true,
+        name: 'Preset Pack',
+        narrator: { enabled: true, preset: 'PackNarr' },
+    });
+    const missingPresetRules = normalizeWorldRules({
+        enabled: true,
+        name: 'Missing Preset Pack',
+        narrator: { enabled: true, preset: 'NoSuchPreset' },
+    });
+    fs.writeFileSync(path.join(chatsDir, 'PackStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-bv3-1', book: 'PackBook', depart: { title: 'PackStory', worldRules: packRules } } },
+        { is_user: false, mes: 'Mist settles along the pier.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+    fs.writeFileSync(path.join(chatsDir, 'MissingStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-bv3-2', book: 'PackBook', depart: { title: 'MissingStory', worldRules: missingPresetRules } } },
+        { is_user: false, mes: 'Wind rattles the shutters.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const packNarrWav = makePcmWav({ frames: 12000, fillByte: 0x41 });
+    const packNarrAuditionWav = makePcmWav({ frames: 12000, fillByte: 0x42 });
+    const fallbackRenderWav = makePcmWav({ frames: 12000, fillByte: 0x79 });
+
+    let renderCalls = 0;
+    let hideFromFilteredChoices = false;
+    const presetEntry = {
+        id: 'PackNarr',
+        defaultFor: '',
+        forPlayer: false,
+        seed: 515,
+        transcript: 'Pack narrator base.',
+        read: () => Buffer.from(packNarrWav),
+        readAudition: () => Buffer.from(packNarrAuditionWav),
+    };
+    const relay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-bv3',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async () => {
+                renderCalls++;
+                return Buffer.from(fallbackRenderWav);
+            },
+            pause() {},
+            close() {},
+        },
+        catalog: (rules) => (hideFromFilteredChoices && rules ? [] : [presetEntry]),
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => relay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const reqPack = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'PackStory', tryId: '', integrity: 'int-bv3-1', ...body },
+    });
+    const reqMissing = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'MissingStory', tryId: '', integrity: 'int-bv3-2', ...body },
+    });
+
+    // 1. Unattached World Pack narrator with preset plays catalog preset without calling ctx.render
+    const listenRes = await relay.dispatch(reqPack({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(renderCalls, 0, 'unattached World Pack narrator preset must not fall back to ctx.render');
+    assert.equal(Buffer.from(listenRes.wav, 'base64').equals(packNarrAuditionWav), true, 'must play World Pack narrator preset audition WAV');
+
+    // 2. Falls back to allChoices when filtered choices omit the preset (matching playback.mjs findChoice)
+    hideFromFilteredChoices = true;
+    const allChoicesRes = await relay.dispatch(reqPack({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(renderCalls, 0);
+    assert.equal(Buffer.from(allChoicesRes.wav, 'base64').equals(packNarrAuditionWav), true, 'must resolve World Pack narrator preset via allChoices');
+    hideFromFilteredChoices = false;
+
+    // 3. Unknown preset ID falls back gracefully to ctx.render without throwing
+    const missingRes = await relay.dispatch(reqMissing({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(renderCalls, 1);
+    assert.equal(Buffer.from(missingRes.wav, 'base64').equals(fallbackRenderWav), true);
+
+    // 4. Story-level narratorPreset override wins over worldRules.narrator.preset (matching playback.mjs precedence)
+    await relay.dispatch(reqPack({ action: 'settings', narratorPreset: 'warm-modern' }));
+    const overrideRes = await relay.dispatch(reqPack({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(renderCalls, 2);
+    assert.equal(Buffer.from(overrideRes.wav, 'base64').equals(fallbackRenderWav), true);
+});

@@ -88,7 +88,13 @@ export function createVoicesController({
             if (signal?.aborted) throw err;
             throw voiceFailure('voice_network');
         }
-        if (res.status === 401 || res.status === 403) throw Object.assign(voiceFailure('voice_session'), { status: res.status, serverCode: 'voice_session' });
+        if (res.status === 401) throw Object.assign(voiceFailure('voice_session'), { status: 401, serverCode: 'voice_session' });
+        if (res.status === 403) {
+            const body = await res.json().catch(() => ({}));
+            const code = typeof body?.error === 'string' && body.error.trim() ? body.error.trim() : 'voice_session';
+            const detail = typeof body?.detail === 'string' ? body.detail : '';
+            throw Object.assign(voiceFailure(code, 'voice_session', detail), { status: 403, serverCode: code });
+        }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
             throw Object.assign(

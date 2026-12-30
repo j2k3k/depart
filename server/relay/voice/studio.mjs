@@ -272,12 +272,14 @@ function renderDirectTts({ worker, anchors, user, ctx, standalone, signal, world
     const req = synthesisRequest(recipe, null, anchors);
     const { moodHint, speedNudge } = resolveDirectTtsDelivery(slotKey, worldRules);
     const instruct = [req.instruct, moodHint].filter(Boolean).join(' ').slice(0, 800);
+    const baseSpeed = Number.isFinite(recipe?.speed) ? recipe.speed : 1.0;
+    const speed = Math.round(Math.min(1.35, Math.max(0.75, baseSpeed * speedNudge)) * 100) / 100;
     return worker.render({
         text: text || req.text || defaultAuditionTextForLanguage(recipe.language || 'english'),
         voiceHint: {
             instruct,
             ttsVoice: recipe.ttsVoice || '',
-            speed: (recipe.speed ?? 1.0) * speedNudge,
+            speed,
             seed: recipe.seed,
             autoVariety: false,
         },
@@ -576,6 +578,10 @@ export async function handleStudioAction({
             if (!body.ticket && preset && !t.slot) return encode({ audio: (preset.readAudition || preset.read)() });
             if (!body.ticket && t.kind === 'narrator' && !info.attached && !t.slot) {
                 const narrSpec = resolveNarratorVoice(worldRules, anchors, { narratorPreset: session.getNarratorPreset() });
+                if (!narrSpec.isDefault && narrSpec.preset) {
+                    const np = choices?.find(c => c.id === narrSpec.preset) || allChoices?.find(c => c.id === narrSpec.preset);
+                    if (np) return encode({ audio: (np.readAudition || np.read)() });
+                }
                 if (worker?.directTts) return encode({ audio: await renderDirectTts(directCtx, narrSpec.recipe, narrSpec.request.text) });
                 const sb = narrSpec.isDefault ? anchors.readStorybook('narrator') : null;
                 return encode({ audio: sb || await ctx.render(narrSpec.request, anySignal([ctx.lifetime.signal, signal])) });
@@ -838,10 +844,11 @@ export async function handleStudioAction({
                 user, ctxKeys, tryId: '', targetKind: 'player', targetId: '@player', slotKey: '', phase: 'ready',
             }));
             const audioCopy = staged.audio ? Buffer.from(staged.audio) : null;
+            let librarySaved = null;
             try {
                 savePlayerDefault(userRoot, { recipe: staged.recipe, transcript: staged.auditionText || '', audio: audioCopy });
                 if (body.alsoSaveLibrary?.name) {
-                    saveLibraryEntry(userRoot, { name: body.alsoSaveLibrary.name, recipe: staged.recipe, transcript: staged.auditionText || '', audio: audioCopy });
+                    librarySaved = saveLibraryEntry(userRoot, { name: body.alsoSaveLibrary.name, recipe: staged.recipe, transcript: staged.auditionText || '', audio: audioCopy });
                 }
             } finally {
                 audioCopy?.fill?.(0);
@@ -849,7 +856,7 @@ export async function handleStudioAction({
             stage.discardSpec({ tickets: [ticket, ...discardList] }, { user, tryId: '' });
             if (staged.batchId) stage.discardSpec({ batchId: staged.batchId }, { user, tryId: '', ctxKeys });
             if (ctx) changedVoices(ctx);
-            return { ok: true };
+            return { ok: true, ...(librarySaved ? { libraryItem: librarySaved } : {}) };
         }
 
         check(ctx && session);

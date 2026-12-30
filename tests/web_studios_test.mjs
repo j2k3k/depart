@@ -5327,10 +5327,22 @@ test('Web Voice UI Gates: voiceUploadRequest error mapping, voice-studio-ui load
                 libItems = libItems.filter(x => x.id !== req.libraryId);
                 return { ok: true };
             }
+            if (req.action === 'attach' && req.alsoSaveLibrary?.name) {
+                const base = req.alsoSaveLibrary.name;
+                const taken = new Set(libItems.map(x => x.name.toLowerCase()));
+                let assigned = base;
+                if (taken.has(assigned.toLowerCase())) {
+                    for (let n = 2; n < 100; n++) {
+                        const cand = `${base} (${n})`;
+                        if (!taken.has(cand.toLowerCase())) { assigned = cand; break; }
+                    }
+                }
+                return { ok: true, libraryItem: { id: `lib-saved-${studioCalls.length}`, name: assigned } };
+            }
             return { ok: true };
         };
 
-        // 5a. OpenAI-TTS 3-speed generation + alsoSaveLibrary name sanitization & deduplication
+        // 5a. OpenAI-TTS 3-speed generation + alsoSaveLibrary name sanitization (server deduplicates atomically)
         let savedMeta = null;
         openVoiceStudioModal({
             openModal: openModalHarness,
@@ -5353,7 +5365,7 @@ test('Web Voice UI Gates: voiceUploadRequest error mapping, voice-studio-ui load
         assert.deepEqual(previewSpeeds, [1, 0.94, 1.06], 'OpenAI 3-take mode must generate base, -0.06, +0.06 speeds');
         assert.match(vsModal.body.innerHTML, /A - 1\.00x/);
 
-        // Enable "Also save to My Voices", test empty name guard, then test control-char sanitization + duplicate suffix "(3)"
+        // Enable "Also save to My Voices", test empty name guard, then test control-char sanitization + server deduplication
         const alsoChk = vsModal.body.querySelector('#vsAlsoLib');
         alsoChk.checked = true;
         await alsoChk.emit('change');
@@ -5363,16 +5375,18 @@ test('Web Voice UI Gates: voiceUploadRequest error mapping, voice-studio-ui load
         await vsModal.getButtons().find(b => b.primary).onClick(vsModal.close);
         assert.match(studioToasts.at(-1).m, /Give this voice a name for My Voices/);
 
-        // Control chars + tabs + extra spaces collapse to "Harbor Voice" -> deduplicates against existing (1) & (2) -> "Harbor Voice (3)"
+        // Control chars + tabs + extra spaces collapse to "Harbor Voice"; server deduplicates to "Harbor Voice (3)" with 0 pre-save library-list calls
         nameInp.value = ' \x00Harbor\t\n   Voice\x7f ';
         await nameInp.emit('input');
         vsModal.getButtons().find(b => b.primary).onClick(vsModal.close);
         await new Promise(r => setTimeout(r, 25));
+        assert.equal(studioCalls.filter(c => c.action === 'library-list').length, 0, 'save to My Voices must not call pre-save library-list');
         const attachReq = studioCalls.find(c => c.action === 'attach');
         assert.ok(attachReq, 'keepSelected must send attach request');
-        assert.equal(attachReq.alsoSaveLibrary?.name, 'Harbor Voice (3)');
+        assert.equal(attachReq.alsoSaveLibrary?.name, 'Harbor Voice');
         assert.equal(attachReq.discardTickets.length, 2, 'must discard the 2 unchosen sibling takes');
-        assert.ok(savedMeta);
+        assert.equal(studioToasts.at(-1).m, 'Voice saved (My Voices: Harbor Voice (3))');
+        assert.equal(savedMeta?.libraryName, 'Harbor Voice (3)');
 
         // 5b. MLX two-phase blend generation (preview phase:'design' + revoice) & temp card creation + 60-char name cap
         studioCalls.length = 0;
@@ -5489,6 +5503,230 @@ test('Web Voice UI Gates: voiceUploadRequest error mapping, voice-studio-ui load
         assert.match(tryLibModal.body.innerHTML, /No saved voices yet/);
         tryLibModal.close();
     });
+});
+
+test('B-VOICE-1: voiceRequest preserves server 403 error code and detail while mapping session/CSRF 403 and 401 to voice_session', async () => {
+    const { createVoicesController } = await import('../web/js/voices.js');
+    const audioEnv = installFakeAudioEnv({ initialState: 'running', autoEndMs: 10, withAudioSession: false });
+    const fakeDoc = {
+        hidden: false,
+        createElement: (tag) => makeHtmlContainer(tag),
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        getElementById: () => null,
+    };
+    const fakeWin = {
+        AudioContext: globalThis.window.AudioContext,
+        addEventListener() {},
+        removeEventListener() {},
+    };
+
+    try {
+        await withMockGlobals({ document: fakeDoc, window: fakeWin }, async () => {
+            const store = createStore({ storage: null });
+            store.beginSession({
+                avatar: 'Guide.png',
+                file: 'Harbour',
+                lines: [
+                    { chat_metadata: { integrity: 'int-bv1-1', depart: { title: 'Harbour' } } },
+                    { is_user: false, mes: 'The quay lantern hums softly.' },
+                ],
+            });
+
+            let responseFactory = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+            const toasts = [];
+            const reported = [];
+            const voices = createVoicesController({
+                store,
+                api: {
+                    voicesRaw: async (payload, signal) => responseFactory(payload, signal),
+                    uploadVoiceRaw: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+                    acquireWakeLock: () => {},
+                    releaseWakeLock: () => {},
+                },
+                toast: (m, k) => toasts.push({ m, k }),
+                openModal: () => true,
+                confirmDialog: async () => true,
+                flush: async () => {},
+                persistBook: async () => {},
+                reportEvent: (_kind, code) => reported.push(code),
+            });
+
+            // 1. 403 with { error: 'voice_forbidden', detail } preserves both reason/serverCode and detail message
+            responseFactory = async () => new Response(
+                JSON.stringify({ error: 'voice_forbidden', detail: 'Exit Try to save voices to My Voices.' }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } },
+            );
+            await assert.rejects(
+                () => voices.auditionArchetype('elf', { id: 's1' }),
+                (err) => err?.reason === 'voice_forbidden'
+                    && err?.status === 403
+                    && err?.serverCode === 'voice_forbidden'
+                    && err?.message === 'Exit Try to save voices to My Voices.',
+                '403 voice_forbidden with detail must preserve code and detail',
+            );
+
+            // 2. 403 with { error: 'voice_forbidden' } and no detail preserves voice_forbidden fallback message
+            responseFactory = async () => new Response(
+                JSON.stringify({ error: 'voice_forbidden' }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } },
+            );
+            await assert.rejects(
+                () => voices.auditionArchetype('elf', { id: 's1' }),
+                (err) => err?.reason === 'voice_forbidden'
+                    && err?.status === 403
+                    && err?.serverCode === 'voice_forbidden'
+                    && /during a Try/i.test(err?.message || ''),
+                '403 voice_forbidden without detail must use voice_forbidden message',
+            );
+
+            // 3. Read Aloud playback receiving 403 voice_forbidden reports voice_forbidden (not voice_session)
+            voices.readLast();
+            await new Promise(r => setTimeout(r, 25));
+            assert.equal(reported.at(-1), 'voice_forbidden', 'readLast must report voice_forbidden on 403 voice_forbidden');
+            assert.match(toasts.at(-1)?.m || '', /during a Try/i);
+
+            // 4. Genuine CSRF / non-voice 403 ({ error: 'Forbidden' } or non-JSON) still maps to voice_session
+            responseFactory = async () => new Response(
+                JSON.stringify({ error: 'Forbidden' }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } },
+            );
+            await assert.rejects(
+                () => voices.auditionArchetype('elf', { id: 's1' }),
+                (err) => err?.reason === 'voice_session'
+                    && err?.status === 403
+                    && /fresh sign-in/i.test(err?.message || ''),
+                'CSRF 403 without voice_forbidden must map to voice_session',
+            );
+
+            responseFactory = async () => new Response('Forbidden', { status: 403 });
+            await assert.rejects(
+                () => voices.auditionArchetype('elf', { id: 's1' }),
+                (err) => err?.reason === 'voice_session'
+                    && err?.status === 403
+                    && /fresh sign-in/i.test(err?.message || ''),
+                'Plain-text 403 must map to voice_session',
+            );
+
+            // 5. HTTP 401 always maps to voice_session
+            responseFactory = async () => new Response(
+                JSON.stringify({ error: 'voice_forbidden', detail: 'ignored on 401' }),
+                { status: 401, headers: { 'Content-Type': 'application/json' } },
+            );
+            await assert.rejects(
+                () => voices.auditionArchetype('elf', { id: 's1' }),
+                (err) => err?.reason === 'voice_session'
+                    && err?.status === 401
+                    && /fresh sign-in/i.test(err?.message || ''),
+                'HTTP 401 must always map to voice_session',
+            );
+        });
+    } finally {
+        audioEnv.restore();
+    }
+});
+
+test('B-VOICE-4: Voice Studio My Voices save skips pre-save library-list GET and displays server-assigned deduplicated name', async () => {
+    const { openVoiceStudioModal } = await import('../web/js/voice-studio-modal.js');
+    const calls = [];
+    const toasts = [];
+    let savedInfo = null;
+    const modals = [];
+    const openModalHarness = (cfg) => {
+        const body = makeHtmlContainer('div');
+        body.innerHTML = cfg.bodyHtml || '';
+        let closed = false;
+        let activeBtns = cfg.buttons || [];
+        const modalApi = {
+            setButtons(btns) { activeBtns = btns; },
+            close() { closed = true; cfg.onClose?.(); },
+        };
+        cfg.onMount?.(body, modalApi);
+        modals.push({ cfg, body, getButtons: () => activeBtns, isClosed: () => closed, close: modalApi.close });
+        return true;
+    };
+    const fakeAudio = {
+        start: () => new AbortController().signal,
+        stop() {},
+        isPlaying: () => false,
+        isCurrentSignal: () => true,
+        unlockGesture() {},
+        play: async () => {},
+    };
+
+    openVoiceStudioModal({
+        openModal: openModalHarness,
+        audio: fakeAudio,
+        voiceCall: async (req) => {
+            calls.push(req);
+            if (req.action === 'library-list') {
+                throw new Error('Redundant pre-save library-list GET must not be called');
+            }
+            if (req.action === 'preview') {
+                return { ticket: 'tk-bv4', wav: '', recipe: { ttsVoice: 'af_heart', speed: 1 }, transcript: 'Hello.' };
+            }
+            if (req.action === 'attach') {
+                return {
+                    ok: true,
+                    libraryItem: { id: 'lib-atomic-3', name: `${req.alsoSaveLibrary?.name} (3)` },
+                };
+            }
+            return { ok: true };
+        },
+        uploadVoiceCall: async () => ({}),
+        toast: (m, k) => toasts.push({ m, k }),
+        target: { kind: 'narrator', scope: 'story' },
+        title: 'Tune voice - Narrator',
+        engine: { kind: 'openai-tts', voices: ['af_heart'], supportsBlend: false, defaultVoice: 'af_heart' },
+        onSaved: (info) => { savedInfo = info; },
+    });
+
+    const m = modals.at(-1);
+    await m.getButtons().find(b => b.primary).onClick(m.close);
+    await new Promise(r => setTimeout(r, 20));
+
+    const alsoChk = m.body.querySelector('#vsAlsoLib');
+    alsoChk.checked = true;
+    await alsoChk.emit('change');
+    const nameInp = m.body.querySelector('#vsLibName');
+    nameInp.value = '  Harbor\tVoice  ';
+    await nameInp.emit('input');
+
+    await m.getButtons().find(b => b.primary).onClick(m.close);
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(calls.filter(c => c.action === 'library-list').length, 0, 'ZERO library-list calls may occur before saving');
+    const attachReq = calls.find(c => c.action === 'attach');
+    assert.ok(attachReq, 'attach request must be sent');
+    assert.equal(attachReq.alsoSaveLibrary?.name, 'Harbor Voice', 'client must send sanitized name without pre-save client deduplication');
+    assert.ok(toasts.some(t => t.k === 'ok' && t.m.includes('Harbor Voice (3)')), `toast must display server-deduplicated name, got: ${JSON.stringify(toasts)}`);
+    assert.equal(savedInfo?.libraryName, 'Harbor Voice (3)', 'onSaved must receive server-deduplicated libraryName');
+
+    // Saving without My Voices keeps plain 'Voice saved' toast and omits libraryName
+    toasts.length = 0;
+    savedInfo = null;
+    openVoiceStudioModal({
+        openModal: openModalHarness,
+        audio: fakeAudio,
+        voiceCall: async (req) => {
+            if (req.action === 'preview') return { ticket: 'tk-bv4-plain', wav: '', recipe: { ttsVoice: 'af_heart', speed: 1 }, transcript: 'Hi.' };
+            return { ok: true };
+        },
+        uploadVoiceCall: async () => ({}),
+        toast: (m, k) => toasts.push({ m, k }),
+        target: { kind: 'narrator', scope: 'story' },
+        title: 'Tune voice - Narrator',
+        engine: { kind: 'openai-tts', voices: ['af_heart'], supportsBlend: false, defaultVoice: 'af_heart' },
+        onSaved: (info) => { savedInfo = info; },
+    });
+    const mPlain = modals.at(-1);
+    await mPlain.getButtons().find(b => b.primary).onClick(mPlain.close);
+    await new Promise(r => setTimeout(r, 20));
+    await mPlain.getButtons().find(b => b.primary).onClick(mPlain.close);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(toasts.at(-1)?.m, 'Voice saved');
+    assert.equal(savedInfo?.libraryName, undefined);
 });
 
     // Verify Guided + Tweak test ends cleanly (External Importers add-on UI tested in tests/importers_addon_test.mjs)
