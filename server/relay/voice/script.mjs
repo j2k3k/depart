@@ -1259,7 +1259,7 @@ export function speechChunks(spans, mode, expressive, sources) {
             first.text = first.text.slice(0, pause.index + 1);
             sources?.splice(1, 0, sources[0]);
             const [, tail, next] = result;
-            if (!tail.speaker && next && !next.speaker && !next.reaction && tail.text.length + next.text.length < 255) {
+            if (!tail.speaker && next && !next.speaker && !next.reaction && tail.text.length + 1 + next.text.length <= 160) {
                 tail.text += ' ' + next.text;
                 result.splice(2, 1);
                 sources?.splice(2, 1);

@@ -35,7 +35,7 @@ import { collectBlendSources, handleStudioAction, handleAuditionArchetype, handl
 import {
     safe, check, marker, lookup, speechContext, header,
     readRows, findCard, passageStamp, passageCast,
-    planPassage, speakChunk,
+    planPassage, speakChunk, CAST_RETRY,
 } from './playback.mjs';
 
 const LIBRARY_ACTIONS = new Set([
@@ -352,7 +352,16 @@ export function createVoiceRelay({
                 job.attempt = new AbortController();
                 const attemptStart = Date.now();
                 const result = await tryCast(ctx, request, job.attempt, lifetime, warmBase);
-                if (job.attempt.signal.reason !== generating || lifetime.aborted) return result;
+                if (job.attempt.signal.reason !== generating || lifetime.aborted) {
+                    if (result == null && !signal.aborted && !ctx.lifetime.signal.aborted) {
+                        const target = resolveHelperEngine();
+                        const gpuBusy = castBusy() || helperBusy() || (!target?.isRemote && Boolean(target?.busy));
+                        if (job.stop.signal.aborted || job.attempt.signal.reason === generating || gpuBusy) {
+                            return CAST_RETRY;
+                        }
+                    }
+                    return result;
+                }
                 if (++genRetries > MAX_GEN_RETRIES || Date.now() >= end) throw new SpeechError('voice_busy');
                 if (Date.now() - attemptStart < 50) {
                     await delay(50, undefined, { signal: lifetime, ref: false }).catch(() => {});
@@ -587,30 +596,43 @@ export function createVoiceRelay({
         const owner = [...contexts.values()].find(c => c.user === turn.user && c.avatar === turn.avatar &&
             c.file === turn.chat && c.tryId === turn.tryId);
         if (!owner) return;
+        const signal = anySignal([turn.abort.signal, owner.lifetime.signal]);
         if (!chunks) {
-            worker.warmRuntime?.();
+            if (turn.isRemote) worker.warmRuntime?.(signal);
+            else worker.warmRuntime?.();
             return;
         }
-        if (busy() || !owner.current()) return;
-        const signal = anySignal([turn.abort.signal, owner.lifetime.signal]);
-        if (!turn.id && !worker.idleForPreview?.()) {
-            try {
-                await waitUntilCondition(
-                    () => !!turn.id || busy() || !!worker.idleForPreview?.(),
-                    { signal, timeoutMs: 8000, sources: [engine?.onIdle, worker.onIdle], fallbackPollMs: 250 },
-                );
-            } catch { return; }
-            if (turn.id || busy()) return;
-        }
-        if (signal.aborted || !worker.idleForPreview?.() || !owner.current()) return;
+        if (!owner.current()) return;
         const text = completedText(chunks);
         if (!text) return;
+        if (turn.id) {
+            if (busy() || !worker.idleForPreview?.()) {
+                try {
+                    await waitUntilCondition(
+                        () => !busy() && !!worker.idleForPreview?.(),
+                        { signal, timeoutMs: 1500, sources: [onIdle, worker.onIdle], fallbackPollMs: 50 },
+                    );
+                } catch { return; }
+            }
+        } else {
+            if (busy()) return;
+            if (!worker.idleForPreview?.()) {
+                try {
+                    await waitUntilCondition(
+                        () => !!turn.id || busy() || !!worker.idleForPreview?.(),
+                        { signal, timeoutMs: 8000, sources: [onIdle, worker.onIdle], fallbackPollMs: 250 },
+                    );
+                } catch { return; }
+                if (turn.id || busy()) return;
+            }
+        }
+        if (signal.aborted || busy() || !worker.idleForPreview?.() || !owner.current()) return;
         const chat = owner.read().slice();
         let mode = turn.mode;
         const last = chat.at(-1);
         if (mode !== 'narrator' && last?.is_user && !last.is_system && matchSayLine(last.mes) !== null) {
             mode = 'dialogue';
-        } else {
+        } else if (!last || last.is_user || last.is_system || last.mes !== text) {
             chat.push({ mes: text });
         }
         const ctx = { ...owner, read: () => chat, labels: new Map(owner.labels), plans: new Map() };

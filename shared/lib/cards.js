@@ -326,12 +326,13 @@ export function narratorCard(entry) {
 // After the last scan, allow optional context to use only the budget left by activated cards.
 // Fill in rounds, so the first long card cannot take every other subject's space.
 export async function enrichActiveCards({ entries, notes, scene, budget, count, current }) {
-    if (!entries.length || !(budget > 0)) return;
+    const empty = { tokens: 0, text: '' };
+    if (!entries.length || !(budget > 0)) return empty;
     const keywords = terms(scene);
     const candidates = [];
     for (const entry of entries) {
         if (entry.disable || !notes.has(entry)) continue;
-        const lines = [...new Set(notes.get(entry).split(/\n+/).map(s => s.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean))];
+        const lines = [...new Set(notes.get(entry).split(/\n+/).map(s => s.replace(/^\s*[-*\u2022]\s*/, '').trim()).filter(Boolean))];
         const subject = terms(entry.comment);
         const cues = new Set([...keywords].filter(k => !subject.has(k)));
         const selected = lines.map((line, index) => ({ line, index, weight: score(line, cues) }))
@@ -339,14 +340,15 @@ export async function enrichActiveCards({ entries, notes, scene, budget, count, 
             .sort((a, b) => b.weight - a.weight || b.index - a.index).slice(0, 12);
         if (selected.length) candidates.push({ entry, selected, picked: [] });
     }
-    if (!candidates.length || !current()) return;
+    if (!candidates.length || !current()) return empty;
     const material = () => entries.map(e => e.content || '').join('\n');
     const base = await count(material());
-    if (!current() || !Number.isFinite(base) || base < 0) return;
+    if (!current() || !Number.isFinite(base) || base < 0) return empty;
     const room = Math.min(Math.floor(budget * 0.4), budget - base - 12);
-    if (room < 12) return;
+    if (room < 12) return empty;
     let chars = room * 3;
     const additions = new Map();
+    const noteBlocks = [];
     const order = [];
     for (let i = 0; i < 12; i++) {
         for (const c of candidates) {
@@ -359,20 +361,23 @@ export async function enrichActiveCards({ entries, notes, scene, budget, count, 
     }
     for (let attempt = 0; attempt < 4 && current(); attempt++) {
         additions.clear();
+        noteBlocks.length = 0;
         for (const { entry, picked } of candidates) {
             if (!picked.length) continue;
-            const lines = [...picked].sort((a, b) => a.index - b.index).map(x => '• ' + x.line);
-            additions.set(entry, [entry.content, `Continuity for ${entry.comment || 'this subject'}`, ...lines].filter(Boolean).join('\n'));
+            const lines = [...picked].sort((a, b) => a.index - b.index).map(x => '- ' + x.line);
+            const block = [`Continuity for ${entry.comment || 'this subject'}`, ...lines].join('\n');
+            noteBlocks.push(block);
+            additions.set(entry, [entry.content, block].filter(Boolean).join('\n'));
         }
-        if (!additions.size) return;
+        if (!additions.size) return empty;
         const used = await count(entries.map(e => additions.get(e) || e.content || '').join('\n'));
-        if (!current() || !Number.isFinite(used) || used <= 0) return;
+        if (!current() || !Number.isFinite(used) || used <= 0) return empty;
         if (used <= base + room) {
-            for (const [entry, content] of additions) entry.content = content;
-            return Math.max(0, used - base);
+            return { tokens: Math.max(0, used - base), text: noteBlocks.join('\n\n') };
         }
         // Drop the lowest priority picks first. A tight budget can still fit one useful line.
         const keep = Math.max(0, Math.min(order.length - 1, Math.floor(order.length * room / (used - base))));
         while (order.length > keep) order.pop().picked.pop();
     }
+    return empty;
 }

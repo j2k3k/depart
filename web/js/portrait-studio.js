@@ -48,11 +48,21 @@ function chip(act, label, { tone = '', paint = false, locked = false, disabled =
     return html`<button type="button" class="${cls}" data-expr-act="${act}" data-paint-action="expr" data-idle-label="${label}"${title ? html` title="${title}"` : ''}${locked ? raw(' data-locked="1"') : ''}${painting ? raw(' data-busy="1"') : ''}${locked || painting ? ON : ''}>${painting ? 'Painting…' : label}</button>`;
 }
 
-function renderExpressionSheet(model, { selectedKey = '', blockedReason = '', painting = false, isTry = false, readOnly = false } = {}) {
+function renderExpressionActions(sel, { blockedReason = '', painting = false, isTry = false, readOnly = false } = {}) {
+    const paint = { paint: true, locked: Boolean(blockedReason || readOnly), painting, title: blockedReason };
+    const up = { disabled: isTry || readOnly };
+    if (sel?.state === 'new') return [chip('keep', 'Keep', { tone: 'accent', disabled: readOnly || painting }), chip('retry', 'Retry', paint), chip('tweak', 'Tweak...', paint), chip('discard', 'Discard', { tone: 'danger', disabled: painting })];
+    if (sel?.state === 'failed') return [chip('retry', 'Retry', paint), chip('upload', 'Upload', up)];
+    if (sel?.state === 'filled') return [chip('repaint', 'Repaint', paint), chip('tweak', 'Tweak...', paint), chip('upload', 'Upload', up), chip('remove', 'Remove', { tone: 'danger', disabled: readOnly })];
+    if (sel?.state === 'empty') return [chip('paint', 'Paint', paint), chip('upload', 'Upload', up)];
+    return [];
+}
+
+function renderExpressionSheet(model, sheetOpts = {}) {
+    const { selectedKey = '', blockedReason = '', painting = false, readOnly = false } = sheetOpts;
     const sel = model.tiles.find(t => t.slot.key === selectedKey) || model.tiles[0] || null;
     const locked = Boolean(blockedReason || readOnly);
     const paint = { paint: true, locked, painting, title: blockedReason };
-    const noUpload = isTry || readOnly;
     const header = model.newKeys.length
         ? [chip('keep-all', `Keep all new (${model.newKeys.length})`, { tone: 'accent', disabled: readOnly || painting }), chip('discard-new', 'Discard new', { disabled: painting })]
         : (model.missing.length ? [chip('paint-missing', `Paint missing (${model.missing.length})`, { ...paint, tone: 'accent' })] : []);
@@ -62,21 +72,13 @@ function renderExpressionSheet(model, { selectedKey = '', blockedReason = '', pa
             t.state === 'failed' && 'is-failed', t.state === 'busy' && 'is-busy'].filter(Boolean).join(' ');
         return html`<button type="button" class="dep-contact-cell${t.slot.custom ? ' is-custom' : ''}" data-expr-tile="${t.slot.key}" aria-label="${t.slot.label}" aria-pressed="${isSel ? 'true' : 'false'}"><span class="${cls}">${t.url ? pic(t.url, '', '') : '+'}${t.state === 'busy' ? raw(t.queued ? '<span class="dep-contact-queued">Queued</span>' : '<span class="dep-update-spinner"></span>') : ''}</span><span class="dep-contact-cap">${shortLabel(t.slot.label)}</span></button>`;
     });
-    let acts = [];
-    if (sel?.state === 'new') {
-        acts = [chip('keep', 'Keep', { tone: 'accent', disabled: readOnly || painting }), chip('retry', 'Retry', paint), chip('tweak', 'Tweak…', paint), chip('discard', 'Discard', { tone: 'danger', disabled: painting })];
-    } else if (sel?.state === 'failed') {
-        acts = [chip('retry', 'Retry', paint), chip('upload', 'Upload', { disabled: noUpload })];
-    } else if (sel?.state === 'filled') {
-        acts = [chip('repaint', 'Repaint', paint), chip('tweak', 'Tweak…', paint), chip('upload', 'Upload', { disabled: noUpload }), chip('remove', 'Remove', { tone: 'danger', disabled: readOnly })];
-    } else if (sel?.state === 'empty') {
-        acts = [chip('paint', 'Paint', paint), chip('upload', 'Upload', { disabled: noUpload })];
-    }
+    const acts = renderExpressionActions(sel, sheetOpts);
+    const errMsg = sel?.state === 'failed' ? (sel.staged?.message || '') : '';
     return html`${blockedReason ? html`<div class="dep-muted dep-text-xs">${blockedReason}</div>` : ''}
         ${header.length ? html`<div class="dep-row-wrap">${header}</div>` : ''}
         <div class="dep-contact-sheet" role="group" aria-label="Expression portraits">${tiles}</div>
-        ${sel ? html`<div class="dep-contact-divider">${sel.slot.label}</div><div class="dep-row-wrap">${acts}</div>
-        ${sel.state === 'failed' && sel.staged?.message ? html`<div class="dep-muted dep-text-xs">${sel.staged.message}</div>` : ''}` : ''}`;
+        ${sel ? html`<div class="dep-contact-divider" data-expr-divider>${sel.slot.label}</div><div class="dep-row-wrap" data-expr-actions>${acts}</div>
+        <div class="dep-muted dep-text-xs" data-expr-err${errMsg ? '' : raw(' hidden')}>${errMsg}</div>` : ''}`;
 }
 
 /** Full `<details id="cardExpressionsBox">`: summary, contact sheet host, Expression cues, nested Mood words. */
@@ -166,7 +168,30 @@ export function mountExpressionBox(root, ctx) {
             if (!t) return;
             const curSelKey = (m.tiles.find(x => x.slot.key === state.cardExprSel) || m.tiles[0])?.slot?.key || '';
             if (curSelKey === t.slot.key && t.url) ctx.openLightbox?.(t.url);
-            else { state.cardExprSel = t.slot.key; scrub(host); host.innerHTML = String(renderExpressionSheet(m, opts())); }
+            else {
+                state.cardExprSel = t.slot.key;
+                const btns = Array.from(host.querySelectorAll?.('[data-expr-tile]') || []);
+                const divEl = host.querySelector?.('[data-expr-divider]');
+                const actEl = host.querySelector?.('[data-expr-actions]');
+                const errEl = host.querySelector?.('[data-expr-err]');
+                if (btns.length && divEl && actEl) {
+                    for (const b of btns) {
+                        const on = b.dataset.exprTile === t.slot.key;
+                        b.setAttribute?.('aria-pressed', on ? 'true' : 'false');
+                        b.querySelector?.('.dep-contact-tile')?.classList?.toggle?.('is-selected', on);
+                    }
+                    divEl.textContent = t.slot.label;
+                    actEl.innerHTML = String(html`${renderExpressionActions(t, opts())}`);
+                    if (errEl) {
+                        const errMsg = t.state === 'failed' ? (t.staged?.message || '') : '';
+                        errEl.textContent = errMsg;
+                        errEl.hidden = !errMsg;
+                    }
+                } else {
+                    scrub(host);
+                    host.innerHTML = String(renderExpressionSheet(m, opts()));
+                }
+            }
             return;
         }
         const btn = e.target.closest?.('[data-expr-act]');
@@ -332,6 +357,25 @@ export function openPortraitStudio(ctx) {
             ui.footerEl?.classList?.add?.('dep-cand-actions');
         }
     }
+    function syncPickSelection() {
+        const cur = pickTiles()[sel] || pickTiles()[0];
+        const hero = bodyEl?.querySelector?.('.dep-cand-hero');
+        const btns = Array.from(bodyEl?.querySelectorAll?.('[data-ps-pick]') || []);
+        const nextSrc = cur ? normalizeImageUrl(cur.url) : '';
+        if (!hero || !btns.length || !nextSrc) return render();
+        if (hero.getAttribute?.('src') !== nextSrc) {
+            if (typeof hero.setAttribute === 'function') hero.setAttribute('src', nextSrc);
+            else hero.src = nextSrc;
+        }
+        if (typeof hero.setAttribute === 'function') hero.setAttribute('alt', cur.cap);
+        else hero.alt = cur.cap;
+        for (const b of btns) {
+            const on = Number(b.dataset.psPick) === sel;
+            b.setAttribute?.('aria-checked', on ? 'true' : 'false');
+            b.querySelector?.('.dep-contact-tile')?.classList?.toggle?.('is-selected', on);
+        }
+        renderFooter();
+    }
     function render() {
         if (!bodyEl || closed) return;
         ui?.setTitle?.(modalTitle());
@@ -435,9 +479,23 @@ export function openPortraitStudio(ctx) {
             });
             body.addEventListener('click', (e) => {
                 const countBtn = e.target.closest?.('[data-ps-count]');
-                if (countBtn) { readCompose(); draft.count = Number(countBtn.dataset.psCount) === 3 ? 3 : 1; render(); return; }
+                if (countBtn) {
+                    draft.count = Number(countBtn.dataset.psCount) === 3 ? 3 : 1;
+                    const btns = Array.from(body.querySelectorAll?.('[data-ps-count]') || []);
+                    if (btns.length) {
+                        for (const b of btns) {
+                            const on = Number(b.dataset.psCount) === draft.count;
+                            b.classList?.toggle?.('is-active', on);
+                            b.setAttribute?.('aria-checked', on ? 'true' : 'false');
+                        }
+                    } else {
+                        readCompose();
+                        render();
+                    }
+                    return;
+                }
                 const pickBtn = e.target.closest?.('[data-ps-pick]');
-                if (pickBtn) { sel = Number(pickBtn.dataset.psPick) || 0; confirming = false; render(); return; }
+                if (pickBtn) { sel = Number(pickBtn.dataset.psPick) || 0; confirming = false; syncPickSelection(); return; }
                 if (e.target.closest?.('[data-ps-edit]')) { discardCands(); confirming = false; step = 'compose'; render(); }
             });
             render();

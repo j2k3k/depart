@@ -51,6 +51,7 @@ export function clearCardEditState(state, { bodyEl = null, painter = null, voice
 }
 
 export function renderCardsTab(ctx) {
+    ctx.syncRenderKey?.('cards');
     const { bodyEl, store, toast, openModal, voices, painter, continuity, onSaveBook, onSaveMeta, onReloadExtraBooks, state } = ctx;
     const { session } = store.state;
     const gen = session.generation;

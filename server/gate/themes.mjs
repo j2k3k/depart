@@ -213,9 +213,7 @@ export function injectGateThemes(source) {
         .replace(/\/\*\{\{GATE_SW_THEME_CSS\}\}\*\//g, () => GATE_SW_THEME_CSS)
         .replace(/<!--\{\{GATE_LOGO_SVG\}\}-->/g, () => GATE_LOGO_SVG)
         .replace(/(['"])(?:\.\.\/)+shared\/lib\/account-session\.js\1/g, "'/__gate/session.js'")
-        .replace(/(['"])(?:\.\.\/)+shared\/lib\/theme-tokens\.js\1/g, "'/__gate/theme-tokens.js'")
-        .replace(/(['"])(?:\.\.\/)+shared\/lib\/text\.js\1/g, "'/__gate/text.js'")
-        .replace(/(['"])\.\.\/prompt-presets\.mjs\1/g, "'/__gate/prompt-presets.mjs'");
+        .replace(/(['"])(?:\.\.\/)+shared\/lib\/theme-tokens\.js\1/g, "'/__gate/theme-tokens.js'");
     if (out.includes('/*{{GATE_SW_SCRIPT_HASH}}*/')) {
         const m = /<script>([\s\S]*?)<\/script>/.exec(out);
         const hash = m ? `sha256-${sha256(m[1]).toString('base64')}` : '';

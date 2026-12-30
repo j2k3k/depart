@@ -760,7 +760,7 @@ export async function handleStudioAction({
                         throw Object.assign(new SpeechError('voice_unavailable'), { status: 400, detail: 'Choose a voice that already has a recorded sample before matching.' });
                     }
                 }
-                const inferred = (!recreate && !body.traits && ctx && design && row?.entry)
+                const inferred = (!recreate && !body.traits && !t.slot && !(existingRec && directions) && ctx && design && row?.entry)
                     ? await design(row.entry, directions)(signal)
                     : voiceFields(body.traits || existingRec || {}, directions, worldRules?.voiceArchetypes?.defaultAccent || '');
                 const recipe = recreate && existingRec ? existingRec : buildRecipeFromBody({ ...body, directions, auditionText }, inferred, existingRec);
@@ -811,7 +811,9 @@ export async function handleStudioAction({
                     ? matchArchetypeVoice(row?.entry.comment, row?.entry, [], null, worldRules.voiceArchetypes)
                     : null;
                 const designFn = autoMatch ? () => autoMatch : async (sig) => {
-                    const base = await design(row?.entry, directions)(sig);
+                    const base = (existingRec && directions)
+                        ? voiceFields(existingRec, directions, worldRules?.voiceArchetypes?.defaultAccent || '')
+                        : await design(row?.entry, directions)(sig);
                     return directions ? { ...base, source: 'design', directions } : base;
                 };
                 sample = await session.preview(id, designFn, body.pronunciation || '', directions, recreate, {

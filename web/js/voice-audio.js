@@ -575,9 +575,8 @@ export function createVoiceAudio({
             stage = 'voice_plan';
             const ahead = !manual && turn ? { turn } : {};
             const getPlan = () => fetchPart({ action: 'plan', index, expected, mode, ...ahead }, index, expected);
-            const startedBusy = modelBusy();
             let plan = await getPlan();
-            if (plan.casting === 'unresolved' && (startedBusy || modelBusy())) {
+            if (plan.casting === 'unresolved' && Boolean(plan.retryCast)) {
                 report('voice_recast');
                 const deadline = requested + 45000;
                 while (modelBusy()) {

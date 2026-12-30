@@ -2362,3 +2362,69 @@ test('Round 2 Track C regressions: unlock.js conditional passkey lifecycle, neut
         assert.equal(checkGateCalls, afterDestroyChecks);
     });
 });
+
+test('Gate asset trimming: 404 on /__gate/text.js & /__gate/prompt-presets.mjs, inline dom.js esc, and 6 modulepreloads in page.html', async (t) => {
+    const { getGateAsset, renderPage } = await import('../server/gate/assets.mjs');
+    const { esc } = await import('../server/gate/ui/dom.js');
+
+    // 1. Inline escapeHtml helper in dom.js matches exact HTML escaping without /text.js
+    assert.equal(esc('<script>"a" & \'b\'</script>'), '&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;');
+    assert.equal(esc(null), '');
+    assert.equal(esc(undefined), '');
+    assert.equal(getGateAsset('/text.js'), null, '/text.js must be removed from Gate FILE_ASSETS');
+    assert.equal(getGateAsset('/prompt-presets.mjs'), null, '/prompt-presets.mjs must be removed from Gate FILE_ASSETS');
+
+    const domAsset = getGateAsset('/ui/dom.js');
+    assert.ok(domAsset?.text);
+    assert.equal(domAsset.headers['Cache-Control'], 'no-store');
+    assert.equal(domAsset.text.includes('/__gate/text.js'), false, 'dom.js must not import /__gate/text.js');
+    assert.equal(domAsset.text.includes('shared/lib/text.js'), false, 'dom.js must not reference shared/lib/text.js');
+
+    // 2. page.html includes all 6 Gate JS modulepreloads
+    const preloads = [
+        '/__gate/client.js',
+        '/__gate/session.js',
+        '/__gate/theme-tokens.js',
+        '/__gate/ui/dom.js',
+        '/__gate/ui/rpc.js',
+        '/__gate/ui/recovery.js',
+    ];
+    const html = renderPage({ view: 'unlock' });
+    for (const href of preloads) {
+        assert.ok(
+            html.includes(`<link rel="modulepreload" href="${href}">`),
+            `page.html must include modulepreload for ${href}`,
+        );
+    }
+
+    // 3. Live Gate HTTP responses: 404 for removed assets, 200 + no-store for all 6 preloaded modules and unlock page
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-gate-trim-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const { srv } = await startTestServer(t, {
+        prefix: 'dep-gate-trim-srv-',
+        dataRoot: tmp,
+        disableRelay: true,
+        gate: {
+            enabled: true,
+            separateProcess: false,
+            port: 0,
+            hosts: ['gate-trim.example.ts.net'],
+            statePath: path.join(tmp, '_depart-gate', 'state.json'),
+            log: () => {},
+        },
+    });
+    const gatePort = srv.getGate().server.address().port;
+    const gGet = (p) => rawHttp(gatePort, 'GET', p, { host: 'gate-trim.example.ts.net' });
+
+    assert.equal((await gGet('/__gate/text.js')).status, 404, 'GET /__gate/text.js must return 404');
+    assert.equal((await gGet('/__gate/prompt-presets.mjs')).status, 404, 'GET /__gate/prompt-presets.mjs must return 404');
+    const unlockRes = await gGet('/__gate/unlock');
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.headers['cache-control'], 'no-store');
+    for (const href of preloads) {
+        assert.ok(unlockRes.text.includes(`<link rel="modulepreload" href="${href}">`), `live unlock HTML must preload ${href}`);
+        const modRes = await gGet(href);
+        assert.equal(modRes.status, 200, `preloaded module ${href} must return 200`);
+        assert.equal(modRes.headers['cache-control'], 'no-store', `${href} must keep Cache-Control: no-store`);
+    }
+});

@@ -4112,3 +4112,519 @@ test('B-VOICE-3: studio action listen on unattached World Pack narrator plays wo
     assert.equal(renderCalls, 2);
     assert.equal(Buffer.from(overrideRes.wav, 'base64').equals(fallbackRenderWav), true);
 });
+
+test('Tier 1 voice perf: retryCast gating (unnamed speaker / Try vs GPU-busy skip & pause abort) and voice-audio recast guard', async (t) => {
+    const { createVoiceAudio } = await import('../web/js/voice-audio.js');
+    const { installFakeAudioEnv } = await import('./lib/fixtures.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-t1-cast-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(worldsDir, 'CastBook.json'), JSON.stringify({
+        entries: {
+            0: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'], content: 'Harbourmaster.' },
+            1: { uid: 1, comment: 'Marcus', depart_type: 'character', key: ['Marcus'], content: 'Watchman.' },
+        },
+    }));
+    const unresolvedMes = 'Elena and Marcus stand on the foggy pier as a distant figure approaches.\n\n"Who is out there?"';
+    fs.writeFileSync(path.join(chatsDir, 'CastStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-t1-cast', book: 'CastBook', depart: { title: 'CastStory' } } },
+        { is_user: false, is_system: false, mes: unresolvedMes },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    let engineCalls = 0;
+    let engineBusy = false;
+    let holdComplete = null;
+    const fakeEngine = {
+        backend: 'koboldcpp',
+        get busy() { return engineBusy; },
+        modelName: async () => 'Qwen3-32B',
+        modelProps: async () => ({ chat_template: '<|im_start|>{{content}}<|im_end|>' }),
+        async complete({ signal }) {
+            engineCalls++;
+            if (holdComplete) {
+                return await new Promise((resolve, reject) => {
+                    const release = holdComplete;
+                    holdComplete = null;
+                    release();
+                    signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+                });
+            }
+            return new Response(JSON.stringify({ choices: [{ text: '{"1":null}' }] }), { status: 200 });
+        },
+    };
+    const tinyWav = makePcmWav({ frames: 2400, fillByte: 0x11 });
+    const fakeWorker = {
+        available: () => true,
+        idleForPreview: () => true,
+        render: async () => Buffer.from(tinyWav),
+        pause() {},
+        close() {},
+    };
+    const memory = createMemoryStore();
+    const relay = createVoiceRelay({
+        memory,
+        userKey: () => 'u-t1',
+        engine: fakeEngine,
+        tts: { root: path.join(tmp, 'no-apple') },
+        worker: fakeWorker,
+        catalog: () => [],
+    });
+    t.after(() => relay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const req = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'CastStory', tryId: '', integrity: 'int-t1-cast', ...body },
+    });
+
+    // 1. Completed LLM cast returning null for an unnamed speaker -> retryCast must be falsy
+    const unnamedPlan = await relay.dispatch(req({ action: 'plan', mode: 'dialogue', index: 0, expected: unresolvedMes }));
+    assert.equal(engineCalls, 1);
+    assert.equal(unnamedPlan.casting, 'unresolved');
+    assert.equal(Boolean(unnamedPlan.retryCast), false, 'completed unnamed-speaker cast must NOT set retryCast');
+
+    // 2. Custom castImpl completing with null on idle GPU -> retryCast must also be falsy
+    const nullCastRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-t1',
+        tts: { root: path.join(tmp, 'no-apple') },
+        worker: fakeWorker,
+        catalog: () => [],
+        cast: async () => null,
+    });
+    t.after(() => nullCastRelay.close());
+    const nullCastPlan = await nullCastRelay.dispatch(req({ action: 'plan', mode: 'dialogue', index: 0, expected: unresolvedMes }));
+    assert.equal(nullCastPlan.casting, 'unresolved');
+    assert.equal(Boolean(nullCastPlan.retryCast), false, 'completed null castImpl on idle GPU must NOT set retryCast');
+
+    // 3. GPU-busy skipped cast (engine.busy = true skips castWithLlm) -> retryCast must be true
+    engineBusy = true;
+    const callsBeforeSkip = engineCalls;
+    const busySkipPlan = await relay.dispatch(req({ action: 'plan', mode: 'dialogue', index: 0, expected: unresolvedMes }));
+    assert.equal(engineCalls, callsBeforeSkip, 'busy GPU must skip engine.complete');
+    assert.equal(busySkipPlan.casting, 'unresolved');
+    assert.equal(busySkipPlan.retryCast, true, 'GPU-busy skipped cast must set retryCast: true');
+
+    // 4. Try session with unresolved dialogue (even while GPU is busy) -> retryCast must NEVER be true
+    const tryStory = memory.create('u-t1', {
+        file: 'Depart Try retry-cast',
+        avatar: 'Narrator.png',
+        book: 'Chat Book Depart Try retry-cast',
+        isolated: true,
+    });
+    memory.saveChat('u-t1', tryStory, [
+        { chat_metadata: { integrity: 'int-try-rc', book: tryStory.book, depart: { tryId: tryStory.id, isolate: true } } },
+        { is_user: false, is_system: false, mes: unresolvedMes },
+    ]);
+    memory.putBook('u-t1', tryStory, tryStory.book, { entries: {} });
+    const tryPlan = await relay.dispatch({
+        user: { directories: dirs },
+        body: {
+            avatar: 'Narrator.png', file: tryStory.file, tryId: tryStory.id, integrity: 'int-try-rc',
+            action: 'plan', mode: 'dialogue', index: 0, expected: unresolvedMes,
+        },
+    });
+    assert.equal(tryPlan.casting, 'unresolved');
+    assert.equal(Boolean(tryPlan.retryCast), false, 'Try must NEVER set retryCast');
+
+    // 5. In-flight cast aborted by relay.pause() (GPU unload) -> retryCast must be true
+    engineBusy = false;
+    let startedResolve;
+    const startedP = new Promise(r => { startedResolve = r; });
+    holdComplete = startedResolve;
+    const pausePlanP = relay.dispatch(req({ action: 'plan', mode: 'dialogue', index: 0, expected: unresolvedMes }));
+    await startedP;
+    relay.pause();
+    const pausePlan = await pausePlanP;
+    assert.equal(pausePlan.casting, 'unresolved');
+    assert.equal(pausePlan.retryCast, true, 'cast aborted by pause/GPU unload must set retryCast: true');
+
+    // 6. Client voice-audio.js gates delayed recast strictly on Boolean(plan.retryCast)
+    const audioEnv = installFakeAudioEnv({ initialState: 'running', autoEndMs: 5, withAudioSession: false });
+    try {
+        const owner = { avatar: 'Narrator.png', file: 'CastStory', tryId: '', integrity: 'int-t1-cast' };
+        const wavB64 = Buffer.from(tinyWav).toString('base64');
+
+        // 6a. modelBusy() is true during Auto-Read onStorySaved, but plan.retryCast is absent -> 1 plan call, 0 voice_recast
+        let planCallsA = 0;
+        const eventsA = [];
+        const audioA = createVoiceAudio({
+            current: () => owner,
+            same: (o) => o === owner,
+            message: () => ({ mes: unresolvedMes }),
+            modelBusy: () => true,
+            report: (code) => eventsA.push(code),
+            request: async (_o, fields) => {
+                if (fields.action === 'plan') {
+                    planCallsA++;
+                    return {
+                        token: 'tok-a', count: 1, hasPlayer: false, joins: [],
+                        parts: [{ kind: 'narrator', label: 'Narrator' }], casting: 'unresolved',
+                    };
+                }
+                return { wav: wavB64 };
+            },
+        });
+        await audioA.read(0, false);
+        assert.equal(planCallsA, 1, 'voice-audio must NOT fire a duplicate plan call when retryCast is falsy');
+        assert.equal(eventsA.includes('voice_recast'), false, 'voice_recast must NOT fire without plan.retryCast');
+
+        // 6b. plan.retryCast === true while modelBusy() clears -> waits, reports voice_recast, and retries plan once
+        let planCallsB = 0;
+        let clientBusy = true;
+        const eventsB = [];
+        const audioB = createVoiceAudio({
+            current: () => owner,
+            same: (o) => o === owner,
+            message: () => ({ mes: unresolvedMes }),
+            modelBusy: () => clientBusy,
+            report: (code) => eventsB.push(code),
+            request: async (_o, fields) => {
+                if (fields.action === 'plan') {
+                    planCallsB++;
+                    if (planCallsB === 1) {
+                        setTimeout(() => { clientBusy = false; }, 25);
+                        return {
+                            token: 'tok-b1', count: 1, hasPlayer: false, joins: [],
+                            parts: [{ kind: 'narrator', label: 'Narrator' }], casting: 'unresolved', retryCast: true,
+                        };
+                    }
+                    return {
+                        token: 'tok-b2', count: 1, hasPlayer: false, joins: [],
+                        parts: [{ kind: 'character', label: 'Elena' }], casting: 'assigned', evidence: 'inferred',
+                    };
+                }
+                return { wav: wavB64 };
+            },
+        });
+        await audioB.read(0, false);
+        assert.equal(planCallsB, 2, 'voice-audio must retry plan once when plan.retryCast is true');
+        assert.equal(eventsB.includes('voice_recast'), true, 'voice_recast must fire when plan.retryCast is true');
+    } finally {
+        audioEnv.restore();
+    }
+});
+
+test('Tier 1 voice perf: 0 design() calls on 5-slot Delivery Takes & existingRec+directions, plus anchorProfile omitted on design_only', async (t) => {
+    // 1. synthesisRequest omits anchorProfile/anchorTranscript/anchorBlend on mode === 'design_only'
+    const britRecipe = newRecipe(voiceFields(null, 'A polite British lady.', 'southern English'));
+    const normalReq = synthesisRequest(britRecipe);
+    assert.equal(normalReq.anchorProfile, 'southern-english-f');
+    assert.ok(normalReq.anchorTranscript);
+    assert.equal(typeof normalReq.anchorBlend, 'number');
+
+    const designOnlyReq = synthesisRequest(britRecipe, null, undefined, { mode: 'design_only', directions: 'Soft whisper' });
+    assert.equal(designOnlyReq.mode, 'design_only');
+    assert.equal(designOnlyReq.anchorProfile, undefined, 'design_only must omit anchorProfile');
+    assert.equal(designOnlyReq.anchorTranscript, undefined, 'design_only must omit anchorTranscript');
+    assert.equal(designOnlyReq.anchorBlend, undefined, 'design_only must omit anchorBlend');
+
+    // 2. Studio 5-slot Delivery Takes & existingRec+directions skip LLM design() completely
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-t1-studio-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'StudioBook.json'), JSON.stringify({
+        entries: {
+            0: { uid: 0, comment: 'Clara', depart_type: 'character', key: ['Clara'], content: 'A sharp British harbourmaster.' },
+            1: { uid: 1, comment: 'Bram', depart_type: 'character', key: ['Bram'], content: 'A quiet Scottish smith.' },
+        },
+    }));
+    fs.writeFileSync(path.join(chatsDir, 'StudioStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-t1-studio', book: 'StudioBook', depart: { title: 'StudioStory' } } },
+        { is_user: false, is_system: false, mes: '"Steady now," Clara said.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    let inferCalls = 0;
+    const renderJobs = [];
+    const wav = makePcmWav({ frames: 12000, fillByte: 0x22 });
+    const relay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-studio-t1',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => {
+                renderJobs.push({ mode: job.mode, hasAnchor: Boolean(job.design_anchor), hasAnchorProfile: Boolean(job.anchorProfile) });
+                return Buffer.from(wav);
+            },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [],
+        infer: async () => { inferCalls++; return { accent: 'southern English', register: 'feminine' }; },
+        cast: async () => null,
+    });
+    t.after(() => relay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const req = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'StudioStory', tryId: '', integrity: 'int-t1-studio', ...body },
+    });
+
+    const claraInfo = await relay.dispatch(req({ action: 'info', card: { book: 'StudioBook', uid: 0, name: 'Clara' } }));
+    const bramInfo = await relay.dispatch(req({ action: 'info', card: { book: 'StudioBook', uid: 1, name: 'Bram' } }));
+    const claraCard = claraInfo.target;
+    const bramCard = bramInfo.target;
+
+    // Initial voice creation for Clara (no existingRec) -> calls infer once, then attach to establish existingRec
+    const initPrev = await relay.dispatch(req({
+        action: 'preview', target: { kind: 'card', scope: 'story', card: claraCard }, card: claraCard,
+        traits: { accent: 'southern English', age: 'adult', register: 'feminine', pitch: 'mid', texture: 'clear', pace: 'conversational', tone: 'warm' },
+    }));
+    await relay.dispatch(req({
+        action: 'attach', target: { kind: 'card', scope: 'story', card: claraCard }, card: claraCard, ticket: initPrev.ticket,
+    }));
+
+    inferCalls = 0;
+    renderJobs.length = 0;
+
+    // 2a. 5-slot Delivery Takes (phase: 'design') -> 0 design()/infer() calls and 0 anchor payloads
+    for (const slot of ['whisper', 'angry', 'excited', 'tearful', 'tender']) {
+        await relay.dispatch(req({
+            action: 'preview',
+            target: { kind: 'card', scope: 'story', card: claraCard, slot },
+            card: claraCard,
+            phase: 'design',
+            directions: `Expressive ${slot} delivery`,
+        }));
+    }
+    assert.equal(inferCalls, 0, '5-slot Delivery Takes must trigger 0 LLM design() calls');
+    assert.equal(renderJobs.length, 5);
+    assert.equal(renderJobs.every(j => j.mode === 'design_only' && !j.hasAnchor && !j.hasAnchorProfile), true,
+        'design_only Delivery Takes must never attach anchorProfile or design_anchor');
+
+    // 2b. 3-take Voice Studio regeneration with existingRec + directions (both explicit tuning and bare preview) -> 0 design() calls
+    for (let i = 0; i < 3; i++) {
+        await relay.dispatch(req({
+            action: 'preview',
+            target: { kind: 'card', scope: 'story', card: claraCard },
+            card: claraCard,
+            vtlShift: 1.0,
+            language: 'english',
+            temperature: 0.82,
+            directions: 'Warm, crisp harbourmaster voice',
+            keepSiblings: i > 0,
+        }));
+    }
+    await relay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card: claraCard },
+        card: claraCard,
+        directions: 'Warm, steady voice',
+    }));
+    assert.equal(inferCalls, 0, 'existingRec + directions must trigger 0 LLM design() calls');
+
+    // 2c. Brand-new character (Bram, no existingRec, no slot, no explicit traits) still calls design()/infer()
+    await relay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card: bramCard },
+        card: bramCard,
+        vtlShift: 1.0,
+    }));
+    assert.equal(inferCalls, 1, 'new character without existingRec/slot/traits must still invoke LLM design()');
+});
+
+test('Tier 1 voice perf: turns.mjs isRemote stamp, prepareAudio remote MLX warmup & brief wait, and Part 1 <= 160 char cap', async (t) => {
+    const { Readable } = await import('node:stream');
+    const { createTurnRelay } = await import('../server/relay/turns.mjs');
+    const { speechChunks } = await import('../server/relay/voice/script.mjs');
+
+    // 1. turns.mjs stamps isRemote on job.audio for remote vs local turns
+    const seenAudioTurns = [];
+    let routeIsRemote = true;
+    const makeStreamEngine = () => ({
+        isRemote: routeIsRemote,
+        async complete() {
+            const sse = 'data: {"choices":[{"delta":{"content":"The lantern flickers."}}]}\n\ndata: [DONE]\n\n';
+            return { ok: true, status: 200, body: Readable.from([Buffer.from(sse)]) };
+        },
+    });
+    const fakeLlm = {
+        routeEpoch: 1,
+        resolve: () => ({ ok: true, mode: routeIsRemote ? 'api' : 'local', isRemote: routeIsRemote, engine: makeStreamEngine(), model: 'test-m', routeEpoch: 1 }),
+    };
+    const turnRelay = createTurnRelay({
+        llm: fakeLlm,
+        userKey: () => 'u-turn',
+        memory: createMemoryStore(),
+        audioAhead: async (turn, chunks) => {
+            if (!chunks) seenAudioTurns.push({ id: turn.id, isRemote: turn.isRemote });
+        },
+    });
+    t.after(() => turnRelay.shutdown());
+
+    const routes = new Map();
+    turnRelay.registerRoutes({
+        post(p, fn) { routes.set(`POST ${p}`, fn); },
+        get(p, fn) { routes.set(`GET ${p}`, fn); },
+    });
+    const runStart = (id, apiType) => new Promise((resolve) => {
+        const res = {
+            headersSent: false,
+            statusCode: 200,
+            set() { return this; },
+            status(c) { this.statusCode = c; return this; },
+            type() { return this; },
+            flushHeaders() { this.headersSent = true; },
+            write() {},
+            send() { resolve(this.statusCode); },
+            json() { resolve(this.statusCode); },
+            sendStatus(c) { this.statusCode = c; resolve(c); },
+            end() { resolve(this.statusCode); },
+            on() {},
+        };
+        const body = apiType === 'remote-api'
+            ? { api_type: 'remote-api', stream: true, messages: [{ role: 'user', content: 'Go.' }] }
+            : { api_type: 'koboldcpp', stream: true, prompt: 'Go.' };
+        routes.get('POST /start')({
+            query: { id, avatar: 'Narrator.png', chat: 'Story1', device: 'd1', len: '2', type: 'normal' },
+            headers: { 'x-depart-read': 'full' },
+            body,
+            user: { profile: { handle: 'u-turn', role: 'admin' } },
+        }, res);
+    });
+    routeIsRemote = true;
+    await runStart('turn_remote_1', 'remote-api');
+    routeIsRemote = false;
+    await runStart('turn_local_1', 'koboldcpp');
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(seenAudioTurns, [
+        { id: 'turn_remote_1', isRemote: true },
+        { id: 'turn_local_1', isRemote: false },
+    ], 'turns.mjs must stamp isRemote accurately on job.audio');
+
+    // 2. prepareAudio: remote MLX warmup passes AbortSignal, local passes undefined, and turn.id waits briefly while door.active drains
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-t1-prep-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'PrepBook.json'), JSON.stringify({ entries: {} }));
+    fs.writeFileSync(path.join(chatsDir, 'PrepStory.jsonl'), [
+        { chat_metadata: { integrity: 'int-t1-prep', book: 'PrepBook', depart: { title: 'PrepStory' } } },
+        { is_user: false, is_system: false, mes: 'Mist hangs over the harbour.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const sbDir = setupTempStorybook(tmp, ['narrator']);
+    let gpuBusy = false;
+    const idleSubs = new Set();
+    const warmSignals = [];
+    const preparedRenders = [];
+    const wav = makePcmWav({ frames: 12000, fillByte: 0x33 });
+    const prepRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-prep',
+        tts: { storybookDir: sbDir },
+        busy: () => gpuBusy,
+        onIdle: (fn) => { idleSubs.add(fn); return () => idleSubs.delete(fn); },
+        worker: {
+            available: () => true,
+            idleForPreview: () => !gpuBusy,
+            onIdle: () => () => {},
+            warmRuntime: (sig) => { warmSignals.push(sig); },
+            render: async (job) => {
+                preparedRenders.push(job.text);
+                return Buffer.from(wav);
+            },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => prepRelay.close());
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    await prepRelay.dispatch({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'PrepStory', tryId: '', integrity: 'int-t1-prep', action: 'settings' },
+    });
+
+    // 2a. Remote turn warmup passes combined AbortSignal; local turn passes undefined
+    const remoteTurn = {
+        mode: 'full', id: 'turn_rem_warm', user: 'u-prep', avatar: 'Narrator.png',
+        chat: 'PrepStory', tryId: '', isRemote: true, abort: new AbortController(),
+    };
+    const localTurn = {
+        mode: 'full', id: 'turn_loc_warm', user: 'u-prep', avatar: 'Narrator.png',
+        chat: 'PrepStory', tryId: '', isRemote: false, abort: new AbortController(),
+    };
+    await prepRelay.prepareAudio(remoteTurn, null);
+    await prepRelay.prepareAudio(localTurn, null);
+    assert.equal(warmSignals.length, 2);
+    assert.equal(warmSignals[0] instanceof AbortSignal, true, 'isRemote turn must pass AbortSignal to warmRuntime');
+    assert.equal(warmSignals[0].aborted, false);
+    remoteTurn.abort.abort();
+    assert.equal(warmSignals[0].aborted, true, 'aborting remote turn must abort warmRuntime signal');
+    assert.equal(warmSignals[1], undefined, 'local turn must keep import-only warmRuntime()');
+
+    // 2b. turn.id with busy() initially true waits briefly while door.active drains instead of bailing at 0ms
+    gpuBusy = true;
+    const drainTurn = {
+        mode: 'full', id: 'turn_drain_1', user: 'u-prep', avatar: 'Narrator.png',
+        chat: 'PrepStory', tryId: '', isRemote: false, abort: new AbortController(),
+    };
+    const sseChunks = [Buffer.from('data: {"choices":[{"text":"Rain patters across the slate roof."}]}\n\ndata: [DONE]\n\n')];
+    const prepP = prepRelay.prepareAudio(drainTurn, sseChunks);
+    setTimeout(() => {
+        gpuBusy = false;
+        for (const fn of [...idleSubs]) fn();
+    }, 35);
+    await prepP;
+    assert.equal(preparedRenders.length, 1, 'prepareAudio must wait briefly for draining turn and stage Part 0');
+    assert.equal(preparedRenders[0], 'Rain patters across the slate roof.');
+
+    // 2c. Cancellation aborts the brief wait immediately without waiting 1500ms
+    gpuBusy = true;
+    const cancelTurn = {
+        mode: 'full', id: 'turn_cancel_1', user: 'u-prep', avatar: 'Narrator.png',
+        chat: 'PrepStory', tryId: '', isRemote: false, abort: new AbortController(),
+    };
+    const t0 = Date.now();
+    const cancelP = prepRelay.prepareAudio(cancelTurn, sseChunks);
+    setTimeout(() => cancelTurn.abort.abort(), 20);
+    await cancelP;
+    assert.ok(Date.now() - t0 < 400, 'prepareAudio wait must abort immediately on cancellation');
+    assert.equal(preparedRenders.length, 1);
+
+    // 3. script.mjs speechChunks caps Part 1 re-merge at <= 160 chars after short Part 0 split
+    const longPart0 = 'The harbour bell tolls softly across the black water.';
+    const longTail = 'Lanterns sway above the slick cobbles as cold sea mist curls quietly between the dark timber piers and silent stone warehouses.';
+    const longNext = 'Far down the empty quay, an iron latch clicks shut and steady footsteps fade slowly into the gathering harbour fog.';
+    const longSpans = [
+        { dialogue: false, speaker: '', text: `${longPart0} ${longTail}` },
+        { dialogue: false, speaker: '', text: longNext },
+    ];
+    const cappedChunks = speechChunks(longSpans, 'full', new Map());
+    assert.equal(cappedChunks.length, 3, 'Part 1 must NOT re-merge past 160 chars after fast-TTFA Part 0 split');
+    assert.equal(cappedChunks[0].text, longPart0);
+    assert.equal(cappedChunks[1].text, longTail);
+    assert.equal(cappedChunks[2].text, longNext);
+    assert.ok(cappedChunks[1].text.length <= 160, `Part 1 must stay <= 160 chars (got ${cappedChunks[1].text.length})`);
+
+    // Shorter tail + next (<= 160 chars combined, >= 255 with Part 0 before split) still re-merges cleanly
+    const shortPart0 = 'The old brass harbour bell tolls softly and steadily across the dark wind-rippled water beneath the stone archway.';
+    const shortTail = 'Lanterns sway gently above the wet timber pier as sea mist drifts along the quay.';
+    const shortNext = 'Far down the shore, an iron latch clicks shut in the quiet evening dusk.';
+    const shortSpans = [
+        { dialogue: false, speaker: '', text: `${shortPart0} ${shortTail}` },
+        { dialogue: false, speaker: '', text: shortNext },
+    ];
+    const mergedChunks = speechChunks(shortSpans, 'full', new Map());
+    assert.equal(mergedChunks.length, 2, 'Short tail + next within <= 160 chars should still re-merge into Part 1');
+    assert.equal(mergedChunks[0].text, shortPart0);
+    assert.equal(mergedChunks[1].text, `${shortTail} ${shortNext}`);
+    assert.ok(mergedChunks[1].text.length <= 160, `Merged Part 1 must be <= 160 chars (got ${mergedChunks[1].text.length})`);
+});

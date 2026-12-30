@@ -5729,4 +5729,447 @@ test('B-VOICE-4: Voice Studio My Voices save skips pre-save library-list GET and
     assert.equal(savedInfo?.libraryName, undefined);
 });
 
+test('no-store portrait redraw guards: scene-drawer, tools, and portrait-studio preserve <img> node identity and scrub on close/discard', async () => {
+    const { createSceneDrawer } = await import('../web/js/scene-drawer.js');
+    const { createTools } = await import('../web/js/tools.js');
+    const { openPortraitStudio, mountExpressionBox, renderExpressionBox, expressionSheetModel } = await import('../web/js/portrait-studio.js');
+    const { STANDARD_EXPRESSION_PRESETS } = await import('../shared/lib/pictures.js');
+
+    // Minimal recursive tree DOM parser so querySelector/querySelectorAll return real child nodes
+    // that keep JS object identity until a container's innerHTML is overwritten.
+    const decodeHtml = (s) => String(s || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+    const toCamel = (s) => s.replace(/-([a-z0-9])/gi, (_, c) => c.toUpperCase());
+    const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'source']);
+
+    function makeTreeNode(tag = 'div', attrs = new Map()) {
+        const listeners = new Map();
+        const classes = new Set(String(attrs.get('class') || '').split(/\s+/).filter(Boolean));
+        const dataset = {};
+        for (const [k, v] of attrs) {
+            if (k.startsWith('data-')) dataset[toCamel(k.slice(5))] = v;
+        }
+        let _html = '';
+        const node = {
+            tagName: String(tag || 'div').toUpperCase(),
+            id: attrs.get('id') || '',
+            type: attrs.get('type') || '',
+            value: attrs.get('value') || '',
+            checked: attrs.has('checked'),
+            disabled: attrs.has('disabled'),
+            hidden: attrs.has('hidden'),
+            open: attrs.has('open'),
+            isConnected: true,
+            parentElement: null,
+            children: [],
+            style: {},
+            dataset,
+            textContent: '',
+            innerHtmlSets: 0,
+            scrubbedCount: 0,
+            classList: {
+                add: (...cs) => cs.forEach(c => { if (c) classes.add(c); }),
+                remove: (...cs) => cs.forEach(c => classes.delete(c)),
+                toggle: (c, force) => {
+                    const next = force === undefined ? !classes.has(c) : Boolean(force);
+                    if (next) classes.add(c);
+                    else classes.delete(c);
+                    return next;
+                },
+                contains: (c) => classes.has(c),
+            },
+            get className() { return [...classes].join(' '); },
+            set className(v) {
+                classes.clear();
+                for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+            },
+            get innerHTML() { return _html; },
+            set innerHTML(v) {
+                node.innerHtmlSets++;
+                _html = String(v ?? '');
+                node.children = [];
+                const stack = [node];
+                const re = /<\/([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(\s[^>]*?)?(\/?)>/gi;
+                let lastIdx = 0;
+                let m;
+                while ((m = re.exec(_html)) !== null) {
+                    const text = _html.slice(lastIdx, m.index);
+                    if (text && stack.length) stack[stack.length - 1].textContent += decodeHtml(text);
+                    lastIdx = re.lastIndex;
+                    if (m[1]) {
+                        const closeTag = m[1].toUpperCase();
+                        for (let i = stack.length - 1; i >= 1; i--) {
+                            if (stack[i].tagName === closeTag) { stack.length = i; break; }
+                        }
+                        continue;
+                    }
+                    const tName = m[2].toLowerCase();
+                    const attrMap = new Map();
+                    const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+                    let am;
+                    while ((am = attrRe.exec(m[3] || '')) !== null) {
+                        attrMap.set(am[1].toLowerCase(), decodeHtml(am[2] ?? am[3] ?? am[4] ?? ''));
+                    }
+                    const child = makeTreeNode(tName, attrMap);
+                    child.parentElement = stack[stack.length - 1];
+                    stack[stack.length - 1].children.push(child);
+                    if (!m[4] && !VOID_TAGS.has(tName)) stack.push(child);
+                }
+                const tail = _html.slice(lastIdx);
+                if (tail && stack.length) stack[stack.length - 1].textContent += decodeHtml(tail);
+            },
+            getAttribute(name) {
+                if (name === 'id') return node.id || null;
+                if (name === 'class') return node.className || null;
+                if (name.startsWith('data-')) {
+                    const k = toCamel(name.slice(5));
+                    return Object.hasOwn(dataset, k) ? String(dataset[k]) : null;
+                }
+                return attrs.has(name) ? attrs.get(name) : null;
+            },
+            setAttribute(name, val) {
+                const s = String(val ?? '');
+                attrs.set(name, s);
+                if (name === 'id') node.id = s;
+                else if (name === 'class') node.className = s;
+                else if (name === 'disabled') node.disabled = true;
+                else if (name === 'hidden') node.hidden = true;
+                else if (name.startsWith('data-')) dataset[toCamel(name.slice(5))] = s;
+            },
+            removeAttribute(name) {
+                attrs.delete(name);
+                if (name === 'disabled') node.disabled = false;
+                else if (name === 'hidden') node.hidden = false;
+                else if (name === 'src') node.scrubbedCount++;
+            },
+            addEventListener(ev, fn) {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(fn);
+            },
+            async emit(ev, extra = {}) {
+                const eventObj = { target: node, currentTarget: node, preventDefault() {}, stopPropagation() {}, ...extra };
+                for (const fn of [...(listeners.get(ev) || [])]) await fn(eventObj);
+            },
+            matches(sel) {
+                const stripped = sel.replace(/\[[^\]]*\]/g, '');
+                const tagM = /^([a-z][a-z0-9-]*)/i.exec(stripped);
+                if (tagM && node.tagName !== tagM[1].toUpperCase()) return false;
+                for (const idM of stripped.matchAll(/#([a-zA-Z0-9_-]+)/g)) if (node.id !== idM[1]) return false;
+                for (const clsM of stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)) if (!classes.has(clsM[1])) return false;
+                for (const attrM of sel.matchAll(/\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g)) {
+                    const attrName = attrM[1].toLowerCase();
+                    const expected = attrM[2] ?? attrM[3] ?? attrM[4];
+                    const actual = node.getAttribute(attrName);
+                    if (actual === null) return false;
+                    if (expected !== undefined && actual !== expected) return false;
+                }
+                return true;
+            },
+            closest(sel) {
+                let cur = node;
+                while (cur) {
+                    if (cur.matches(sel)) return cur;
+                    cur = cur.parentElement;
+                }
+                return null;
+            },
+            querySelectorAll(sel) {
+                const parts = String(sel || '').split(',').map(s => s.trim()).filter(Boolean);
+                const matchesChain = (el, chain) => {
+                    const toks = chain.split(/\s+/);
+                    if (!el.matches(toks.at(-1))) return false;
+                    let cur = el.parentElement;
+                    for (let i = toks.length - 2; i >= 0; i--) {
+                        while (cur && !cur.matches(toks[i])) cur = cur.parentElement;
+                        if (!cur) return false;
+                        cur = cur.parentElement;
+                    }
+                    return true;
+                };
+                const out = [];
+                const visit = (cur) => {
+                    for (const c of cur.children) {
+                        if (parts.some(p => matchesChain(c, p))) out.push(c);
+                        visit(c);
+                    }
+                };
+                visit(node);
+                return out;
+            },
+            querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+        };
+        return node;
+    }
+
+    const hex = (n) => String(n).padStart(32, '0');
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Lanterns',
+        book: 'Chat Book Lanterns',
+        bookStamp: 'bs-1',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character', constant: true,
+                    content: 'Clockmaker.',
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                    depart_pose_portraits: { ref_smiling: { url: 'user/images/Narrator/mira-smile.jpg' } },
+                },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { title: 'Lanterns', playerName: 'Clara', portraits: { player: { url: 'user/images/Narrator/clara.jpg' } } } } },
+            { is_user: false, mes: 'Mira checks the brass lantern.' },
+        ],
+    });
+    const fakePainter = {
+        getCardPortrait: (e) => e?.depart_portrait || null,
+        getCardPosePortraits: (e) => e?.depart_pose_portraits || {},
+        getPlayerPortrait: () => store.getMeta().portraits?.player || null,
+        getStagedPoses: () => ({}),
+        busyPoseKeys: () => [],
+        getExpressionSlots: () => STANDARD_EXPRESSION_PRESETS,
+        portraitRefState: () => ({ offline: false, refsEnabled: true, offReason: '' }),
+        renderPictureCardsSection: () => {},
+    };
+
+    // 1. scene-drawer.js preserves <img> node identity on unchanged render() and resets on close/clearSession
+    const sceneSheet = makeTreeNode('aside');
+    const sceneBody = makeTreeNode('div');
+    const sceneDrawer = createSceneDrawer({
+        sheetEl: sceneSheet,
+        bodyEl: sceneBody,
+        store,
+        painter: fakePainter,
+    });
+    sceneDrawer.open();
+    const sceneImg1 = sceneBody.querySelector('img');
+    assert.ok(sceneImg1, 'scene-drawer must render portrait <img>');
+    assert.equal(sceneBody.innerHtmlSets, 1);
+    sceneDrawer.render();
+    assert.strictEqual(sceneBody.querySelector('img'), sceneImg1, 'unchanged scene-drawer render must keep exact <img> node');
+    assert.equal(sceneBody.innerHtmlSets, 1);
+    sceneDrawer.close();
+    sceneDrawer.open();
+    assert.equal(sceneBody.innerHtmlSets, 2, 'reopening scene-drawer after close must reset lastHtml and redraw');
+    const sceneImg2 = sceneBody.querySelector('img');
+    sceneDrawer.clearSession();
+    assert.equal(sceneImg2.scrubbedCount, 1, 'sceneDrawer.clearSession must scrub img.src');
+    assert.equal(sceneBody.innerHTML, '');
+
+    // 2. tools.js preserves <img> node identity on unchanged render() for Cards & Plot tabs, resets on close/clearSession
+    const toolsSheet = makeTreeNode('aside');
+    const toolsTabs = makeTreeNode('div');
+    const toolsBody = makeTreeNode('div');
+    const tools = createTools({
+        sheetEl: toolsSheet,
+        tabsEl: toolsTabs,
+        bodyEl: toolsBody,
+        store,
+        api: {},
+        toast: () => {},
+        openModal: () => {},
+        voices: null,
+        painter: fakePainter,
+        continuity: { getSuggestedCards: () => [] },
+        onSaveMeta: async () => ({}),
+        onSaveBook: async () => ({}),
+        onSaveSettings: async () => {},
+        onRefreshModels: async () => {},
+        onSwitchModel: async () => {},
+    });
+    tools.open('cards');
+    const cardImg1 = toolsBody.querySelector('img');
+    assert.ok(cardImg1, 'tools Cards tab must render portrait <img>');
+    const setsAfterCardsOpen = toolsBody.innerHtmlSets;
+    store.state.generating.active = true;
+    tools.render({ preserveActiveForm: true });
+    store.state.generating.active = false;
+    tools.render();
+    assert.strictEqual(toolsBody.querySelector('img'), cardImg1, 'unchanged tools Cards render must keep exact <img> node');
+    assert.equal(toolsBody.innerHtmlSets, setsAfterCardsOpen);
+    // Changing card portrait forces redraw cleanly
+    store.state.session.bookData.entries[0].depart_portrait = { url: 'user/images/Narrator/mira-v2.jpg' };
+    tools.render({ preserveActiveForm: true });
+    assert.equal(toolsBody.innerHtmlSets, setsAfterCardsOpen + 1, 'mutated portrait URL must redraw tools Cards tab');
+    assert.equal(toolsBody.querySelector('img').getAttribute('src'), '/user/images/Narrator/mira-v2.jpg');
+    // Plot tab preserves player portrait <img> across unchanged renders
+    tools.open('plot');
+    const plotImg1 = toolsBody.querySelector('#playerPortraitImg');
+    assert.ok(plotImg1);
+    const setsAfterPlotOpen = toolsBody.innerHtmlSets;
+    tools.render({ preserveActiveForm: true });
+    assert.strictEqual(toolsBody.querySelector('#playerPortraitImg'), plotImg1, 'unchanged tools Plot render must keep exact player portrait <img>');
+    assert.equal(toolsBody.innerHtmlSets, setsAfterPlotOpen);
+    tools.close();
+    tools.open('plot');
+    assert.equal(toolsBody.innerHtmlSets, setsAfterPlotOpen + 1, 'reopening tools after close must redraw');
+    const plotImg2 = toolsBody.querySelector('#playerPortraitImg');
+    tools.clearSession();
+    assert.equal(plotImg2.scrubbedCount, 1, 'tools.clearSession must scrub img.src');
+
+    // 3. portrait-studio.js: expression-tile selection updates in place without scrubbing/re-creating <img>, while discard still scrubs
+    const exprRoot = makeTreeNode('div');
+    const stagedMap = {
+        ref_angry: { url: `api/relay/paint/staged/${hex(11)}.jpg` },
+        ref_terrified: { failed: true, message: 'Out of memory' },
+    };
+    const exprCard = store.state.session.bookData.entries[0];
+    const exprModel = expressionSheetModel({
+        slots: STANDARD_EXPRESSION_PRESETS,
+        posePortraits: exprCard.depart_pose_portraits,
+        staged: stagedMap,
+    });
+    exprRoot.innerHTML = String(renderExpressionBox({ card: exprCard, slots: STANDARD_EXPRESSION_PRESETS, model: exprModel, open: true }));
+    const exprState = { cardExprOpen: true, cardExprSel: 'ref_smiling' };
+    const discardedExpr = [];
+    mountExpressionBox(exprRoot, {
+        store,
+        painter: {
+            getCardPosePortraits: () => exprCard.depart_pose_portraits,
+            getStagedPoses: () => stagedMap,
+            busyPoseKeys: () => [],
+            discardStagedPoses: (_b, _u, keys) => discardedExpr.push(...keys),
+            keepStagedPoses: async () => {},
+            paintMissingExpressions: async () => {},
+            removeCardPortrait: async () => {},
+            uploadCardPortrait: async () => {},
+        },
+        toast: () => {},
+        openModal: () => {},
+        state: exprState,
+        card: exprCard,
+        cardUid: 0,
+        bookName: '',
+        slots: STANDARD_EXPRESSION_PRESETS,
+        isTry: false,
+        readOnly: false,
+        blockedReason: '',
+        rerender: () => {},
+        openLightbox: () => {},
+    });
+    const exprSheet = exprRoot.querySelector('[data-expr-sheet]');
+    const exprImgsBefore = exprSheet.querySelectorAll('img');
+    assert.equal(exprImgsBefore.length, 2, 'smiling + staged angry tiles should render 2 <img> elements');
+    const sheetSetsBefore = exprSheet.innerHtmlSets;
+    const angryBtn = exprSheet.querySelector('[data-expr-tile="ref_angry"]');
+    await exprSheet.emit('click', { target: angryBtn });
+    assert.equal(exprState.cardExprSel, 'ref_angry');
+    assert.equal(exprSheet.innerHtmlSets, sheetSetsBefore, 'expression tile click must NOT overwrite sheet innerHTML');
+    const exprImgsAfter = exprSheet.querySelectorAll('img');
+    assert.equal(exprImgsAfter.length, 2);
+    assert.strictEqual(exprImgsAfter[0], exprImgsBefore[0], 'expression tile <img>[0] must keep exact node identity');
+    assert.strictEqual(exprImgsAfter[1], exprImgsBefore[1], 'expression tile <img>[1] must keep exact node identity');
+    assert.equal(exprImgsBefore.every(i => i.scrubbedCount === 0), true, 'selection click must NOT scrub tile <img> src');
+    assert.equal(angryBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(angryBtn.querySelector('.dep-contact-tile').classList.contains('is-selected'), true);
+    assert.equal(exprSheet.querySelector('[data-expr-tile="ref_smiling"]').getAttribute('aria-pressed'), 'false');
+    assert.equal(exprSheet.querySelector('[data-expr-tile="ref_smiling"]').querySelector('.dep-contact-tile').classList.contains('is-selected'), false);
+    assert.equal(exprSheet.querySelector('[data-expr-divider]').textContent, 'Angry');
+    assert.ok(exprSheet.querySelector('[data-expr-act="keep"]'), 'actions must update to Keep/Discard for staged tile');
+
+    // Selecting failed tile reveals error text in place without touching <img> nodes
+    const failedBtn = exprSheet.querySelector('[data-expr-tile="ref_terrified"]');
+    await exprSheet.emit('click', { target: failedBtn });
+    assert.equal(exprSheet.querySelector('[data-expr-err]').hidden, false);
+    assert.equal(exprSheet.querySelector('[data-expr-err]').textContent, 'Out of memory');
+    assert.strictEqual(exprSheet.querySelectorAll('img')[0], exprImgsBefore[0]);
+
+    // Discarding staged tile MUST scrub <img> src
+    await exprSheet.emit('click', { target: angryBtn });
+    const discardExprBtn = exprSheet.querySelector('[data-expr-act="discard"]');
+    await exprSheet.emit('click', { target: discardExprBtn });
+    assert.deepEqual(discardedExpr, ['ref_angry']);
+    assert.equal(exprImgsBefore.every(i => i.scrubbedCount >= 1), true, 'discard on expression sheet must scrub all tile <img> src');
+
+    // 4. portrait-studio.js modal: A/B/C radio clicks update in place without rebuilding strip <img>, while Discard/Close/SessionClear still scrub
+    const modalDiscarded = [];
+    let sessionClearCb = null;
+    const modalPainter = {
+        ...fakePainter,
+        onSessionClear: (fn) => { sessionClearCb = fn; return () => { sessionClearCb = null; }; },
+        discardStaged: (urls) => modalDiscarded.push(...urls),
+        paintPortraitVariants: async () => ({
+            results: [
+                { url: `api/relay/paint/staged/${hex(21)}.jpg`, prompt: 'p', seed: 1 },
+                { url: `api/relay/paint/staged/${hex(22)}.jpg`, prompt: 'p', seed: 2 },
+                { url: `api/relay/paint/staged/${hex(23)}.jpg`, prompt: 'p', seed: 3 },
+            ],
+        }),
+    };
+    let activeButtons = [];
+    let closedModal = false;
+    const modalBody = makeTreeNode('div');
+    const modalFooter = makeTreeNode('div');
+    let modalCfg = null;
+    openPortraitStudio({
+        openModal: (cfg) => {
+            modalCfg = cfg;
+            const api = {
+                footerEl: modalFooter,
+                setTitle() {},
+                setButtons(btns) { activeButtons = btns; },
+                close() { closedModal = true; cfg.onClose?.(); },
+            };
+            cfg.onMount(modalBody, api);
+            return true;
+        },
+        painter: modalPainter,
+        store,
+        toast: () => {},
+        card: exprCard,
+        cardUid: 0,
+        bookName: '',
+        mode: 'tweak',
+    });
+    // Compose step: clicking "3 to compare" updates chip in place without recreating compose hero <img>
+    const composeHeroBefore = modalBody.querySelector('.dep-cand-hero');
+    const composeSetsBefore = modalBody.innerHtmlSets;
+    const count3Btn = modalBody.querySelector('[data-ps-count="3"]');
+    await modalBody.emit('click', { target: count3Btn });
+    assert.equal(modalBody.innerHtmlSets, composeSetsBefore, 'compose count radio click must not rewrite modal innerHTML');
+    assert.strictEqual(modalBody.querySelector('.dep-cand-hero'), composeHeroBefore);
+    assert.equal(count3Btn.getAttribute('aria-checked'), 'true');
+
+    // Enter pick step with 3 candidates (A, B, C + Original)
+    modalBody.querySelector('#psRequest').value = 'warmer grin';
+    await modalBody.emit('input', { target: modalBody.querySelector('#psRequest') });
+    await activeButtons.find(b => b.primary).onClick();
+    await new Promise(r => setTimeout(r, 15));
+
+    const heroBefore = modalBody.querySelector('.dep-cand-hero');
+    const stripImgsBefore = modalBody.querySelector('.dep-cand-strip').querySelectorAll('img');
+    assert.equal(stripImgsBefore.length, 4, '3 candidates + Original must render 4 strip thumbnails');
+    const pickSetsBefore = modalBody.innerHtmlSets;
+
+    // Click candidate B (index 1) -> in-place update, ZERO innerHTML rebuild, ZERO scrub
+    const pickB = modalBody.querySelector('[data-ps-pick="1"]');
+    await modalBody.emit('click', { target: pickB });
+    assert.equal(modalBody.innerHtmlSets, pickSetsBefore, 'candidate radio click must NOT overwrite modal innerHTML');
+    const stripImgsAfter = modalBody.querySelector('.dep-cand-strip').querySelectorAll('img');
+    for (let i = 0; i < 4; i++) {
+        assert.strictEqual(stripImgsAfter[i], stripImgsBefore[i], `strip <img>[${i}] must preserve exact node identity`);
+        assert.equal(stripImgsBefore[i].scrubbedCount, 0, `strip <img>[${i}] must NOT be scrubbed on selection click`);
+    }
+    assert.strictEqual(modalBody.querySelector('.dep-cand-hero'), heroBefore, 'hero <img> must keep node identity');
+    assert.equal(heroBefore.getAttribute('src'), `/api/relay/paint/staged/${hex(22)}.jpg`);
+    assert.equal(pickB.getAttribute('aria-checked'), 'true');
+    assert.equal(pickB.querySelector('.dep-contact-tile').classList.contains('is-selected'), true);
+    assert.equal(modalBody.querySelector('[data-ps-pick="0"]').getAttribute('aria-checked'), 'false');
+    assert.equal(activeButtons.find(b => b.primary)?.label, 'Keep B');
+
+    // Discard all MUST scrub all <img> nodes (hero + 4 strip thumbnails) and discard all 3 staged URLs
+    activeButtons.find(b => b.label === 'Discard all').onClick();
+    assert.equal(closedModal, true);
+    assert.equal(heroBefore.scrubbedCount >= 1, true, 'Discard all must scrub hero <img> src');
+    assert.equal(stripImgsBefore.every(i => i.scrubbedCount >= 1), true, 'Discard all must scrub all strip <img> src');
+    assert.equal(modalDiscarded.length, 3);
+    assert.ok(modalCfg && sessionClearCb === null, 'onClose must unhook painter.onSessionClear');
+});
+
     // Verify Guided + Tweak test ends cleanly (External Importers add-on UI tested in tests/importers_addon_test.mjs)

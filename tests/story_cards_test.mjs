@@ -180,7 +180,8 @@ test('story-cards: Depart stateless 10-turn matchEarlier, 8-card overflow skip, 
         countTokens,
     });
     assert.match(res.worldInfoBefore, /Small sprite with bright eyes\./);
-    assert.match(res.worldInfoBefore, /hearthstone/);
+    assert.doesNotMatch(res.worldInfoBefore, /hearthstone/, 'dynamic depart_context notes must stay out of stable Turn-0 worldInfoBefore');
+    assert.match(res.cardContinuityNotes, /hearthstone/, 'matched depart_context note must route to dynamic cardContinuityNotes');
     assert.match(res.worldInfoBefore, /Tiny brass lantern\./);
     assert.doesNotMatch(res.worldInfoBefore, /Huge lore/);
     assert.equal(res.stats.sticky, 1);
@@ -585,4 +586,51 @@ test('story_eval: all 6 scoring rubrics distinguish pass vs fail outputs, compar
     assert.equal(mockReport.counts.fail, 0);
     assert.equal(mockReport.counts.pass, 6);
     assert.ok(mockReport.compositeScore >= 95, `Expected high mock composite score, got ${mockReport.compositeScore}`);
+});
+
+test('Tier 2 zero-debt tuning: card continuity notes route to dynamic depart_bank without mutating Turn-0 cards', async () => {
+    const { buildStoryRequest } = await import('../shared/prompt-builder.mjs');
+    const countTokens = (text) => Math.ceil(String(text || '').length / 4);
+    const maraEntry = {
+        uid: 42,
+        comment: 'Mara',
+        depart_type: 'character',
+        key: ['Mara'],
+        content: 'Mara is the harbor archivist who keeps the tidal logs.',
+        depart_context: 'Hid the sunken compass key inside the barometer case.\nUnrelated note about winter wheat.',
+    };
+    const book = { entries: { 42: maraEntry } };
+    const chat = [
+        { is_user: false, mes: 'Mara sets the brass lantern on the oak desk.' },
+        { is_user: true, mes: '> You ask Mara about the sunken compass key.' },
+    ];
+    const built = await buildStoryRequest({
+        chat,
+        chatMetadata: {
+            book: 'HarborBook',
+            depart: { title: 'HarborTest' },
+        },
+        character: { name: 'Depart Narrator' },
+        user: 'Alex',
+        modelName: 'glistening-gem-31b-v2.2.gguf',
+        books: { chatBook: 'HarborBook', loadBook: () => book },
+        settings: { steadyWindow: true, memoryEnabled: true, skipThinking: true },
+        countTokens,
+    });
+    const stablePrefix = built.prompt.slice(0, built.stablePrefixEnd);
+    const dynamicTail = built.prompt.slice(built.stablePrefixEnd);
+    assert.equal(
+        stablePrefix.includes('Continuity for Mara'),
+        false,
+        'dynamic card continuity notes must not mutate Turn-0 stable prefix',
+    );
+    assert.ok(
+        dynamicTail.includes('Continuity for Mara') && dynamicTail.includes('sunken compass key inside the barometer case'),
+        'matched card continuity note must still appear in dynamic depart_bank tail',
+    );
+    assert.equal(
+        maraEntry.content,
+        'Mara is the harbor archivist who keeps the tidal logs.',
+        'source card entry content must remain unmodified',
+    );
 });

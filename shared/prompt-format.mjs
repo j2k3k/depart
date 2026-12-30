@@ -13,7 +13,7 @@ import { sceneForTurn, sceneGuidance } from './lib/gameplay.js';
 import { substituteMacros } from './story-cards.mjs';
 import {
     BANK_HEADING, FRESH_WORDING, LENGTHS, DEFAULT_RULES, LENGTH_WORDS,
-    STYLE_GUARD, QUICK_EXCHANGE, BRIEF_REPLY, BRIEF_WEIGHT, EXCHANGE_VIBES, SAY_TONES, ROLE,
+    STYLE_GUARD, QUICK_EXCHANGE, BRIEF_REPLY, BRIEF_WEIGHT, EXCHANGE_VIBES, SAY_TONES, ROLE, STORY_BUFFER,
 } from './prompt-presets.mjs';
 
 const STORY_SECTIONS = [
@@ -224,6 +224,7 @@ export function buildDepartPromptBlocks({
     const essentialsText = String(meta.essentials || '').trim();
     const essentials = essentialsText ? `[Plot Essentials]\n${essentialsText}` : '';
 
+    let rawSummary = '';
     let summary = '';
     let bank = '';
     let recalledIds = [];
@@ -234,7 +235,7 @@ export function buildDepartPromptBlocks({
             factEdits: Array.isArray(meta.factEdits) ? meta.factEdits : [],
             storySummary: typeof meta.storySummary === 'string' ? meta.storySummary : '',
         };
-        const rawSummary = (steadyPin !== null && typeof memState.promptSummary === 'string')
+        rawSummary = (steadyPin !== null && typeof memState.promptSummary === 'string')
             ? memState.promptSummary.trim()
             : summaryAt(memState, windowStart);
         const { ids, body } = continuityBank(
@@ -252,7 +253,7 @@ export function buildDepartPromptBlocks({
         if (body) bank = `${BANK_HEADING}\n${body}`;
     }
 
-    return { turn, rules, finalInstruction, essentials, summary, bank, recalledIds, overused };
+    return { turn, rules, finalInstruction, essentials, rawSummary, summary, bank, recalledIds, overused };
 }
 
 export function resolveSteadyWindow({
@@ -262,6 +263,9 @@ export function resolveSteadyWindow({
     windowStats = null,
     contextBudget = 20480,
     baseBudget = contextBudget,
+    effectiveNCtx = 0,
+    maxTokens = 0,
+    tokenPadding = 64,
     steadyWindow = true,
     memoryEnabled = true,
     memorizedThrough = -1,
@@ -303,7 +307,10 @@ export function resolveSteadyWindow({
             updatedPin = next;
             updatedPromptSummary = summaryAt(meta, next);
         } else if (next > start) {
-            pin = null;
+            const lagCap = effectiveNCtx > 0
+                ? Math.min(contextBudget + STORY_BUFFER, effectiveNCtx - maxTokens - tokenPadding)
+                : contextBudget;
+            if (projected > lagCap) pin = null;
         }
     }
     return { pin, updatedPin, updatedPromptSummary };

@@ -371,9 +371,15 @@ function buildAnthropicPayload(body, { model }) {
         if (cacheMsgIdx >= 0) cacheMsgIdx += 1;
     }
 
+    const sys = hoistedSysParts.join('\n\n').trim();
+    let stablePrefixChars = sys.length;
+    for (let i = 0; i <= cacheMsgIdx && i < merged.length; i++) {
+        stablePrefixChars += merged[i].content.length;
+    }
+
     // Attach up to 2 prompt-caching breakpoints: leading system + last pure-stable message.
     const formattedMessages = merged.map((m, idx) => {
-        if (idx === cacheMsgIdx && m.content.length >= 256) {
+        if (idx === cacheMsgIdx && stablePrefixChars >= 2048) {
             return {
                 role: m.role,
                 content: [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }],
@@ -390,7 +396,6 @@ function buildAnthropicPayload(body, { model }) {
         stream: Boolean(body.stream),
     };
 
-    const sys = hoistedSysParts.join('\n\n').trim();
     if (sys) {
         payload.system = [
             {

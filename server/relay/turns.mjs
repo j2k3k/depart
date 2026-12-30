@@ -280,7 +280,10 @@ export function createTurnRelay({
     }
 
     function admitPrediction(key) {
-        if (!prediction || prediction.key !== key || prediction.upstreamStarted || !canPredict()) return false;
+        if (!prediction || prediction.key !== key || prediction.upstreamStarted
+            || !canPredict({ user: prediction.user, avatar: prediction.avatar, chat: prediction.chat, tryId: prediction.tryId || undefined })) {
+            return false;
+        }
         prediction.upstreamStarted = true;
         return true;
     }
@@ -404,7 +407,7 @@ export function createTurnRelay({
                 audio: req.optedIn ? {
                     mode: req.mode, id: req.predicting ? null : req.id,
                     user: req.user, avatar: req.avatar, chat: req.chat,
-                    tryId: req.held?.id || '', abort: new AbortController(),
+                    tryId: req.held?.id || '', isRemote: Boolean(req.route?.isRemote), abort: new AbortController(),
                 } : null,
                 user: req.user, avatar: req.avatar, chat: req.chat, scope: req.scope, hash: req.hash,
                 privateTry: !!req.held, type: req.type, chatLength: req.chatLength, device: req.device,
@@ -423,7 +426,8 @@ export function createTurnRelay({
                 || prior.scope !== req.scope || prior.device !== req.device || prior.privateTry !== !!req.held
                 || prior.state !== 'done' || !prior.delivered || prior.offered
                 || now - prior.endedAt > PREDICTION_MS || !req.body.prompt
-                || startGates.size > 0 || prediction || cancelling || !canPredict()
+                || startGates.size > 0 || prediction || cancelling
+                || !canPredict({ user: req.user, avatar: req.avatar, chat: req.chat, tryId: req.held?.id || undefined })
                 || [...jobs.values()].some(j => isLiveJobState(j.state) || (j.scope === req.scope && j.createdAt > prior.createdAt))) {
                 return sendStatus(response, 409);
             }

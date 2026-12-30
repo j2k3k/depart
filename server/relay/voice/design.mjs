@@ -332,7 +332,7 @@ export function synthesisRequest(data, archetypeSpec = null, anchors = defaultAn
         ...(Number.isInteger(maxTokens) && maxTokens >= 60 && maxTokens <= 520 ? { max_tokens: maxTokens } : {}),
         ...(mode ? { mode } : {}),
         ...(Number.isFinite(vtlShift) && Math.abs(vtlShift - 1.0) >= 0.005 ? { vtl_shift: vtlShift } : {}),
-        ...(anchorProfile ? {
+        ...(anchorProfile && mode !== 'design_only' ? {
             anchorProfile,
             anchorTranscript,
             anchorBlend,

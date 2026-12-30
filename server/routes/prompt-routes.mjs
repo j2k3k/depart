@@ -272,8 +272,8 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             const samplers = b.samplers ?? (SAMPLER_PRESETS[settings.style] || SAMPLER_PRESETS.balanced).values;
             const extraHistory = b.extraHistory !== undefined
                 ? (isRemoteRoute ? Math.min(Number(b.extraHistory) || 0, Math.max(0, effectiveNCtx - maxContext)) : b.extraHistory)
-                : ((effectiveCapabilities?.storyBuffer && (settings.windowPreset || 'standard') === 'standard'
-                    && settings.storyBuffer !== false && effectiveNCtx >= maxContext + STORY_BUFFER)
+                : ((effectiveCapabilities?.storyBuffer && settings.storyBuffer !== false
+                    && effectiveNCtx >= maxContext + STORY_BUFFER)
                     ? STORY_BUFFER : 0);
             const bannedStrings = b.bannedStrings !== undefined
                 ? b.bannedStrings
@@ -327,6 +327,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 generationType: b.generationType || 'normal',
                 maxContext,
                 maxTokens,
+                nCtx: effectiveNCtx,
                 extraHistory,
                 coldStory: !!b.coldStory,
                 wiSettings: b.wiSettings || {},
@@ -371,7 +372,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 baseBudget: Math.max(1, maxContext - maxTokens),
                 charsPerToken: Math.max(2, Math.min(6, charsInWin / Math.max(1, fitted))),
                 lastIndex: chatList.length - 1,
-                summary: built.steady?.updatedPromptSummary ?? metaDepart.promptSummary ?? metaDepart.storySummary ?? '',
+                summary: built.blocks.rawSummary || '',
             } : null;
 
             let responseParams = built.params;
@@ -565,7 +566,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 totalSlots: liveModelInfo.totalSlots,
                 tryContext,
             });
-            if (!pre?.params) return jumpResult ? res.json(jumpResult) : res.status(204).end();
+            if (!pre?.params) return res.status(204).end();
 
             const engine = relay?.engine;
             if (!engine?.complete) return res.status(503).end();
@@ -666,6 +667,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                     rawBody: raw.params,
                     grammar,
                     modelName,
+                    priority: b.priority === 'fg' ? 'fg' : 'bg',
                     ctx: { user, role, avatar, chat: file, tryId },
                     telemetryKind: 'helper',
                     signal: controller.signal,

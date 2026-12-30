@@ -69,6 +69,14 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
         return holdReleaseWaiters.size > 0;
     }
 
+    function hasOtherTenantWaiter(user) {
+        const clean = String(user || '');
+        for (const w of llmWaiters) {
+            if (!w.settled && w.user && w.user !== clean) return true;
+        }
+        return false;
+    }
+
     function notifyActiveIdle() {
         if (door.active > 0) return;
         for (const fn of [...activeIdleWaiters]) {
@@ -402,6 +410,7 @@ function createGpuScheduler({ timing: T, isClosing, isBlocked = () => false, isE
         hasSlotHolder: () => !!llmSlotHolder,
         hasForegroundWaiters,
         hasAnyWaiters,
+        hasOtherTenantWaiter,
         waitingCount: () => {
             pruneSettled();
             return llmWaiters.length;
@@ -530,15 +539,29 @@ export function createEngine(o) {
         try {
             await prepareExclusiveRun(activeTask, { isCancelled: activeTask.isCancelled });
 
-            activeTask.onPhase?.('freeing-memory');
-            await llm.reload('unload_model');
-            unloaded = true;
-            await llm.waitModel(false, T.unload);
+            const coResideNeedGB = (!activeTask.forceUnload && Number(activeTask.coResideNeedGB) > 0)
+                ? Number(activeTask.coResideNeedGB)
+                : 0;
+            const availGB = coResideNeedGB > 0 ? await llm.memory() : null;
+            const canCoReside = coResideNeedGB > 0
+                && availGB !== null
+                && Number.isFinite(availGB)
+                && availGB >= Math.max(coResideNeedGB + 4, activeTask.minFreeGB ?? minFreeGB);
+            const fastSettle = Math.min(T.settle ?? 150, 150);
+            if (!canCoReside) {
+                activeTask.onPhase?.('freeing-memory');
+                front.markCold();
+                await llm.reload('unload_model');
+                unloaded = true;
+                await llm.waitModel(false, T.unload, { settleMs: fastSettle });
+            }
 
             while (activeTask) {
                 lastTaskUser = activeTask.user || lastTaskUser;
                 try {
-                    await llm.waitForFreeMemory(activeTask.minFreeGB ?? minFreeGB, activeTask.memWaitMs ?? 20000, 500);
+                    if (unloaded) {
+                        await llm.waitForFreeMemory(activeTask.minFreeGB ?? minFreeGB, activeTask.memWaitMs ?? 20000, 500);
+                    }
                     if (activeTask.isCancelled?.()) throw new Error('Cancelled');
                     await activeTask.work();
                 } catch (error) {
@@ -548,10 +571,10 @@ export function createEngine(o) {
                 // Yield exclusive batching when a foreground LLM turn is waiting so other accounts aren't starved.
                 if (scheduler.hasForegroundWaiters()) {
                     yieldedToForeground = true;
-                } else if (dequeueNextPaint()) {
+                } else if (unloaded && dequeueNextPaint()) {
                     continue;
                 }
-                if (!yieldedToForeground && !isClosing() && queue.length && queue[0]._swap) {
+                if (unloaded && !yieldedToForeground && !isClosing() && queue.length && queue[0]._swap) {
                     handoffUnloadedToSwap = true;
                     break;
                 }
@@ -627,9 +650,10 @@ export function createEngine(o) {
             const name = await llm.modelName();
             if (name !== null && llm.isLoaded(name)) {
                 task.onPhase?.('unloading');
+                front.markCold();
                 await llm.reload('unload_model');
                 unloaded = true;
-                await llm.waitModel(false, T.unload);
+                await llm.waitModel(false, T.unload, { settleMs: Math.min(T.settle ?? 150, 150) });
             }
 
             await llm.waitForFreeMemory(
@@ -702,6 +726,8 @@ export function createEngine(o) {
         get isWarmExclusive() { return Boolean(warmStandby); },
         releaseWarmExclusive() { return wakeWarmStandby({ release: true }); },
         hasForegroundWaiters: scheduler.hasForegroundWaiters,
+        hasOtherTenantWaiter: scheduler.hasOtherTenantWaiter,
+        isStoryWarm: front.isStoryWarm,
         get supportsGrammar() { return front.getSupportsGrammar(); },
         setSupportsGrammar: front.setSupportsGrammar,
         recordKvTelemetry: telemetry.record,

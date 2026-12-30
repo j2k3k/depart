@@ -18,6 +18,8 @@ export const ENGINE_LANES = Object.freeze({
     RECOVERY: 'RECOVERY',
 });
 
+const STORY_WARM_TTL_MS = 3_600_000;
+
 const sameContext = (a, b) => a && b && a.user === b.user && a.avatar === b.avatar
     && a.chat === b.chat && a.tryId === b.tryId;
 
@@ -91,12 +93,14 @@ export function createFrontDoor({
         trackAsFlight = false,
         telemetryMeta = null,
         isTry = false,
+        stream = null,
     } = {}) {
         let recordedEntry = null;
         let latestUsage = null;
         const resultPromise = llm.streamPost(pathname, bodyBuffer, {
             signal,
             isTry,
+            stream,
             onUsage(usageNums) {
                 latestUsage = usageNums;
                 if (recordedEntry) telemetry.augmentUsage(recordedEntry, usageNums);
@@ -161,22 +165,26 @@ export function createFrontDoor({
     async function writeMemory(bodyBuffer, work, { signal = null, guard = null, valid = () => true, telemetryMeta = null, reqGenkey = '' } = {}) {
         const isTry = !!(guard || work?.privateTry);
         const startedAt = Date.now();
-        const current = () => !isClosing() && !work.forgotten && lastWork === work && !signal?.aborted && valid();
+        const canGenerate = () => !isClosing() && !work.forgotten && lastWork === work && !signal?.aborted && valid();
+        const canRestore = () => !isClosing() && !work.forgotten && lastWork === work && valid()
+            && !scheduler.hasOtherTenantWaiter(work.user);
         const borrowOpts = {
             resolveCapabilities: modelProfiles ? (args) => modelProfiles.resolveCapabilities(args) : undefined,
             profilePath: o.modelProfilesPath || '',
             ...(o.kvBorrow !== undefined ? { kvBorrow: o.kvBorrow } : {}),
+            canRestore,
         };
-        const finish = await kvCache.borrow(kcppRpc, llm.memory, current, guard, borrowOpts);
+        const finish = await kvCache.borrow(kcppRpc, llm.memory, canGenerate, guard, borrowOpts);
         if (!finish) {
             if (guard?.reserved && !await guard.release()) {
                 void retirePrivate();
                 return makeSimpleResponse(503, '');
             }
-            if (current()) {
+            if (canGenerate()) {
                 const res = await forwardUpstream('/v1/completions', bodyBuffer, {
                     signal,
                     isTry,
+                    stream: false,
                     telemetryMeta: telemetryMeta ? { ...telemetryMeta, kvBorrow: 'skip' } : null,
                 });
                 const text = await res.text().catch(() => '');
@@ -199,7 +207,7 @@ export function createFrontDoor({
         };
         signal?.addEventListener('abort', onSignalAbort, { once: true });
         try {
-            if (!current()) return makeSimpleResponse(409, '');
+            if (!canGenerate()) return makeSimpleResponse(409, '');
             dispatched = true;
             reply = await llm.requestJson('/v1/completions', {
                 method: 'POST',
@@ -212,6 +220,10 @@ export function createFrontDoor({
         } finally {
             signal?.removeEventListener('abort', onSignalAbort);
             restored = await finish(reply?.ok && Array.isArray(data?.choices));
+            if (restored && canRestore()) {
+                work.warm = true;
+                work.storyWarm = true;
+            }
             if (dispatched && telemetryMeta && !isTry) {
                 telemetry.record({
                     ...telemetryMeta,
@@ -223,12 +235,13 @@ export function createFrontDoor({
                 }, { isTry });
             }
         }
-        if (signal?.aborted) return makeSimpleResponse(499, 'Aborted');
-        if (guard && (!current() || !await guard.release() || !current())) {
+        if (signal?.aborted) {
+            return makeSimpleResponse(499, 'Aborted');
+        }
+        if (guard && (!canGenerate() || !await guard.release() || !canGenerate())) {
             void retirePrivate();
             return makeSimpleResponse(409, '');
         }
-        if (restored) work.warm = true;
         const payload = data && typeof data === 'object'
             ? { ...data, depart_restored: restored }
             : { error: 'Upstream error', depart_restored: restored };
@@ -266,18 +279,18 @@ export function createFrontDoor({
         const guard = context.guard;
         if (!guard) return makeSimpleResponse(409, '');
         const tryStillOpen = () => !isClosing() && o.tryActive?.(user, avatar, chat, tryId);
-        const current = () => !context.revoked && guard.alive && !signal?.aborted && tryStillOpen();
-        if (!current()) {
+        const tryValid = () => !context.revoked && guard.alive && tryStillOpen();
+        if (!tryValid() || signal?.aborted) {
             if (!context.revoked && privateContext === context && !tryStillOpen()) void retirePrivate();
             return makeSimpleResponse(409, '');
         }
         const bodyBuffer = Buffer.from(JSON.stringify({ ...work.body, genkey: guard.key }));
         if (!eligible) {
-            return forwardUpstream('/v1/completions', bodyBuffer, { signal, onFinish, trackAsFlight: true, isTry: true });
+            return forwardUpstream('/v1/completions', bodyBuffer, { signal, onFinish, trackAsFlight: true, isTry: true, stream: Boolean(work.body.stream) });
         }
         return runTrackedMemoryFlight(async () => {
             try {
-                return await writeMemory(bodyBuffer, active, { signal, guard, valid: current });
+                return await writeMemory(bodyBuffer, active, { signal, guard, valid: tryValid });
             } finally {
                 bodyBuffer.fill(0);
                 if (guard.reserved && !await guard.release()) void retirePrivate();
@@ -295,11 +308,12 @@ export function createFrontDoor({
     }
 
     async function reread() {
-        if (!lastStoryPrompt) return;
+        const snap = lastStoryPrompt;
+        if (!snap) return;
         if (rereadCtrl) cancelReread();
         const ctrl = new AbortController();
         rereadCtrl = ctrl;
-        const body = { ...lastStoryPrompt.body, stream: false, max_tokens: 1, max_length: 1, ...(llm.capabilities.supportsGenkeyAbort ? { genkey: rereadGenkey } : {}) };
+        const body = { ...snap.body, stream: false, max_tokens: 1, max_length: 1, ...(llm.capabilities.supportsGenkeyAbort ? { genkey: rereadGenkey } : {}) };
         const s = Date.now();
         let status = 0;
         let ttftMs = null;
@@ -315,8 +329,14 @@ export function createFrontDoor({
             status = resp.status;
             ttftMs = Math.max(0, Date.now() - s);
             usageNums = extractUsageNumbers(resp.json);
-            if (!ctrl.signal.aborted && resp.ok) log(`Story read back in after painting (${((Date.now() - s) / 1000).toFixed(0)} s)`);
-            else if (!ctrl.signal.aborted && !resp.ok) log(`Post-paint KV warm-up skipped (HTTP ${resp.status})`);
+            if (!ctrl.signal.aborted && resp.ok) {
+                if (sameContext(lastWork, snap) && !lastWork.forgotten) {
+                    lastWork.warm = true;
+                    lastWork.storyWarm = true;
+                    lastWork.at = Date.now();
+                }
+                log(`Story read back in after painting (${((Date.now() - s) / 1000).toFixed(0)} s)`);
+            } else if (!ctrl.signal.aborted && !resp.ok) log(`Post-paint KV warm-up skipped (HTTP ${resp.status})`);
         } catch {
             status = ctrl.signal.aborted ? 499 : 502;
         } finally {
@@ -396,18 +416,24 @@ export function createFrontDoor({
         let onFinish = null;
         const storyWarmPrompt = !work.memoryWork && typeof j.prompt === 'string' && j.prompt.length > 2000
             && (j.stream || j.max_tokens === 1 || j.max_new_tokens === 1);
-        if (storyWarmPrompt) {
-            if (j.stream && !work.tryId) lastStoryPrompt = { body: j, ...active };
-            if (isSoleActive && (guarded || (!work.tryId && !held))) {
-                onFinish = (statusCode) => { active.warm = statusCode === 200; };
-            }
+        const isStoryTurn = !work.memoryWork && typeof j.prompt === 'string' && j.prompt.length > 0
+            && (j.stream || j.max_tokens === 1 || j.max_new_tokens === 1);
+        if (storyWarmPrompt && j.stream && !work.tryId) {
+            lastStoryPrompt = { body: j, ...active };
+        }
+        if (isStoryTurn && isSoleActive && (guarded || (!work.tryId && !held))) {
+            onFinish = (statusCode) => {
+                if (statusCode !== 200) return;
+                active.storyWarm = true;
+                if (storyWarmPrompt) active.warm = true;
+            };
         }
         const eligible = llm.capabilities.canBorrowKv && work.memoryWork && !idleKey && isSoleActive && !door.holding && !isClosing()
             && pathname === '/v1/completions' && !j.stream && j.max_tokens > 1 && j.max_tokens <= 2048
             && typeof j.prompt === 'string' && j.prompt.length > 0
             && user && avatar && chat && (guarded || (!work.tryId && !held))
             && previous?.warm && !previous.forgotten && sameContext(previous, active)
-            && Date.now() - previous.at < 300000;
+            && Date.now() - previous.at < STORY_WARM_TTL_MS;
 
         if (guarded) {
             return privateGeneration(work, active, eligible, { signal, onFinish });
@@ -435,7 +461,7 @@ export function createFrontDoor({
                 reqGenkey: outbound.genkey || reqGenkey || genkey,
             }));
         }
-        return forwardUpstream(pathname, bodyBuffer, { signal, onFinish, telemetryMeta, isTry: isTryRequest });
+        return forwardUpstream(pathname, bodyBuffer, { signal, onFinish, telemetryMeta, isTry: isTryRequest, stream: Boolean(j.stream) });
     }
 
     async function complete({
@@ -525,7 +551,7 @@ export function createFrontDoor({
             return runAdmitted(scheduler.releaseActive, idleKey);
         }
 
-        const isBg = priority === 'bg' || memoryWork || tel?.kind === 'preread' || tel?.kind === 'helper' || tel?.kind === 'voice';
+        const isBg = priority !== 'fg' && (priority === 'bg' || memoryWork || tel?.kind === 'preread' || tel?.kind === 'helper' || tel?.kind === 'voice');
         const tier = isBg ? 'bg' : (isAdmin ? 'admin-fg' : 'member-fg');
         const slot = await scheduler.acquireSlot({ user, tier, signal, onQueued });
         if (slot.status === 'aborted') return makeSimpleResponse(499, 'Aborted');
@@ -648,6 +674,19 @@ export function createFrontDoor({
         telemetry.reset();
     }
 
+    const isStoryWarm = (ctx = null) => !!(
+        lastWork?.storyWarm
+        && !lastWork.forgotten
+        && Date.now() - lastWork.at < STORY_WARM_TTL_MS
+        && (!ctx || sameContext(lastWork, ctx))
+    );
+
+    const markCold = () => {
+        if (!lastWork) return;
+        lastWork.warm = false;
+        lastWork.storyWarm = false;
+    };
+
     return {
         door,
         listen,
@@ -656,6 +695,8 @@ export function createFrontDoor({
         kcppPost,
         perf,
         getLane,
+        isStoryWarm,
+        markCold,
         getSupportsGrammar: () => supportsGrammar,
         setSupportsGrammar: (val) => { supportsGrammar = !!val; },
         retirePrivate,
@@ -675,6 +716,7 @@ export function createFrontDoor({
             holding: door.holding,
             active: door.active,
             listening: door.listening && !recovery,
+            storyWarm: isStoryWarm(),
             waiting: scheduler.waitingCount(),
             ...(recovery && { recovery: { reason: recovery.reason, seconds: Math.max(0, Math.floor((Date.now() - recovery.since) / 1000)) } }),
         }),

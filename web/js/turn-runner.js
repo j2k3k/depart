@@ -353,7 +353,7 @@ export function createTurnRunner({
     }
 
     async function settleActiveHelpers(signal) {
-        const runningHelpers = [...activeHelpers];
+        const runningHelpers = [...activeHelpers].filter(h => !h.remote);
         for (const h of runningHelpers) {
             if (h.ctrl) {
                 try { h.ctrl.abort(); } catch { /* ignore */ }
@@ -552,6 +552,7 @@ export function createTurnRunner({
                         prediction: predictionKey,
                         params: built.params,
                         signal: combinedSignal,
+                        deferAck: true,
                         onJobId: (serverJobId) => {
                             if (store.isCurrent(gen) && store.state.generating.active) bindJob(serverJobId);
                         },
@@ -609,6 +610,7 @@ export function createTurnRunner({
                             api,
                             id: pending.id,
                             signal: combinedSignal,
+                            deferAck: true,
                             onQueued,
                             onToken,
                             onReconnecting,
@@ -684,10 +686,18 @@ export function createTurnRunner({
             });
         }
 
+        const ackTurnNonBlocking = (result) => {
+            const jid = result?.relayJobId || activeJobId;
+            if (jid && result?.bytes > 0) {
+                void Promise.resolve(api.ackTurn?.(jid, result.bytes)).catch(() => {});
+            }
+        };
+
         async function completeTurn(result, owner, echoFilter) {
             let finalText = echoFilter ? echoFilter(result.text, true) : result.text;
             finalText = (trimToLastSentence(finalText) || finalText).trim();
             if (!finalText) {
+                ackTurnNonBlocking(result);
                 rollbackTurnSlot(session, slot, { restoreExtend: true });
                 clearPendingUserTurn();
                 if (!combinedSignal.aborted) toast('The story model returned an empty reply — try again.', 'error');
@@ -705,6 +715,7 @@ export function createTurnRunner({
             const voiceTag = slot.msg?.extra?.depart_voice_turn || '';
             const saved = await persistCurrentStory();
             clearPendingUserTurn();
+            if (saved) ackTurnNonBlocking(result);
             if (saved?.conflicted) {
                 renderer.stopLiveReveal?.();
                 voices?.stop?.();
@@ -841,15 +852,17 @@ export function createTurnRunner({
         await runGeneration({ type: 'normal' });
     }
 
-    async function runFaithfulHelper({ systemPrompt, prompt, responseLength = 220, background = false, signal: callerSignal = null, schema = '' }) {
+    async function runFaithfulHelper({ systemPrompt, prompt, responseLength = 220, background = false, priority = '', signal: callerSignal = null, schema = '' }) {
         const { session } = store.state;
         const helperCtrl = background ? new AbortController() : null;
         const signal = anySignal([session.controller.signal, helperCtrl?.signal, callerSignal]);
-        const entry = { ctrl: helperCtrl, promise: null };
+        const effectivePriority = priority === 'fg' || priority === 'bg' ? priority : (background ? 'bg' : 'fg');
+        const entry = { ctrl: helperCtrl, promise: null, remote: isEffectiveHelperRemote() };
         const job = api.helper({
             systemPrompt,
             prompt,
             responseLength,
+            priority: effectivePriority,
             ...buildModelContextPayload(true),
             ...(schema ? { schema } : {}),
         }, signal).then((res) => {
@@ -892,7 +905,7 @@ export function createTurnRunner({
             applyModelsPayload(data);
             const skipProps = data.backend === 'none'
                 || isEffectiveRouteRemote(data.routing, { purpose: 'story', isTry: false });
-            if (!data.nCtx && !skipProps) {
+            if (!data.nCtx && !skipProps && data.loadedName && data.loadedName !== 'Inactive') {
                 const p = await api.props().catch(() => null);
                 if (p?.default_generation_settings?.n_ctx) store.state.nCtx = p.default_generation_settings.n_ctx;
             }
@@ -948,6 +961,7 @@ export function createTurnRunner({
                 prompt: `${recent}\n\n${ideasPrompt(false)}`,
                 responseLength: 160,
                 background: true,
+                priority: 'fg',
             });
             return parseMoves(text);
         } catch (err) {
@@ -965,6 +979,7 @@ export function createTurnRunner({
                 prompt: req.prompt,
                 responseLength: req.responseLength || 130,
                 background: true,
+                priority: 'fg',
             });
             return readExpansion(text, mode) || draft;
         } catch (err) {

@@ -7011,3 +7011,230 @@ test('B-UI-2: downloadBlob appends <a download> to document.body before click, r
         assert.equal(errEnv.ops.at(-1), 'revokeObjectURL:blob:mock-1');
     }
 });
+
+test('boot dedup, deferred listStories, and composer onDraftActivity speculative /predict cancel', async () => {
+    const { createChromeController } = await import('../web/js/chrome.js');
+    const { createRemoteSyncHandlers } = await import('../web/js/sync.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+    const { createComposer } = await import('../web/js/composer.js');
+    const { createLibrary } = await import('../web/js/library.js');
+
+    // 1. chrome.checkRelayRecovery coalesces concurrent in-flight /api/relay/health calls and re-runs after completion
+    await withMockGlobals({
+        document: {
+            title: '',
+            activeElement: null,
+            documentElement: { style: { setProperty() {} } },
+            getElementById: () => null,
+            addEventListener() {},
+            removeEventListener() {},
+        },
+    }, async () => {
+        let healthCalls = 0;
+        let resolveHealth = null;
+        const chromeStore = createStore({ storage: null });
+        const chrome = createChromeController({
+            els: {
+                app: { dataset: {}, classList: { toggle() {} }, style: { setProperty() {} } },
+                storyTitle: { textContent: '' },
+                btnUndo: { disabled: false },
+                btnRedo: { disabled: false },
+                tryBar: { hidden: true },
+                tryTurns: { textContent: '' },
+                menuParentBtn: { hidden: true },
+                menuDeleteForkBtn: { hidden: true },
+                menuGateBtn: { hidden: true, textContent: '' },
+                moreMenu: { querySelector: () => null },
+                unfinishedTryBanner: { hidden: true },
+                statusBanner: { hidden: true },
+                statusBannerText: { textContent: '' },
+                toolsSheet: { hidden: true },
+                sceneSheet: { hidden: true },
+                librarySheet: { hidden: true },
+            },
+            store: chromeStore,
+            api: {
+                relayHealth: () => {
+                    healthCalls++;
+                    return new Promise((r) => { resolveHealth = r; });
+                },
+            },
+        });
+        const r1 = chrome.checkRelayRecovery();
+        const r2 = chrome.checkRelayRecovery();
+        assert.strictEqual(r1, r2, 'concurrent checkRelayRecovery calls must share the in-flight promise');
+        assert.equal(healthCalls, 1, 'concurrent checkRelayRecovery must issue only 1 relayHealth request');
+        resolveHealth({ ok: true });
+        await Promise.all([r1, r2]);
+        const r3 = chrome.checkRelayRecovery();
+        assert.equal(healthCalls, 2, 'subsequent checkRelayRecovery after completion must fire a fresh request');
+        resolveHealth({ ok: true });
+        await r3;
+    });
+
+    // 2. sync.refreshNameBreakers deduplicates concurrent identical requests & sessionFlow.openStory fires it once (and skips listTries when knownTries passed)
+    const sfStore = createStore({ storage: null });
+    let nbCalls = 0;
+    let resolveNb = null;
+    let listTriesCalls = 0;
+    const sfApi = {
+        loadStory: async () => ({
+            lines: [
+                { chat_metadata: { book: 'Chat Book Harbor', depart: { title: 'Harbor', playerName: 'Alex' } } },
+                { is_user: false, mes: 'Lanterns sway.' },
+            ],
+            stamp: 'st-1',
+        }),
+        loadBook: async () => ({
+            data: { entries: { 0: { uid: 0, comment: 'Mira', depart_type: 'character' } } },
+            stamp: 'b-1',
+        }),
+        listTries: async () => { listTriesCalls++; return []; },
+        pendingTurn: async () => null,
+        nameBreakers: ({ names }) => {
+            nbCalls++;
+            return new Promise((r) => { resolveNb = () => r({ breakers: names.map(() => 1) }); });
+        },
+    };
+    const remoteSync = createRemoteSyncHandlers({
+        store: sfStore,
+        api: sfApi,
+        persistence: { isSaving: () => false, settingsSaveSeq: () => 0 },
+        storyScrollEl: { scrollHeight: 0, scrollTop: 0, clientHeight: 0 },
+        applyAppearance() {},
+        cancelBackgroundWork() {},
+        getDeps: () => ({ tools: { render() {} }, sceneDrawer: { render() {} } }),
+    });
+    const flow = createSessionFlow(makeSessionFlowOptions({
+        store: sfStore,
+        api: sfApi,
+        refreshNameBreakers: remoteSync.refreshNameBreakers,
+        loadExtraBooks: remoteSync.loadExtraBooksForSession,
+    }));
+    const opened = await flow.openStory('Depart Narrator.png', 'Harbor', { knownTries: [] });
+    assert.equal(opened, true);
+    assert.equal(listTriesCalls, 0, 'openStory with knownTries must not call api.listTries again');
+    assert.equal(nbCalls, 1, 'openStory must call nameBreakers once (not prematurely inside loadExtraBooks)');
+    // Concurrent refreshNameBreakers while first is still in flight coalesces cleanly
+    const nbExtra = remoteSync.refreshNameBreakers();
+    assert.equal(nbCalls, 1, 'concurrent refreshNameBreakers with identical key must coalesce');
+    resolveNb();
+    await nbExtra;
+    assert.equal(sfStore.state.session.nameBreakers.length, 3);
+
+    // 3. Deferred listStories: Library opens fresh with api.listStories() when cold-booted without it
+    let libListCalls = 0;
+    const libStore = createStore({ storage: null });
+    const libResults = { innerHTML: '' };
+    const libSearch = { value: '', addEventListener() {} };
+    const libBody = {
+        innerHTML: '',
+        addEventListener() {},
+        querySelector: (sel) => (sel === '#libResults' ? libResults : (sel === '#libSearchInput' ? libSearch : null)),
+        querySelectorAll: () => [],
+    };
+    const lib = createLibrary({
+        sheetEl: { hidden: true, querySelector: () => null },
+        titleEl: { textContent: '' },
+        bodyEl: libBody,
+        store: libStore,
+        api: {
+            listStories: async () => {
+                libListCalls++;
+                return {
+                    characters: [{ avatar: 'Depart Narrator.png', name: 'Depart Narrator' }],
+                    tries: [],
+                    stories: [{ avatar: 'Depart Narrator.png', file: 'Harbor', title: 'Harbor', preview: 'Rain.', characterName: 'Narrator', count: 2, mtime: 100 }],
+                };
+            },
+        },
+        toast: () => {},
+    });
+    assert.equal(libStore.state.characters.length, 0);
+    await lib.open('list');
+    assert.equal(libListCalls, 1, 'opening Library must fetch /api/stories');
+    assert.equal(libStore.state.characters.length, 1);
+    assert.match(libResults.innerHTML, /Harbor/);
+    await lib.refresh();
+    assert.equal(libListCalls, 2, 'library.refresh must stay fresh on SSE or local mutations');
+
+    // 4. Composer open() and input cancel active speculative /predict immediately (Continue does not)
+    let clock = 1000;
+    const predCalls = [];
+    const owner = { generation: 1, avatar: 'Depart Narrator.png', file: 'Harbor', tryId: '' };
+    const compStore = createStore({ storage: null });
+    compStore.beginSession({
+        avatar: owner.avatar,
+        file: owner.file,
+        lines: [{ chat_metadata: { depart: { title: 'Harbor' } } }, { is_user: false, mes: 'Fog rolls in.' }],
+    });
+    owner.generation = compStore.state.session.generation;
+    const buf = createContinueBuffer({
+        send: async (sub, body, signal) => {
+            predCalls.push({ sub, body, signal });
+            return { status: 202 };
+        },
+        device: 'dev-boot-test',
+        sameStory: (o) => !!(o && compStore.state.session.generation === o.generation && compStore.state.session.file === o.file),
+        now: () => clock,
+        makeKey: () => `pk-${predCalls.length + 1}`,
+    });
+    const armPrediction = async (afterId) => {
+        const s1 = new AbortController().signal;
+        buf.bind(s1, owner);
+        clock += 500;
+        buf.completed(afterId, owner, s1, false, 'normal');
+        clock += 1000;
+        const s2 = new AbortController().signal;
+        buf.bind(s2, owner);
+        clock += 500;
+        buf.completed(afterId + 1, owner, s2, false, 'normal');
+        clock += 7000;
+        await buf.prepare(async () => ({
+            depart_prompt_token: 'tok-p',
+            depart_chat: owner.file,
+            depart_avatar: owner.avatar,
+            depart_try_id: '',
+            api_type: 'koboldcpp',
+        }), () => true, 2);
+    };
+
+    const compEls = makeComposerEls();
+    let continueCount = 0;
+    const comp = createComposer({
+        els: compEls,
+        store: compStore,
+        viewport: { sync() {}, isKeyboardOpen: () => false },
+        onContinue: () => { continueCount++; },
+        onDraftActivity: () => buf.cancel(),
+    });
+    await armPrediction(1);
+    assert.equal(predCalls.at(-1)?.sub, '/predict');
+
+    // Clicking resting-bar Continue must NOT cancel speculative prediction
+    compEls.btnContinue.dispatch('click');
+    assert.equal(continueCount, 1);
+    assert.equal(predCalls.filter(c => c.sub === '/predict/cancel').length, 0);
+
+    // Opening composer cancels speculative prediction immediately
+    comp.open(true);
+    assert.equal(predCalls.filter(c => c.sub === '/predict/cancel').length, 1, 'composer.open must cancel active /predict immediately');
+
+    // Typing input while composer is open also cancels an active prediction immediately
+    await armPrediction(10);
+    assert.equal(predCalls.at(-1)?.sub, '/predict');
+    compEls.input.value = 'Look around';
+    compEls.input.dispatch('input');
+    assert.equal(predCalls.filter(c => c.sub === '/predict/cancel').length, 2, 'composer input must cancel active /predict immediately');
+    comp.close();
+
+    // 5. Structural wiring check on web/js/app.js boot path
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const appSrc = fs.readFileSync(path.join(rootDir, 'web', 'js', 'app.js'), 'utf8');
+    assert.match(appSrc, /onDraftActivity:\s*\(\)\s*=>\s*continueBuf\.cancel\(\)/, 'app.js must wire onDraftActivity to continueBuf.cancel()');
+    assert.match(appSrc, /api\.pingNoRetry\(\)/, 'app.js must run pingNoRetry in parallel with checkGate');
+    assert.match(appSrc, /api\.listTries\(\)/, 'app.js must use lightweight listTries on remembered-story boot');
+    const bootSrc = appSrc.slice(appSrc.indexOf('async function boot()'));
+    assert.equal(bootSrc.includes('refreshImageModels'), false, 'boot() must not duplicate painter.refreshImageModels()');
+    assert.equal(bootSrc.includes('checkRelayRecovery'), false, 'boot() must not duplicate chrome.checkRelayRecovery()');
+});

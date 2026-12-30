@@ -105,26 +105,29 @@ async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null
     }
     saveFailures.delete(modelKey);
     // Never leave a slot waiting for the phone to ask for its next turn.
+    const allowRestore = typeof options?.canRestore === 'function' ? options.canRestore : current;
     return async function finish(completed) {
         let restored = false;
         let cleared;
         try {
             // Non-streaming KoboldCpp replies arrive before its model lock
-            // drops. Wait only for this one generation, never for a queue.
+            // drops. Wait up to <= 2000ms for this generation or abort wind-down.
             const expected = before.total_gens + 1;
-            let after = completed && await perf();
-            for (const ms of [25, 50, 100, 150, 200, 250]) {
-                if ((idle(after) && after.total_gens >= expected) || !current()) break;
+            const ready = (p) => idle(p) && (!completed || p.total_gens >= expected);
+            let after = allowRestore() ? await perf() : null;
+            for (const ms of [25, 50, 100, 150, 200, 250, 250, 300, 300, 350]) {
+                if (ready(after) || !allowRestore()) break;
                 await sleep(ms);
+                if (!allowRestore()) break;
                 after = await perf();
             }
-            if (idle(after) && after.total_gens >= expected && await ours() && current()) {
+            if (ready(after) && await ours() && allowRestore()) {
                 const result = await state('load');
                 restored = result?.success && result.new_tokens === tokens;
             }
         } finally {
             cleared = await clear();
         }
-        return !!(restored && cleared && current());
+        return !!(restored && cleared && allowRestore());
     };
 }

@@ -34,8 +34,6 @@ const FILE_ASSETS = new Map([
     ['/sw.js', { filePath: path.join(HERE, 'sw.js'), headers: SW_HEADERS, transform: true }],
     ['/session.js', { filePath: path.join(PROJECT_ROOT, 'shared', 'lib', 'account-session.js'), headers: JS_HEADERS, transform: false }],
     ['/theme-tokens.js', { filePath: path.join(PROJECT_ROOT, 'shared', 'lib', 'theme-tokens.js'), headers: JS_HEADERS, transform: false }],
-    ['/text.js', { filePath: path.join(PROJECT_ROOT, 'shared', 'lib', 'text.js'), headers: JS_HEADERS, transform: true }],
-    ['/prompt-presets.mjs', { filePath: path.join(PROJECT_ROOT, 'shared', 'prompt-presets.mjs'), headers: JS_HEADERS, transform: false }],
     ['/gate.css', { filePath: path.join(HERE, 'ui', 'gate.css'), headers: CSS_HEADERS, transform: true }],
     ['/ui/rpc.js', { filePath: path.join(HERE, 'ui', 'rpc.js'), headers: JS_HEADERS, transform: true }],
     ['/ui/dom.js', { filePath: path.join(HERE, 'ui', 'dom.js'), headers: JS_HEADERS, transform: true }],

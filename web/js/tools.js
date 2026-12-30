@@ -175,7 +175,37 @@ export function createTools({
         syncPaintingUi();
     }
 
+    let lastRenderKey = '';
+
+    function toolsRenderKey(tab) {
+        if (tab !== 'plot' && tab !== 'cards') return '';
+        const { session, rawSettings, availableBooks } = store.state;
+        const cm = session.lines?.[0]?.chat_metadata || {};
+        const meta = cm.depart || {};
+        if (tab === 'plot') {
+            return JSON.stringify([tab, session.generation, session.avatar, session.file, session.tryId,
+                meta.title, meta.playerName, meta.playerLooks, meta.essentials, meta.storySummary, meta.isolate,
+                meta.worldRules, cm.note_prompt, cm.note_depth, store.activeSettings().userName,
+                painter?.getPlayerPortrait?.()?.url || '']);
+        }
+        const book = state.editingCardBook || '';
+        const uid = state.editingCardUid;
+        const entries = store.getAllBookEntries ? store.getAllBookEntries() : Object.values(session.bookData?.entries || {});
+        const entrySig = entries.map((item) => {
+            const e = item?.entry || item;
+            const portUrl = painter?.getCardPortrait?.(e)?.url || e?.depart_portrait || '';
+            return `${item?.book || ''}:${e?.uid ?? ''}:${e?.comment || ''}:${e?.disable ? 1 : 0}:${e?.constant ? 1 : 0}:${e?.order ?? ''}:${portUrl}:${e?.depart_type || ''}:${e?.depart_scale || ''}`;
+        });
+        return JSON.stringify([tab, session.generation, session.avatar, session.file, session.tryId,
+            session.book, session.bookStamp, session.bookRev, uid, book, state.draftNewEntry?.uid ?? null,
+            state.aiDraftState, state.focusVoiceEditor, state.focusRecentVoices, state.showScaleNote, entrySig,
+            ...(uid !== null
+                ? [painter?.getStagedPoses?.(book, uid), painter?.busyPoseKeys?.(book, uid), painter?.portraitRefState?.()]
+                : [meta.extraBooks, availableBooks, continuity?.getSuggestedCards?.(6), rawSettings?.pictureCardsRevision, rawSettings?.pictureCards])]);
+    }
+
     function resetCardEdit() {
+        lastRenderKey = '';
         clearCardEdit();
         state.plotDraft = null;
         state.aiRulesDraft = null;
@@ -184,11 +214,16 @@ export function createTools({
         state.redrawCardsList = null;
     }
 
+    ctx.syncRenderKey = (tab) => { lastRenderKey = toolsRenderKey(tab); };
+
     function render({ preserveActiveForm = false, onlyTab = '' } = {}) {
         const isOpen = !!store.state.ui.toolsOpen;
         sheetEl.hidden = !isOpen;
         onToggleOpen?.(isOpen);
-        if (!isOpen) return;
+        if (!isOpen) {
+            lastRenderKey = '';
+            return;
+        }
         const tab = store.state.ui.toolsTab || 'plot';
         if (onlyTab && tab !== onlyTab) return;
         if (preserveActiveForm && hasActiveForm()) {
@@ -203,9 +238,18 @@ export function createTools({
         const hasOpen = !!(store.state.session.avatar && store.state.session.file);
         if (!hasOpen && tab !== 'ai') {
             state.redrawCardsList = null;
+            const emptyKey = `${tab}|empty`;
+            if (emptyKey === lastRenderKey) return;
+            lastRenderKey = emptyKey;
             bodyEl.innerHTML = '<div class="dep-muted dep-center-pad">Open a story to manage Plot, Story Cards, and Memory.</div>';
             return;
         }
+        const nextKey = toolsRenderKey(tab);
+        if (nextKey && nextKey === lastRenderKey) {
+            syncInlineControls();
+            return;
+        }
+        lastRenderKey = nextKey;
         if (tab === 'plot') renderPlotTab(ctx);
         else if (tab === 'cards') renderCardsTab(ctx);
         else if (tab === 'memory') renderMemoryTab(ctx);
@@ -269,6 +313,7 @@ export function createTools({
     }
 
     function clearSession() {
+        lastRenderKey = '';
         state.cardFilter = '';
         state.plotSetupOpen = false;
         state.plotDraft = null;

@@ -137,7 +137,7 @@ const extras = createExtrasController({
             }).catch(() => {});
         }
         if (store.state.account?.isAdmin !== false) {
-            void chrome.checkRelayRecovery();
+            void chrome.checkRelayRecovery({ allowRecent: true });
         }
     },
     onEventsDropped: () => gateUi.verifySessionAfterStreamDrop(),
@@ -274,6 +274,7 @@ const composer = createComposer({
         const chosen = label || prompt('Time skip (e.g. "Two days later"):')?.trim();
         if (chosen) turnRunner.submitPlayerTurn({ mode: 'direct', text: `Skip ahead to ${chosen}.` });
     },
+    onDraftActivity: () => continueBuf.cancel(),
     onPersistSettings: () => { void persistSettings(); },
     onRequestIdeas: turnRunner.requestIdeas, onRequestExpand: turnRunner.requestExpand,
 });
@@ -422,7 +423,11 @@ async function boot() {
     if (location.search.startsWith('?reconnect=1')) {
         try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
     }
-    const gateStatus = await api.checkGate();
+    const gateP = api.checkGate();
+    const earlyPingP = typeof api.pingNoRetry === 'function'
+        ? api.pingNoRetry().then(r => (r?.ok ? r.json().catch(() => null) : null)).catch(() => null)
+        : Promise.resolve(null);
+    const gateStatus = await gateP;
     if (api.gateEnabled) void gateUi.loadGateClient().then(mod => mod.registerOfflineWorker?.()).catch(() => {});
     if (gateStatus?.account?.handle && !gateStatus.locked) {
         gateUi.seedBootAccount(gateStatus.account, { multiAccount: gateStatus.multiAccount });
@@ -433,7 +438,7 @@ async function boot() {
     }
 
     try {
-        const pingRes = await api.ping();
+        const pingRes = (!gateStatus?.locked && await earlyPingP) || await api.ping();
         if (!pingRes?.user?.handle) throw new Error('Could not verify active account.');
         const bootHandle = gateUi.getBootHandle();
         if (bootHandle && pingRes.user.handle !== bootHandle) {
@@ -448,7 +453,6 @@ async function boot() {
         }
         const remembered = store.loadLastOpenedStory();
         const modelsP = turnRunner.refreshModels().catch(() => {});
-        const listStoriesP = api.listStories();
         const applyLibraryMeta = (libRes) => {
             if (!libRes) return;
             store.state.characters = Array.isArray(libRes.characters) ? libRes.characters : [];
@@ -456,33 +460,30 @@ async function boot() {
         };
 
         if (remembered) {
-            const [setRes, preloadedStory] = await Promise.all([
+            const [setRes, preloadedStory, triesRes] = await Promise.all([
                 api.getSettings(),
                 api.loadStory(remembered).catch((err) => ({ _error: err })),
+                api.listTries().catch(() => null),
             ]);
             store.state.ui.offlineMessage = '';
             store.applyServerSettings(setRes);
             chrome.applyAppearance();
             if (preloadedStory?.lines?.length) {
-                const openP = sessionFlow.openStory(remembered.avatar, remembered.file, {
+                await sessionFlow.openStory(remembered.avatar, remembered.file, {
                     preloaded: preloadedStory,
+                    knownTries: Array.isArray(triesRes) ? triesRes : null,
                 });
-                void listStoriesP.then((libRes) => {
-                    applyLibraryMeta(libRes);
-                    chrome.renderHeader();
-                }).catch(() => {});
-                await openP;
             } else {
                 const missing = !preloadedStory?._error || preloadedStory._error?.status === 404 || preloadedStory._error?.status === 400;
                 if (missing) store.clearLastOpenedStory();
-                const libRes = await listStoriesP;
+                const libRes = await api.listStories();
                 applyLibraryMeta(libRes);
                 const latest = Array.isArray(libRes?.stories) && libRes.stories.length ? libRes.stories[0] : null;
                 if (latest) await sessionFlow.openStory(latest.avatar, latest.file, { knownTries: store.state.tries });
                 else renderAll();
             }
         } else {
-            const [setRes, libRes] = await Promise.all([api.getSettings(), listStoriesP]);
+            const [setRes, libRes] = await Promise.all([api.getSettings(), api.listStories()]);
             store.state.ui.offlineMessage = '';
             store.applyServerSettings(setRes);
             applyLibraryMeta(libRes);
@@ -492,10 +493,8 @@ async function boot() {
             else renderAll();
         }
         void modelsP.then(() => { chrome.renderHeader(); });
-        void painter.refreshImageModels?.().then(() => composer.render());
         extras.startEvents();
         if (store.state.account?.isAdmin !== false) {
-            void chrome.checkRelayRecovery();
             if (store.state.update?.available) {
                 toast('Depart update available — open Story Tools → AI to review patch notes.', 'info', 6000);
             }

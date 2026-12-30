@@ -230,6 +230,7 @@ export function createLlmBackend({
         onComplete = null,
         onUsage = null,
         isTry = false,
+        stream = null,
     } = {}) {
         const bearer = resolveBearer(false);
         const headers = {
@@ -269,11 +270,47 @@ export function createLlmBackend({
                 headers,
                 agent,
             }, (answer) => {
-                ttftMs = Math.max(0, Date.now() - startedAt);
                 const status = answer.statusCode || 502;
                 const statusText = answer.statusMessage || '';
                 const ok = status >= 200 && status < 300;
+                const isSse = ok && (stream === true || /\btext\/event-stream\b/i.test(String(answer.headers['content-type'] || '')));
+                if (!isSse) ttftMs = Math.max(0, Date.now() - startedAt);
                 const hdrs = toWebHeaders(answer.headers);
+                let sseCarry = '';
+                const noteFirstSseData = (chunk) => {
+                    if (ttftMs !== null || !chunk) return;
+                    sseCarry += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+                    const lines = sseCarry.split('\n');
+                    sseCarry = lines.pop() ?? '';
+                    for (const rawLine of lines) {
+                        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload || payload === '[DONE]') continue;
+                        ttftMs = Math.max(0, Date.now() - startedAt);
+                        sseCarry = '';
+                        return;
+                    }
+                    if (sseCarry.length > 4096) {
+                        const trimmed = sseCarry.trimStart();
+                        if (trimmed.startsWith('data:')) {
+                            const payload = trimmed.slice(5).trim();
+                            if (payload && payload !== '[DONE]') {
+                                ttftMs = Math.max(0, Date.now() - startedAt);
+                                sseCarry = '';
+                                return;
+                            }
+                        }
+                        sseCarry = sseCarry.slice(-1024);
+                    }
+                };
+                if (isSse && !isTry) {
+                    const origPush = answer.push;
+                    answer.push = function push(chunk, encoding) {
+                        if (ttftMs === null && chunk) noteFirstSseData(chunk);
+                        return origPush.call(this, chunk, encoding);
+                    };
+                }
                 let consumed = null;
                 let usageNums = null;
                 const readAll = (maxBytes = Infinity) => {
@@ -347,10 +384,14 @@ export function createLlmBackend({
                 };
                 signal?.addEventListener('abort', onAbort, { once: true });
                 const cleanupListeners = (code) => {
+                    sseCarry = '';
                     signal?.removeEventListener('abort', onAbort);
                     finish(code, usageNums);
                 };
-                answer.once('end', () => cleanupListeners(status));
+                answer.once('end', () => {
+                    if (isSse && !isTry && ttftMs === null && sseCarry) noteFirstSseData('\n');
+                    cleanupListeners(status);
+                });
                 answer.once('close', () => cleanupListeners(answer.complete ? status : 499));
                 answer.once('error', () => cleanupListeners(502));
                 // Non-2xx responses auto-drain immediately (bounded) so keep-alive sockets & active slots never wedge.
@@ -616,6 +657,7 @@ export async function runHelperCompletion({
     temperature = 0.15,
     grammar = null,
     ctx = {},
+    priority = 'bg',
     telemetryKind = 'helper',
     signal = null,
     timeoutMs = 0,
@@ -713,7 +755,7 @@ export async function runHelperCompletion({
         body,
         ctx: normalizedCtx,
         memoryWork: true,
-        priority: 'bg',
+        priority: priority === 'fg' ? 'fg' : 'bg',
         telemetry: {
             kind: telemetryKind,
             slot: body.id_slot,

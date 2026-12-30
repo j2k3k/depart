@@ -837,7 +837,7 @@ test('prompt window & translation regressions: exact steady.start/budget/post-ju
     await post('/api/chats/save', {
         avatar_url: 'Depart Narrator.png',
         file_name: 'SteadyStory',
-        chat: [{ chat_metadata: { integrity: 'st-1', depart: { title: 'SteadyStory', memories } } }, ...bigMsgs],
+        chat: [{ chat_metadata: { integrity: 'st-1', depart: { title: 'SteadyStory', memories } } }, ...bigMsgs.slice(0, -1)],
     });
     const bp = await post('/api/depart/build-prompt', {
         avatar: 'Depart Narrator.png',
@@ -850,17 +850,25 @@ test('prompt window & translation regressions: exact steady.start/budget/post-ju
     });
     assert.equal(bp.windowStats.baseBudget, 3500, 'windowStats.baseBudget must subtract maxTokens');
     assert.equal(bp.windowStats.budget, 3500, 'windowStats.budget must subtract maxTokens');
+    assert.equal(bp.windowStats.lastIndex, bigMsgs.length - 2, 'build-prompt windowStats.lastIndex must reflect pre-reply chat');
+
+    // Assistant reply lands and is saved before /pre-read runs (matching turn-runner.js order)
+    await post('/api/chats/save', {
+        avatar_url: 'Depart Narrator.png',
+        file_name: 'SteadyStory',
+        chat: [{ chat_metadata: { integrity: 'st-1', depart: { title: 'SteadyStory', memories } } }, ...bigMsgs],
+    });
 
     // Trigger pre-read jump by sending windowStats near budget with new reply length
     const preJump = await post('/api/depart/pre-read', {
         avatar: 'Depart Narrator.png',
         file: 'SteadyStory',
         promptToken: bp.promptToken,
-        lastStoryText: bigMsgs.at(-1).mes,
+        lastStoryText: bigMsgs.at(-2).mes,
         lastReplyLength: 800,
         memorizedThrough: 11,
         steadyWindow: true,
-        windowStats: { ...bp.windowStats, tokens: 3450, lastIndex: bigMsgs.length - 2 },
+        windowStats: { ...bp.windowStats, tokens: 3450 },
     });
     assert.equal(preJump.jumped, true, 'pre-read must jump when projected exceeds budget');
     assert.ok(preJump.windowStats.tokens < 3450, `post-jump windowStats.tokens (${preJump.windowStats.tokens}) must drop below pre-jump 3450`);

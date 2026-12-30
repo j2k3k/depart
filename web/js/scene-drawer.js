@@ -67,16 +67,24 @@ export function createSceneDrawer({
     onToggleBookmark,
     onToggleOpen = null,
 }) {
+    let lastHtml = '';
+
     function render() {
         const isOpen = !!store.state.ui.sceneOpen;
         sheetEl.hidden = !isOpen;
         onToggleOpen?.(isOpen);
-        if (!isOpen) return;
+        if (!isOpen) {
+            lastHtml = '';
+            return;
+        }
 
         const { session } = store.state;
         const hasOpen = !!(session.avatar && session.file);
         if (!hasOpen) {
-            bodyEl.innerHTML = '<div class="dep-muted dep-center-pad">Open a story to view the current scene and chapters.</div>';
+            const emptyHtml = '<div class="dep-muted dep-center-pad">Open a story to view the current scene and chapters.</div>';
+            if (emptyHtml === lastHtml) return;
+            lastHtml = emptyHtml;
+            bodyEl.innerHTML = emptyHtml;
             return;
         }
 
@@ -152,7 +160,7 @@ export function createSceneDrawer({
             }).join('')}</div>`
             : '<div class="dep-muted">Chapters appear automatically as memories archive across longer stories.</div>';
 
-        bodyEl.innerHTML = `
+        const nextHtml = `
             ${recap ? `
             <div class="dep-card dep-card-active">
                 <div class="dep-card-row">
@@ -193,6 +201,9 @@ export function createSceneDrawer({
                 </div>
                 ${chaptersHtml}
             </div>`;
+        if (nextHtml === lastHtml) return;
+        lastHtml = nextHtml;
+        bodyEl.innerHTML = nextHtml;
 
         bodyEl.querySelector('#btnSceneEditFacts')?.addEventListener('click', () => onOpenMemory?.());
         bodyEl.querySelector('#btnSceneAllCards')?.addEventListener('click', () => onOpenCard?.(null));
@@ -227,6 +238,7 @@ export function createSceneDrawer({
     }
 
     function clearSession() {
+        lastHtml = '';
         store.state.ui.sceneOpen = false;
         if (sheetEl) sheetEl.hidden = true;
         onToggleOpen?.(false);

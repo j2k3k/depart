@@ -26,7 +26,7 @@ import {
     STORY_BUFFER,
 } from '../shared/prompt-builder.mjs';
 import { WI_POSITION } from '../shared/story-cards.mjs';
-import { buildDepartPromptBlocks, injectInChatPrompts } from '../shared/prompt-format.mjs';
+import { buildDepartPromptBlocks, resolveSteadyWindow, injectInChatPrompts } from '../shared/prompt-format.mjs';
 import { overusedPhrases } from '../shared/lib/text.js';
 import { MEMORY_REPLY_TOKENS, parseMemoryOutput, readContinuity } from '../shared/lib/memory.js';
 
@@ -1047,4 +1047,180 @@ test('Short spoken lines: serious ones may get a fuller reply, and brevity is al
     for (const length of ['short', 'medium', 'long']) {
         assert.equal(finalFor('> You say "Did you kill him?"', { settings: { length } }).includes(BRIEF_WEIGHT), false, `${length} is unchanged`);
     }
+});
+
+test('Steady-window fixes: rawSummary exposure, bounded lag pin, prompt-routes windowStats & no false jumped, and depth <= 4 dynamic injections', async () => {
+    const express = (await import('express')).default;
+    const { registerPromptRoutes } = await import('../server/routes/prompt-routes.mjs');
+
+    // 1. buildDepartPromptBlocks exposes rawSummary matching rendered Turn-0 summary
+    const chat = Array.from({ length: 24 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        mes: `Passage ${i}: Rain falls across the harbour stone pier near lantern ${i}.`,
+    }));
+    const metaWithSummary = {
+        continuityVersion: 1,
+        storySummary: 'Older events summarized from earlier scenes.',
+        memories: [{ id: 'm0', from: 0, to: 9, text: 'You arrived at the pier.', arc: 'Arrived at the pier.' }],
+    };
+    const blocksStart0 = buildDepartPromptBlocks({ chat, meta: metaWithSummary, windowStart: 0, steadyPin: null });
+    assert.equal(blocksStart0.rawSummary, '', 'windowStart=0 renders no [Story so far] so rawSummary must be empty');
+    assert.equal(blocksStart0.summary, '');
+
+    const blocksPinned = buildDepartPromptBlocks({
+        chat,
+        meta: { ...metaWithSummary, promptSummary: 'Pinned recap line.' },
+        windowStart: 10,
+        steadyPin: 10,
+    });
+    assert.equal(blocksPinned.rawSummary, 'Pinned recap line.');
+    assert.equal(blocksPinned.summary, '[Story so far]\nPinned recap line.');
+
+    // 2. resolveSteadyWindow keeps pin during memory lag ONLY within min(contextBudget + STORY_BUFFER, effectiveNCtx - maxTokens - tokenPadding)
+    const lagBase = {
+        chat,
+        meta: { ...metaWithSummary, windowPin: 8 },
+        windowStats: { start: 8, tokens: 20000, charsPerToken: 4, lastIndex: chat.length - 1 },
+        contextBudget: 20480,
+        baseBudget: 16384,
+        maxTokens: 500,
+        tokenPadding: 64,
+        memorizedThrough: 5, // lags behind nextStart - 1
+    };
+    const keptPin = resolveSteadyWindow({ ...lagBase, effectiveNCtx: 32768 });
+    assert.equal(keptPin.pin, 8, 'must keep existing pin while projected <= min(contextBudget + STORY_BUFFER, effectiveNCtx - maxTokens - tokenPadding)');
+
+    const overflowNCtx = resolveSteadyWindow({ ...lagBase, effectiveNCtx: 20400 }); // 20400 - 500 - 64 = 19836 < 20000
+    assert.equal(overflowNCtx.pin, null, 'must reset pin when projected would overflow effectiveNCtx - maxTokens - tokenPadding');
+
+    const overflowBuffer = resolveSteadyWindow({
+        ...lagBase,
+        windowStats: { start: 8, tokens: 20480 + STORY_BUFFER + 100, charsPerToken: 4, lastIndex: chat.length - 1 },
+        effectiveNCtx: 65536,
+    });
+    assert.equal(overflowBuffer.pin, null, 'must reset pin when projected exceeds contextBudget + STORY_BUFFER');
+
+    // 3. prompt-routes: windowStats.summary uses blocks.rawSummary (empty at windowStart=0) and /pre-read never returns jumped:true when !pre?.params
+    const promptStore = new Map();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        req.user = { handle: 'admin', role: 'admin', directories: { root: '', chats: '', worlds: '' } };
+        next();
+    });
+    const fakeRelay = {
+        backend: 'koboldcpp',
+        promptCache: {
+            put(entry) {
+                const tokId = `pt-${promptStore.size + 1}`;
+                promptStore.set(tokId, entry);
+                return tokId;
+            },
+            get(tokId) { return promptStore.get(tokId) || null; },
+        },
+        engine: {
+            capabilities: { backend: 'koboldcpp', canSwitch: true },
+            complete: async () => ({ ok: true, status: 200, text: async () => '{}', drain() {} }),
+        },
+    };
+    const routeProxy = { post(p, optsOrFn, maybeFn) { app.post(p, typeof optsOrFn === 'function' ? optsOrFn : maybeFn); } };
+    registerPromptRoutes(routeProxy, { tokenizer: tok, getRelay: () => fakeRelay });
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise((r) => srv.once('listening', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+        const bpRes = await fetch(`${base}/depart/build-prompt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                avatar: 'Guide.png',
+                file: 'Harbour',
+                chat,
+                chatMetadata: { depart: metaWithSummary },
+                modelName: 'glistening-gem-31b-v2.2.gguf',
+                usePromptToken: true,
+            }),
+        });
+        assert.equal(bpRes.status, 200);
+        const bpJson = await bpRes.json();
+        assert.equal(bpJson.windowStats.summary, '', 'windowStats.summary must record rendered rawSummary (empty at start=0), not storySummary');
+
+        // Force a pre-read jump where jumpPrefix cannot match (short prompt < 2000 chars -> buildPreReadRequest returns null)
+        promptStore.set('pt-short', { prompt: 'short prompt', stablePrefixEnd: null });
+        const preRes = await fetch(`${base}/depart/pre-read`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                avatar: 'Guide.png',
+                file: 'Harbour',
+                promptToken: 'pt-short',
+                nextWindowJump: { messages: [], nextIndex: 4, lastIndex: 8, oldSummary: '', newSummary: 'Recap.' },
+            }),
+        });
+        assert.equal(preRes.status, 204, '/depart/pre-read must return 204 (never jumped:true) when !pre?.params');
+    } finally {
+        await new Promise((r) => srv.close(r));
+    }
+
+    // 4. depth <= 4 Author's Note and WI depth cards are marked dynamic:true so stablePrefixMsgCount stops before them
+    const shortChat = Array.from({ length: 10 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        mes: `Turn ${i}: Walking down pier lane ${i} with Eva.`,
+    }));
+    const depthBook = (depth) => ({
+        entries: {
+            1: { uid: 1, comment: 'DepthNote', order: 100, constant: true, position: WI_POSITION.atDepth, depth, role: 0, content: 'DEPTH_CARD_NOTE' },
+        },
+    });
+    const shallowNote = await buildStoryRequest({
+        chat: shortChat,
+        chatMetadata: { note_prompt: 'Keep tension tight.', note_depth: 4, depart: {} },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        apiType: 'remote-api',
+        modelName: 'claude-sonnet-4-6',
+        settings: { memoryEnabled: false },
+        countTokens,
+    });
+    const deepNote = await buildStoryRequest({
+        chat: shortChat,
+        chatMetadata: { note_prompt: 'Keep tension tight.', note_depth: 6, depart: {} },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        apiType: 'remote-api',
+        modelName: 'claude-sonnet-4-6',
+        settings: { memoryEnabled: false },
+        countTokens,
+    });
+    const shallowNoteIdx = shallowNote.messages.findIndex(m => m.content.includes('Keep tension tight.'));
+    const deepNoteIdx = deepNote.messages.findIndex(m => m.content.includes('Keep tension tight.'));
+    assert.ok(shallowNoteIdx >= 0 && shallowNote.stablePrefixMsgCount <= shallowNoteIdx, 'depth <= 4 Author Note must stop stablePrefixMsgCount before it');
+    assert.ok(deepNoteIdx >= 0 && deepNote.stablePrefixMsgCount > deepNoteIdx, 'depth > 4 Author Note remains in stable prefix');
+
+    const shallowCard = await buildStoryRequest({
+        chat: shortChat,
+        chatMetadata: { book: 'DepthBook', depart: {} },
+        books: { chatBook: 'DepthBook', loadBook: () => depthBook(2) },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        apiType: 'remote-api',
+        modelName: 'claude-sonnet-4-6',
+        settings: { memoryEnabled: false },
+        countTokens,
+    });
+    const deepCard = await buildStoryRequest({
+        chat: shortChat,
+        chatMetadata: { book: 'DepthBook', depart: {} },
+        books: { chatBook: 'DepthBook', loadBook: () => depthBook(6) },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        apiType: 'remote-api',
+        modelName: 'claude-sonnet-4-6',
+        settings: { memoryEnabled: false },
+        countTokens,
+    });
+    const shallowCardIdx = shallowCard.messages.findIndex(m => m.content.includes('DEPTH_CARD_NOTE'));
+    const deepCardIdx = deepCard.messages.findIndex(m => m.content.includes('DEPTH_CARD_NOTE'));
+    assert.ok(shallowCardIdx >= 0 && shallowCard.stablePrefixMsgCount <= shallowCardIdx, 'depth <= 4 Story Card must stop stablePrefixMsgCount before it');
+    assert.ok(deepCardIdx >= 0 && deepCard.stablePrefixMsgCount > deepCardIdx, 'depth > 4 Story Card remains in stable prefix');
 });

@@ -31,6 +31,7 @@ import { previousConversation, toneJobs, continuingDelivery } from './apple.mjs'
 /* ================================================================== */
 /* Story/Book Context, Stamps & Passage Casting                       */
 /* ================================================================== */
+export const CAST_RETRY = Symbol('cast_retry');
 export const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const safe = s => typeof s === 'string' && !!s && sanitize(s) === s;
 export const check = value => { if (!value) throw new Error('Unavailable'); return value; };
@@ -420,7 +421,7 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
     const prior = priorStamp(chat, index);
     const voiceTone = worldRules?.voiceTone ?? null;
     const thirdPersonSpeakers = !message.is_user && mode !== 'narrator' ? recentArchetypeSpeakers(chat, index, worldRules) : new Map();
-    let spans, castPrior, decisions, scene, reactionMask = null;
+    let spans, castPrior, decisions, scene, reactionMask = null, retryCast = false;
     if (message.is_user || mode === 'narrator') {
         spans = passage(message, mode, null, worldRules);
         if (mode === 'narrator') for (const span of spans) span.speaker = '';
@@ -446,8 +447,15 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
                 const line = latest[index + 1];
                 return line && !line.is_system && passageStamp(line) === stamp && priorStamp(latest, index) === prior;
             };
-            await task.finish(request => shareCast(ctx, task.key, signal,
-                lifetime => castPassage(ctx, request, lifetime, warm && !replaying, current)));
+            await task.finish(async request => {
+                const cast = await shareCast(ctx, task.key, signal,
+                    lifetime => castPassage(ctx, request, lifetime, warm && !replaying, current));
+                if (cast === CAST_RETRY) {
+                    retryCast = true;
+                    return null;
+                }
+                return cast;
+            });
             live();
             if (!current()) throw new SpeechError('voice_passage');
         }
@@ -539,7 +547,10 @@ export async function planPassage({ ctx, body, signal, draft, deps }) {
             ...(row?.entry?.uid !== undefined ? { cardUid: Number(row.entry.uid), cardBook: row.book } : {}),
         };
     });
-    return { token, count: chunks.length, hasPlayer: effectiveHasPlayer, joins: speechJoins(chunks), parts, casting, evidence };
+    return {
+        token, count: chunks.length, hasPlayer: effectiveHasPlayer, joins: speechJoins(chunks),
+        parts, casting, evidence, ...(retryCast && casting === 'unresolved' ? { retryCast: true } : {}),
+    };
 }
 
 export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
@@ -569,14 +580,14 @@ export async function speakChunk({ ctx, body, signal, draft, emit, deps }) {
     const chunk = check(parts[body.part]);
     let reactionLine;
     plan.expires = Date.now() + 300000;
+    const narratorPreset = session.getNarratorPreset?.() || '';
+    const narrSpec = resolveNarratorVoice(worldRules, anchors, { narratorPreset });
     if (draft) {
         if (chunk.reaction || (chunk.style === 'scream' && /^a+h+[!?.…—]*$/i.test(chunk.text))) return;
         const first = spans.find(s => !s.reaction && (plan.mode !== 'dialogue' || s.dialogue));
         if (plan.mode !== 'narrator' && first?.dialogue && !first.speaker) return;
         return renderClip(signal);
     }
-    const narratorPreset = session.getNarratorPreset?.() || '';
-    const narrSpec = resolveNarratorVoice(worldRules, anchors, { narratorPreset });
     const narrInfo = session.info?.('@narrator') || null;
     const playerInfo = session.info?.('@player') || null;
     const userPlayerMeta = (!playerInfo?.attached && playerMode !== 'off' && typeof readPlayerDefault === 'function')

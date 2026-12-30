@@ -280,6 +280,7 @@ export async function scanStoryCards({
         return {
             worldInfoBefore: '', worldInfoAfter: '', ANTopEntries: [], ANBottomEntries: [], WIDepthEntries: [],
             inlineLore: { entries: [], depth: 0, heading: '' },
+            cardContinuityNotes: '',
             cardPosition: previousCardPosition, activatedEntries: [], stats,
         };
     }
@@ -360,14 +361,16 @@ export async function scanStoryCards({
     const coreContents = new Map(activatedList.map(entry => [entry, entry.content || '']));
     const matchedNotes = new Map(activatedList.flatMap(e => (cardNotes.has(cardKey(e)) ? [[e, cardNotes.get(cardKey(e))]] : [])));
 
+    let cardContinuityNotes = '';
     if (matchedNotes.size > 0) {
         const end = generationType === 'swipe' ? chat.length - 1 : chat.length;
         const scene = chat.slice(Math.max(0, end - 6), Math.max(0, end))
             .filter(m => m && !m.is_system).map(m => m.mes).join('\n');
-        const noteCost = await enrichActiveCards({
+        const noteRes = await enrichActiveCards({
             entries: activatedList, notes: matchedNotes, scene, budget, count: countTokens, current: () => true,
         });
-        if (Number.isSafeInteger(noteCost)) stats.notes = noteCost;
+        if (Number.isSafeInteger(noteRes?.tokens)) stats.notes = noteRes.tokens;
+        if (noteRes?.text) cardContinuityNotes = substituteMacros(noteRes.text, safeMacros);
     }
 
     const inlinePlan = allowInlineLore
@@ -379,5 +382,5 @@ export async function scanStoryCards({
         : { selected: new Set(), depth: 0, heading: '', cardPosition: previousCardPosition };
 
     const partitioned = partitionActivatedEntries(activatedList, inlinePlan, coreChat.length);
-    return { ...partitioned, cardPosition: inlinePlan.cardPosition, activatedEntries: activatedList, stats };
+    return { ...partitioned, cardContinuityNotes, cardPosition: inlinePlan.cardPosition, activatedEntries: activatedList, stats };
 }

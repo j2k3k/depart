@@ -61,6 +61,7 @@ export function createComposer({
     onRequestIdeas,
     onRequestExpand,
     onTimeSkip,
+    onDraftActivity = null,
     onPersistSettings,
 }) {
     let activeStrip = ''; // '' | 'mode' | 'tone' | 'vibe' | 'later' | 'ideas' | 'cast' | 'cast-mood'
@@ -487,6 +488,7 @@ export function createComposer({
 
     function open(focus = true) {
         if (!store.state.session.file || isTurnBusy()) return;
+        onDraftActivity?.();
         store.state.composerOpen = true;
         activeStrip = '';
         const existingDraft = store.state.draftText || '';
@@ -803,6 +805,7 @@ export function createComposer({
     });
 
     els.input.addEventListener('input', () => {
+        onDraftActivity?.();
         const val = els.input.value;
         const hasDraft = val.trim().length > 0;
         let needsFullRender = false;

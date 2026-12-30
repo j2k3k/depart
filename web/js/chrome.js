@@ -219,42 +219,53 @@ export function createChromeController({
     }
 
     let recoveryRecheckTimer = null;
+    let recoveryInFlight = null;
+    let lastRecoveryOkAt = 0;
 
-    async function checkRelayRecovery() {
-        if (store.state.account?.isAdmin === false || typeof api?.relayHealth !== 'function') return null;
+    function checkRelayRecovery({ allowRecent = false } = {}) {
+        if (store.state.account?.isAdmin === false || typeof api?.relayHealth !== 'function') return Promise.resolve(null);
+        if (recoveryInFlight) return recoveryInFlight;
+        if (allowRecent && lastRecoveryOkAt && (Date.now() - lastRecoveryOkAt) < 1500
+            && !store.state.ui.recoveryMessage && !store.state.ui.recoveryReason && !store.state.ui.engineStarting) {
+            return Promise.resolve(null);
+        }
         if (recoveryRecheckTimer) {
             clearTimeout(recoveryRecheckTimer);
             recoveryRecheckTimer = null;
         }
-        const health = await api.relayHealth().catch(() => null);
-        const rec = health?.frontDoor?.recovery;
-        const routing = health?.routing || store.state.models?.routing || null;
-        const suppressLocalOffline = Boolean(
-            routing?.apiEnabled
-            && routing.storyRoute === 'api'
-            && !(store.state.session?.tryId && (store.state.session.tryLocalOnly || routing.effectiveTryMode === 'local')),
-        );
-        if (rec && !suppressLocalOffline) {
-            const info = describeRecoveryStatus(rec.reason);
-            store.state.ui.recoveryReason = info.reason;
-            if (!store.state.ui.engineStarting) {
-                store.state.ui.recoveryMessage = info.message;
+        recoveryInFlight = (async () => {
+            const health = await api.relayHealth().catch(() => null);
+            const rec = health?.frontDoor?.recovery;
+            const routing = health?.routing || store.state.models?.routing || null;
+            const suppressLocalOffline = Boolean(
+                routing?.apiEnabled
+                && routing.storyRoute === 'api'
+                && !(store.state.session?.tryId && (store.state.session.tryLocalOnly || routing.effectiveTryMode === 'local')),
+            );
+            if (rec && !suppressLocalOffline) {
+                const info = describeRecoveryStatus(rec.reason);
+                store.state.ui.recoveryReason = info.reason;
+                if (!store.state.ui.engineStarting) {
+                    store.state.ui.recoveryMessage = info.message;
+                }
+                renderHeader();
+                recoveryRecheckTimer = setTimeout(() => {
+                    recoveryRecheckTimer = null;
+                    void checkRelayRecovery();
+                }, (info.transient || store.state.ui.engineStarting) ? 1500 : 5000);
+                return rec;
             }
-            renderHeader();
-            recoveryRecheckTimer = setTimeout(() => {
-                recoveryRecheckTimer = null;
-                void checkRelayRecovery();
-            }, (info.transient || store.state.ui.engineStarting) ? 1500 : 5000);
-            return rec;
-        }
-        if (health?.ok && (store.state.ui.recoveryMessage || store.state.ui.recoveryReason || store.state.ui.engineStarting)) {
-            store.state.ui.recoveryMessage = '';
-            store.state.ui.recoveryReason = '';
-            store.state.ui.engineStarting = false;
-            renderHeader();
-            void getDeps().turnRunner?.refreshModels?.();
-        }
-        return null;
+            if (health?.ok) lastRecoveryOkAt = Date.now();
+            if (health?.ok && (store.state.ui.recoveryMessage || store.state.ui.recoveryReason || store.state.ui.engineStarting)) {
+                store.state.ui.recoveryMessage = '';
+                store.state.ui.recoveryReason = '';
+                store.state.ui.engineStarting = false;
+                renderHeader();
+                void getDeps().turnRunner?.refreshModels?.();
+            }
+            return null;
+        })().finally(() => { recoveryInFlight = null; });
+        return recoveryInFlight;
     }
 
     function formatSplashModelLabel(raw) {

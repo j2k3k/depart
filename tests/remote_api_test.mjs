@@ -336,8 +336,8 @@ test('remote-api: OpenAI adapter filters samplers, caps stops, maps reasoning mo
 
 test('remote-api: Anthropic adapter omits top_p, attaches 2 cache breakpoints, normalizes SSE & thinking, and handles errors safely', async () => {
     const calls = [];
-    const longSys = 'S'.repeat(400);
-    const longStableMsg = 'M'.repeat(400);
+    const longSys = 'S'.repeat(1600);
+    const longStableMsg = 'M'.repeat(600);
     const engine = createRemoteEngine({
         enabled: true,
         provider: 'anthropic',
@@ -679,10 +679,10 @@ test('pentest regressions (remote-url & remote-api): trailing-dot/IDNA/CIDRs, UT
             destroy() {},
         }),
     });
-    const longGreeting = 'The lantern swings gently over the cobblestone pier. '.repeat(8);
+    const longGreeting = 'The lantern swings gently over the cobblestone pier. '.repeat(24);
     const antRes = await antEngine.complete({
         body: {
-            system: 'You are a narrator. '.repeat(20),
+            system: 'You are a narrator. '.repeat(60),
             systemStable: true,
             messages: [
                 { role: 'assistant', content: longGreeting },
@@ -1434,5 +1434,74 @@ test('remote-api: mapRemoteUpstreamError 500/418 redaction & listModels abort, 5
         assert.equal(rEvicted.code, 'aborted');
     } finally {
         await engine2.close();
+    }
+});
+
+test('remote-api: Anthropic Breakpoint #2 uses cumulative prefix length >= 2048 even on short trailing stable turn', async () => {
+    const sentPayloads = [];
+    const engine = createRemoteEngine({
+        enabled: true,
+        provider: 'anthropic',
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant-bp2-test',
+        model: 'claude-sonnet-4-6',
+    }, {
+        transportFactory: () => ({
+            async openRequest(opts) {
+                sentPayloads.push(JSON.parse(opts.body.toString('utf8')));
+                return {
+                    status: 200,
+                    headers: {},
+                    res: makeMockStream([JSON.stringify({ content: [{ type: 'text', text: 'Reply.' }] })]),
+                };
+            },
+            destroy() {},
+        }),
+    });
+
+    try {
+        // 1. Short 10-char last stable message keeps Breakpoint #2 when cumulative prefix >= 2048
+        const r1 = await engine.complete({
+            body: {
+                system: 'S'.repeat(1200),
+                systemStable: true,
+                messages: [
+                    { role: 'user', content: 'A'.repeat(500) },
+                    { role: 'assistant', content: 'B'.repeat(500) },
+                    { role: 'user', content: '> You nod.' },
+                    { role: 'assistant', content: 'She nods back.' },
+                    { role: 'user', content: 'Next move.' },
+                ],
+                stablePrefixMsgCount: 3,
+                stream: false,
+            },
+            ctx: { user: 'alice', role: 'admin' },
+        });
+        assert.equal(r1.ok, true);
+        const bp2Short = sentPayloads[0].messages[2];
+        assert.ok(Array.isArray(bp2Short.content), 'short stable turn must receive cache_control when cumulative prefix >= 2048');
+        assert.equal(bp2Short.content[0].text, '> You nod.');
+        assert.deepEqual(bp2Short.content[0].cache_control, { type: 'ephemeral' });
+
+        // 2. Cumulative prefix < 2048 omits Breakpoint #2 even if the single message is >= 256 chars
+        const r2 = await engine.complete({
+            body: {
+                system: 'S'.repeat(400),
+                systemStable: true,
+                messages: [
+                    { role: 'user', content: 'M'.repeat(400) },
+                    { role: 'assistant', content: 'Prev.' },
+                    { role: 'user', content: 'Next.' },
+                ],
+                stablePrefixMsgCount: 1,
+                stream: false,
+            },
+            ctx: { user: 'alice', role: 'admin' },
+        });
+        assert.equal(r2.ok, true);
+        assert.equal(typeof sentPayloads[1].messages[0].content, 'string', 'cumulative prefix < 2048 must not attach Breakpoint #2');
+    } finally {
+        await engine.close();
     }
 });

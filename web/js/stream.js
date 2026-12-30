@@ -11,6 +11,8 @@ import { isAppLocked } from './gate-ui.js';
 
 export { splitReasoning };
 
+const defaultQueuedDelayMs = (n) => Math.min(500, 150 + n * 100);
+
 function isForegroundReady() {
     return !globalThis.document?.hidden && !isAppLocked();
 }
@@ -96,7 +98,7 @@ function waitForReconnectDelay(ms, sig) {
     });
 }
 
-function createRelayReader({ api, getJobId, onToken, signal }) {
+function createRelayReader({ api, getJobId, onToken, signal, deferAck = false }) {
     const decoder = new TextDecoder('utf-8');
     let receivedBytes = 0;
     let carry = '';
@@ -201,7 +203,7 @@ function createRelayReader({ api, getJobId, onToken, signal }) {
             catch (err) { if (err?.fatalSseError) await retireErroredJob(); throw err; }
         }
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        if (receivedBytes > 0) await api.ackTurn(getJobId(), receivedBytes);
+        if (!deferAck && receivedBytes > 0) await api.ackTurn(getJobId(), receivedBytes);
         const finalSplit = splitReasoning(rawText);
         return { text: finalSplit.text.trim(), reasoning: finalSplit.reasoning, bytes: receivedBytes };
     }
@@ -218,7 +220,7 @@ function createRelayReader({ api, getJobId, onToken, signal }) {
 
 async function resumeRelayLoop({
     api, reader, getJobId, signal, onQueued, onReconnecting,
-    maxAttempts, delayMs, queuedDelayMs = (n) => Math.min(1500, 250 + n * 200), throwOnMissingWhenEmpty,
+    maxAttempts, delayMs, queuedDelayMs = defaultQueuedDelayMs, throwOnMissingWhenEmpty,
     initialErr = null, startImmediate = false, alreadyNotifiedQueued = false,
 }) {
     let attempt = 0;
@@ -270,7 +272,7 @@ async function resumeRelayLoop({
                 immediate = true;
                 continue;
             }
-            if (++queuedPolls > 600) throw new Error('Turn waited in queue too long');
+            if (++queuedPolls > 1300) throw new Error('Turn waited in queue too long');
             await waitForReconnectDelay(queuedDelayMs(queuedPolls), signal);
             if (signal?.aborted) throw initialErr || new DOMException('Aborted', 'AbortError');
             immediate = true;
@@ -300,14 +302,14 @@ async function resumeRelayLoop({
 
 export async function streamRelayTurn({
     api, id, avatar, chat, type = 'normal', len = 0, device = '', read = 'off', prediction = '',
-    params, signal, onToken, onQueued, onReconnecting, onJobId,
+    params, signal, onToken, onQueued, onReconnecting, onJobId, deferAck = false,
     delayMs = (a) => Math.min(4000, 600 * a),
-    queuedDelayMs = (n) => Math.min(1500, 250 + n * 200),
+    queuedDelayMs = defaultQueuedDelayMs,
 }) {
     let relayJobId = id;
     let prepared = false;
     let startedQueued = false;
-    const reader = createRelayReader({ api, getJobId: () => relayJobId, onToken, signal });
+    const reader = createRelayReader({ api, getJobId: () => relayJobId, onToken, signal, deferAck });
 
     // Wake-from-sleep dead-socket detector (skipped while queued behind another user).
     const startCtrl = new AbortController();
@@ -353,6 +355,11 @@ export async function streamRelayTurn({
     }
 
     if (!reader.done && !signal?.aborted) {
+        if (startedQueued && isForegroundReady()) {
+            const firstDelay = queuedDelayMs(0);
+            if (firstDelay > 0) await waitForReconnectDelay(firstDelay, signal);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
         await resumeRelayLoop({
             api, reader, getJobId: () => relayJobId, signal, onQueued, onReconnecting,
             maxAttempts: 8, delayMs, queuedDelayMs, throwOnMissingWhenEmpty: true,
@@ -363,11 +370,11 @@ export async function streamRelayTurn({
 }
 
 export async function resumePendingTurn({
-    api, id, onToken, onQueued, onReconnecting, signal,
+    api, id, onToken, onQueued, onReconnecting, signal, deferAck = false,
     delayMs = (a) => 700 * a,
-    queuedDelayMs = (n) => Math.min(1500, 250 + n * 200),
+    queuedDelayMs = defaultQueuedDelayMs,
 }) {
-    const reader = createRelayReader({ api, getJobId: () => id, onToken, signal });
+    const reader = createRelayReader({ api, getJobId: () => id, onToken, signal, deferAck });
     await resumeRelayLoop({
         api, reader, getJobId: () => id, signal, onQueued, onReconnecting,
         maxAttempts: 6, delayMs, queuedDelayMs, throwOnMissingWhenEmpty: false, startImmediate: true,

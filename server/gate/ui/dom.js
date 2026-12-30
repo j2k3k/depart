@@ -7,7 +7,11 @@ import {
     resolveThemePref,
     readIosStandaloneScreenHeight,
 } from '../../../shared/lib/theme-tokens.js';
-import { escapeHtml } from '../../../shared/lib/text.js';
+
+const HTML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, c => HTML_ESC[c]);
+}
 
 export const LOGO_SVG = '<div class="dgate_brand" aria-hidden="true"><div class="dgate_logo"><!--{{GATE_LOGO_SVG}}--></div><span class="dgate_eyebrow">Depart</span></div>';
 

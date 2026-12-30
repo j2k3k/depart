@@ -10,12 +10,42 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { buildPythonSubprocessEnv, parseLoopbackUrl, safeChmodSync, safeKill } from '../platform.mjs';
+import { buildPythonSubprocessEnv, expandHome, parseLoopbackUrl, safeChmodSync, safeKill } from '../platform.mjs';
 import { applyPromptRewrites, isSafeAltRefKey, stripRefTags } from '../../shared/lib/pictures.js';
 import { anySignal } from './llm-backend.mjs';
 import { runHttpPaintItem, listHttpImageModels } from './painter-http.mjs';
 import { hasAnyImageModel, listImageModels, resolveImageModel, scanImageCategory } from './image_models.mjs';
 import { TENANT_LIMITS, isAdminRole } from './tenant.mjs';
+
+const COMPACT_ZIMAGE_GB = 7.5;
+
+function compactZImageGB(spec) {
+    if (!spec || typeof spec !== 'object') return 0;
+    const text = `${spec.name || ''} ${spec.path || ''}`.toLowerCase();
+    const kind = String(spec.kind || '').toLowerCase();
+    const isZImage = kind === 'z-image-turbo' || kind === 'z-image'
+        || (!kind && /z[-_]?image/.test(text));
+    if (!isZImage) return 0;
+    if (spec.quantize === 4) return COMPACT_ZIMAGE_GB;
+    if (spec.quantize == null && !/(?:^|[^a-z0-9])8[-_]?bit(?=$|[^a-z0-9])/.test(text)
+        && /(?:^|[^a-z0-9])4[-_]?bit(?=$|[^a-z0-9])/.test(text)) {
+        return COMPACT_ZIMAGE_GB;
+    }
+    return 0;
+}
+
+function hasHfQwen21() {
+    const cache = expandHome(process.env.HF_HUB_CACHE)
+        || (process.env.HF_HOME?.trim() ? path.join(expandHome(process.env.HF_HOME), 'hub') : '')
+        || (process.env.XDG_CACHE_HOME?.trim() ? path.join(expandHome(process.env.XDG_CACHE_HOME), 'huggingface', 'hub') : '')
+        || path.join(os.homedir(), '.cache', 'huggingface', 'hub');
+    try {
+        const snaps = path.join(cache, 'models--Qwen--Qwen-Image-2.1-Turbo', 'snapshots');
+        return fs.readdirSync(snaps).some(n => !n.startsWith('.') && fs.existsSync(path.join(snaps, n, 'transformer')));
+    } catch {
+        return false;
+    }
+}
 
 function pickImageModel(spec) {
     if (!spec || typeof spec !== 'object' || (typeof spec.path !== 'string' && typeof spec.name !== 'string')) return null;
@@ -171,7 +201,7 @@ export function createPainter(o) {
     const resolvePainterKey = () => (typeof o.painterApiKey === 'function' ? o.painterApiKey() : (o.painterApiKey || ''));
     let httpQueue = Promise.resolve();
     let httpBusy = false;
-    let warmDaemon = null; // { child, scratch, readyPromise, closedPromise, stopPromise, stopping, activeHandler, errTail, lastUser, lastTryId }
+    let warmDaemon = null; // { child, scratch, readyPromise, closedPromise, stopPromise, stopping, activeHandler, errTail, lastUser }
     const jobs = new Map();
     const memberGpuUsage = new Map(); // user -> [{ at, ms }]
     const evictHooks = new Set();
@@ -304,6 +334,40 @@ export function createPainter(o) {
         job.phaseAt = Date.now();
     }
 
+    function estimateCoResideNeedGB(job) {
+        if (job.tryId || useHttpProvider || o.unloadLlm === false || !job.items?.length) return 0;
+        let sharedKey = '';
+        let needGB = 0;
+        let qwenChecked = null;
+        for (const it of job.items) {
+            let spec = it.image_model?.path ? it.image_model : null;
+            if (!spec) {
+                if (it.refs !== false) {
+                    if ((it.ref_images && Object.keys(it.ref_images).length)
+                        || job.painterRules?.lorasFile
+                        || job.painterRules?.poseStates?.length) {
+                        return 0;
+                    }
+                    if (qwenChecked === null) qwenChecked = hasHfQwen21();
+                    if (qwenChecked) return 0;
+                }
+                if (o.model && fs.existsSync(o.model)) {
+                    spec = { name: path.basename(o.model), path: o.model, kind: '', quantize: null };
+                } else if (o.imageModelsDir) {
+                    const std = scanImageCategory(o.imageModelsDir, 'standard');
+                    spec = std.find(m => m.kind === 'z-image-turbo') || std[0] || null;
+                }
+            }
+            const itemGB = compactZImageGB(spec);
+            if (!(itemGB > 0)) return 0;
+            const key = `${spec.kind || ''}|${spec.path || ''}|${spec.quantize ?? ''}`;
+            if (sharedKey && sharedKey !== key) return 0;
+            sharedKey = key;
+            needGB = itemGB;
+        }
+        return needGB;
+    }
+
     function buildDispatchPayload(job) {
         const hasDefaultModel = Boolean(o.model && fs.existsSync(o.model));
         const stdModels = hasDefaultModel ? [] : scanImageCategory(o.imageModelsDir, 'standard');
@@ -427,7 +491,6 @@ export function createPainter(o) {
             activeHandler: null,
             errTail: '',
             lastUser: '',
-            lastTryId: '',
         };
         warmDaemon = daemon;
 
@@ -564,13 +627,16 @@ export function createPainter(o) {
         const deadline = batchStarted + T.base + T.perItem * job.items.length;
         let daemon = null;
         try {
+            if (warmDaemon && warmDaemon.lastUser && warmDaemon.lastUser !== job.user) {
+                await stopWarmDaemon({ force: false });
+            }
+            if (job.cancelled) throw new Error('Cancelled');
             const alreadyWarm = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
             setPhase(job, alreadyWarm ? 'painting' : 'loading-painter');
             daemon = await ensureWarmDaemon();
             if (job.cancelled) throw new Error('Cancelled');
             daemon.errTail = '';
             daemon.lastUser = job.user;
-            daemon.lastTryId = job.tryId || '';
             job.child = daemon.child;
 
             await new Promise((resolve, reject) => {
@@ -632,7 +698,9 @@ export function createPainter(o) {
     }
 
     async function runPainterProcess(job) {
-        if (useDaemon) return runDaemonPaintJob(job);
+        if (useDaemon && !job.tryId) return runDaemonPaintJob(job);
+        if (job.tryId && warmDaemon) await stopWarmDaemon({ force: false });
+        if (job.cancelled) throw new Error('Cancelled');
         const batchStarted = Date.now();
         const deadline = batchStarted + T.base + T.perItem * job.items.length;
         let child = null;
@@ -661,11 +729,15 @@ export function createPainter(o) {
                     killFallback = setTimeout(() => reject(abortErr), 5000);
                     killFallback.unref?.();
                 };
+                let oneShotFatal = '';
                 const events = createPaintEventHandler(job, {
                     isStopped: () => Boolean(abortErr),
                     onYield: () => {
                         clearTimeout(killFallback);
                         killFallback = terminateWithEscalation(child, 1500);
+                    },
+                    onFinished: (fatal) => {
+                        if (fatal) oneShotFatal = fatal;
                     },
                 });
                 const timer = setTimeout(() => failAndWaitClose(new Error('Painting took too long')), Math.max(1000, deadline - Date.now()));
@@ -684,6 +756,9 @@ export function createPainter(o) {
                     if (abortErr) return reject(abortErr);
                     if (job.cancelled) return reject(new Error('Cancelled'));
                     if (code !== 0 && !job.results.length) return reject(events.formatExitError(code, errTail));
+                    if (oneShotFatal && !job.results.length) {
+                        return reject(new Error(redactJobError(job, oneShotFatal, { fallback: 'Painting failed' })));
+                    }
                     job.items = [];
                     resolve();
                 });
@@ -867,7 +942,9 @@ export function createPainter(o) {
                 job._yielded = false;
                 job.task = engine.enqueueExclusive({
                     user: job.user,
-                    keepWarm: keepWarmEnabled,
+                    keepWarm: keepWarmEnabled && !job.tryId,
+                    forceUnload: Boolean(job.tryId),
+                    coResideNeedGB: estimateCoResideNeedGB(job),
                     onReleaseWarm: useDaemon ? () => stopWarmDaemon({ force: false }) : null,
                     isCancelled: () => job.cancelled,
                     onPhase: (phase) => setPhase(job, phase),
@@ -954,16 +1031,13 @@ export function createPainter(o) {
                 try { fn(owner); } catch { /* non-fatal */ }
             }
             const count = evictMatchingJobs(job => job.user === owner);
-            if (warmDaemon && (warmDaemon.lastUser === owner || warmDaemon.lastTryId) && !hasActiveExclusivePaint() && !httpBusy) {
+            if (warmDaemon && warmDaemon.lastUser === owner && !hasActiveExclusivePaint() && !httpBusy) {
                 if (!engine?.releaseWarmExclusive?.()) void stopWarmDaemon({ force: true });
             }
             return count;
         },
         cancelFor(chat, { user, avatar = '', tryId } = {}) {
             evictMatchingJobs(job => matchesJob(job, { chat, user, avatar, tryId }));
-            if (tryId && warmDaemon && warmDaemon.lastTryId === tryId && !hasActiveExclusivePaint() && !httpBusy) {
-                if (!engine?.releaseWarmExclusive?.()) void stopWarmDaemon({ force: true });
-            }
         },
         killActiveChildren() {
             clearInterval(pruneTimer);

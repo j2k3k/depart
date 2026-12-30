@@ -3416,22 +3416,19 @@ rl.on('line', (line) => {
     assert.equal(restoreCalls, 2, 'swapModel from warm standby must load next.kcpps directly without restoring old model');
     assert.equal(painter.daemonActive, false);
 
-    // Paint 4 in a Try -> discarding the Try releases warm daemon & restores active story model (next.kcpps)!
+    // Paint 4 in a Try -> bypasses warm daemon (isolated one-shot child), never enters warm standby, and immediately restores active story model (next.kcpps)!
     const j4 = painter.start({
         user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Depart Try 9', tryId: 'try-priv-9',
         items: [{ id: 'p4', prompt: 'Private shot', seed: 14 }],
         save: (name) => `/api/relay/memory/try-priv-9/${name}`,
     });
     await waitPaintDone(j4);
-    await new Promise(r => setTimeout(r, 25));
-    assert.equal(engine.isWarmExclusive, true);
-    painter.cancelFor('Depart Try 9', { user: 'u1', avatar: 'A.png', tryId: 'try-priv-9' });
-    for (let i = 0; i < 100 && (engine.isWarmExclusive || painter.daemonActive || restoreCalls < 3); i++) {
+    for (let i = 0; i < 100 && restoreCalls < 3; i++) {
         await new Promise(r => setTimeout(r, 15));
     }
-    assert.equal(engine.isWarmExclusive, false, 'Discarding Try must exit warm painter standby');
-    assert.equal(painter.daemonActive, false, 'Discarding Try must shut down warm daemon');
-    assert.equal(restoreCalls, 3, 'Discarding Try must restore story model');
+    assert.equal(engine.isWarmExclusive, false, 'Try paint must never enter warm painter standby');
+    assert.equal(painter.daemonActive, false, 'Try paint must bypass warm daemon');
+    assert.equal(restoreCalls, 3, 'Try paint must immediately restore story model');
     assert.equal(loadedModel, 'koboldcpp/next-model');
 
     // Paint 5 -> explicit non-paint GPU handoff (e.g. local TTS onNeedGpu calling painter.releaseWarm())
@@ -4915,4 +4912,497 @@ test('B-STORY-2: fail-closed createAdminGuard across import-routes, relay/index,
         });
         assert.notEqual(adminRes.status, 403, `${method} ${pathname} must allow authenticated admin through fallback guard`);
     }
+});
+
+test('Tier 1 Lane 2: Try warmDaemon bypass, cross-user daemon recycle, co-residency gate, narrowed T.settle, hasOtherTenantWaiter, painter.py keep() skip & web painter.js', async (t) => {
+    const { createEngine } = await import('../server/relay/engine.mjs');
+    const { createKcppAdmin } = await import('../server/relay/kcpp-admin.mjs');
+    const { createPainter } = await import('../server/relay/painter.mjs');
+    const { createStore } = await import('../web/js/store.js');
+    const { createPainterController } = await import('../web/js/painter.js');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-p1-painter-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Try warmDaemon bypass (isolated one-shot with stderr: 'ignore') + cross-user warmDaemon recycle + co-residency gate
+    const probePath = path.join(tmp, 'probe.jsonl');
+    const scriptPath = path.join(tmp, 'fake_p1_painter.mjs');
+    fs.writeFileSync(scriptPath, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const probePath = ${JSON.stringify(probePath)};
+const isDaemon = process.argv.includes('--daemon');
+const jpgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
+
+function emit(obj) {
+    process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+function handleJob(msg) {
+    let stderrCharDev = false;
+    try { stderrCharDev = fs.fstatSync(2).isCharacterDevice(); } catch { /* ignore */ }
+    fs.appendFileSync(probePath, JSON.stringify({
+        pid: process.pid,
+        daemon: isDaemon,
+        stderrCharDev,
+        ids: (msg.items || []).map(x => x.id),
+    }) + '\\n');
+    emit({ event: 'loaded', seconds: 0.01 });
+    for (const it of msg.items || []) {
+        emit({ event: 'done', id: it.id, seconds: 0.01, jpeg: jpgB64, engine: 'FakeP1' });
+    }
+    emit({ event: 'finished', seconds: 0.02 });
+}
+
+if (isDaemon) {
+    emit({ event: 'ready' });
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const msg = JSON.parse(trimmed);
+        if (msg.cmd === 'shutdown') {
+            emit({ event: 'bye' });
+            process.exit(0);
+        }
+        handleJob(msg);
+    });
+} else {
+    const chunks = [];
+    process.stdin.on('data', c => chunks.push(c));
+    process.stdin.on('end', () => {
+        handleJob(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        process.exit(0);
+    });
+}
+`);
+
+    let loadedModel = 'koboldcpp/Main-Story-Model';
+    let unloadCalls = 0;
+    let restoreCalls = 0;
+    let availGB = 16;
+    let holdCompletion = null;
+    const mockKcpp = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', async () => {
+            let body = {};
+            try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* ignore */ }
+            const sendJson = (obj) => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(obj));
+            };
+            if (req.url === '/api/v1/model') return sendJson({ result: loadedModel });
+            if (req.url === '/api/extra/perf') return sendJson({ idle: true, queue: 0, total_gens: 1, quiet: true });
+            if (req.url === '/api/admin/reload_config') {
+                if (body.filename === 'unload_model') {
+                    unloadCalls++;
+                    loadedModel = 'koboldcpp/Inactive';
+                } else {
+                    restoreCalls++;
+                    loadedModel = 'koboldcpp/Main-Story-Model';
+                }
+                return sendJson({ success: true });
+            }
+            if (req.url === '/v1/completions') {
+                if (holdCompletion) {
+                    const p = holdCompletion;
+                    holdCompletion = null;
+                    await p;
+                }
+                return sendJson({ choices: [{ text: 'Story ok.' }] });
+            }
+            sendJson({ ok: true });
+        });
+    });
+    await new Promise(r => mockKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => { mockKcpp.closeAllConnections?.(); mockKcpp.close(() => r()); }));
+
+    const engine = createEngine({
+        backend: 'koboldcpp',
+        kcppPort: mockKcpp.address().port,
+        adminPassword: () => 'pw',
+        protectTries: false,
+        memory: async () => availGB,
+        timing: { unload: 3000, load: 3000, holdMax: 5000, settle: 5, poll: 10 },
+        log: () => {},
+    });
+    await engine.listen();
+    t.after(() => engine.close());
+
+    const unknownModelDir = path.join(tmp, 'unknown-model');
+    fs.mkdirSync(unknownModelDir, { recursive: true });
+    const painter = createPainter({
+        engine,
+        adminPassword: () => 'pw',
+        provider: 'mflux',
+        python: process.execPath,
+        script: scriptPath,
+        daemonScript: true,
+        keepWarm: true,
+        model: unknownModelDir,
+        log: () => {},
+    });
+    t.after(() => painter.close());
+
+    const waitEnded = async (jid, user) => {
+        for (let i = 0; i < 200; i++) {
+            const st = painter.status(jid, user);
+            if (st?.endedAt) return st;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        throw new Error(`Paint ${jid} timed out`);
+    };
+    const readProbes = () => fs.readFileSync(probePath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+
+    // 1a. Cross-user warmDaemon recycle: u1 reuses daemon across 2 jobs; u2 recycles to a fresh daemon PID
+    const u1a = painter.start({ user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S', items: [{ id: 'u1-a', prompt: 'One', seed: 1 }], save: n => `/user/images/A/${n}` });
+    assert.equal((await waitEnded(u1a, 'u1')).phase, 'done');
+    const u1b = painter.start({ user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S', items: [{ id: 'u1-b', prompt: 'Two', seed: 2 }], save: n => `/user/images/A/${n}` });
+    assert.equal((await waitEnded(u1b, 'u1')).phase, 'done');
+    const u2a = painter.start({ user: 'u2', role: 'admin', avatar: 'A.png', chat: 'S', items: [{ id: 'u2-a', prompt: 'Three', seed: 3 }], save: n => `/user/images/A/${n}` });
+    assert.equal((await waitEnded(u2a, 'u2')).phase, 'done');
+
+    const probesAfterUsers = readProbes();
+    assert.equal(probesAfterUsers[0].daemon, true);
+    assert.equal(probesAfterUsers[1].daemon, true);
+    assert.equal(probesAfterUsers[1].pid, probesAfterUsers[0].pid, 'same user must reuse warm daemon');
+    assert.equal(probesAfterUsers[2].daemon, true);
+    assert.notEqual(probesAfterUsers[2].pid, probesAfterUsers[0].pid, 'different user must recycle warm daemon');
+
+    // 1b. Try paint bypasses warmDaemon completely -> isolated one-shot child with stderr: 'ignore'
+    const tryJob = painter.start({
+        user: 'u2', role: 'admin', avatar: 'A.png', chat: 'Depart Try 1', tryId: 'try-iso-1',
+        items: [{ id: 'try-1', prompt: 'Private scene', seed: 4 }],
+        save: n => `/api/relay/memory/try-iso-1/${n}`,
+    });
+    assert.equal((await waitEnded(tryJob, 'u2')).phase, 'done');
+    for (let i = 0; i < 80 && (engine.isWarmExclusive || painter.daemonActive || !engine.isLoaded(loadedModel)); i++) {
+        await new Promise(r => setTimeout(r, 15));
+    }
+    const tryProbe = readProbes().at(-1);
+    assert.equal(tryProbe.ids[0], 'try-1');
+    assert.equal(tryProbe.daemon, false, 'Try paint must bypass warmDaemon and run one-shot');
+    if (process.platform !== 'win32') {
+        assert.equal(tryProbe.stderrCharDev, true, 'Try one-shot paint must spawn with stderr: ignore');
+    }
+    assert.equal(painter.daemonActive, false, 'warmDaemon must be stopped for Try paint');
+    assert.equal(engine.isWarmExclusive, false, 'Try paint must not linger in warm standby');
+
+    // 2. Co-residency gate: Z-Image-Turbo-4bit on 48 GB (16 GB free >= 7.5 + 4) -> 0 unloads/restores & immediate release
+    const zSpec = { name: 'Z-Image-Turbo-4bit', path: '/fake/Z-Image-Turbo-4bit', kind: 'z-image-turbo', quantize: null };
+    const qwenSpec = { name: 'Qwen-Image 2.1 Turbo', path: '/fake/qwen21', kind: 'qwen-image-2.1-turbo', quantize: 8 };
+    const heavy8BitSpec = { name: 'Z-Image-Turbo-8bit', path: '/fake/Z-Image-Turbo-8bit', kind: 'z-image-turbo', quantize: 8 };
+    const zOtherSpec = { name: 'Z-Image-4bit-Alt', path: '/fake/Z-Image-4bit-Alt', kind: 'z-image', quantize: 4 };
+
+    const waitRestore = async (expectedRestores) => {
+        painter.releaseWarm();
+        for (let i = 0; i < 100 && (engine.isWarmExclusive || painter.daemonActive || restoreCalls < expectedRestores); i++) {
+            await new Promise(r => setTimeout(r, 15));
+        }
+    };
+
+    const unloads0 = unloadCalls;
+    const restores0 = restoreCalls;
+    availGB = 16;
+    const zJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'co-z1', prompt: 'Co-resident shot', seed: 10, image_model: zSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(zJob, 'u1')).phase, 'done');
+    for (let i = 0; i < 50 && (engine.busy || painter.daemonActive); i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(unloadCalls, unloads0, 'Z-Image-Turbo-4bit with 16 GB free must skip KoboldCpp unload');
+    assert.equal(restoreCalls, restores0, 'Co-resident paint must skip KoboldCpp restore');
+    assert.equal(engine.isWarmExclusive, false, 'Co-resident paint must release EXCLUSIVE_HOLD immediately');
+    assert.equal(painter.daemonActive, false, 'Co-resident paint must stop warmDaemon cleanly in finally');
+
+    // Qwen-Image-2.1 -> fail-closed unload even with 16 GB free
+    const qJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'un-q1', prompt: 'Qwen shot', seed: 11, image_model: qwenSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(qJob, 'u1')).phase, 'done');
+    assert.equal(unloadCalls, unloads0 + 1, 'Qwen-Image-2.1 must always unload KoboldCpp');
+    await waitRestore(restores0 + 1);
+
+    // 8-bit image model -> fail-closed unload even with 16 GB free
+    const lJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'un-l1', prompt: 'Heavy 8-bit shot', seed: 12, image_model: heavy8BitSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(lJob, 'u1')).phase, 'done');
+    assert.equal(unloadCalls, unloads0 + 2, '8-bit image models must always unload KoboldCpp');
+    await waitRestore(restores0 + 2);
+
+    // Multi-model batch -> fail-closed unload
+    const mJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [
+            { id: 'un-m1', prompt: 'One', seed: 13, image_model: zSpec },
+            { id: 'un-m2', prompt: 'Two', seed: 14, image_model: zOtherSpec },
+        ],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(mJob, 'u1')).phase, 'done');
+    assert.equal(unloadCalls, unloads0 + 3, 'Multi-model batch must always unload KoboldCpp');
+    await waitRestore(restores0 + 3);
+
+    // Low RAM (10 GB < 7.5 + 4 = 11.5 GB) -> unload even for Z-Image-Turbo-4bit
+    availGB = 10;
+    const lowJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'un-low', prompt: 'Low RAM', seed: 15, image_model: zSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(lowJob, 'u1')).phase, 'done');
+    assert.equal(unloadCalls, unloads0 + 4, 'Low free RAM must unload KoboldCpp');
+    await waitRestore(restores0 + 4);
+
+    // Try with Z-Image-Turbo-4bit and 16 GB free -> still unloads (Try never co-resides!)
+    availGB = 16;
+    const zTryJob = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'Depart Try 2', tryId: 'try-z-2',
+        items: [{ id: 'un-tryz', prompt: 'Try Z-Image', seed: 16, image_model: zSpec }],
+        save: n => `/api/relay/memory/try-z-2/${n}`,
+    });
+    assert.equal((await waitEnded(zTryJob, 'u1')).phase, 'done');
+    for (let i = 0; i < 80 && restoreCalls < restores0 + 5; i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(unloadCalls, unloads0 + 5, 'Try paint must always unload KoboldCpp');
+    assert.equal(restoreCalls, restores0 + 5, 'Try paint must immediately restore KoboldCpp');
+
+    // 3. Narrowed T.settle: 150ms on unload and verified-inactive restoreModel vs full T.settle on default A->B swap
+    let fakeAdminModel = 'koboldcpp/Model-A';
+    const admin = createKcppAdmin({
+        requestJson: async (_ep, opts) => {
+            fakeAdminModel = opts?.body?.filename === 'unload_model' ? 'koboldcpp/Inactive' : 'koboldcpp/Model-A';
+            return { ok: true, json: { success: true } };
+        },
+        modelName: async () => fakeAdminModel,
+        isLoaded: (name) => !!name && !/inactive/i.test(name),
+        adminPassword: () => 'pw',
+        memory: async () => 32,
+        log: () => {},
+        timing: { settle: 500, poll: 15, unload: 2000, load: 2000 },
+    });
+    await admin.reload('unload_model');
+    const tUnload = Date.now();
+    await admin.waitModel(false, 2000, { settleMs: 150 });
+    const unloadMs = Date.now() - tUnload;
+    assert.ok(unloadMs >= 130 && unloadMs < 400, `narrowed unload settle should be ~150ms (got ${unloadMs}ms)`);
+
+    const tRestore = Date.now();
+    assert.equal(await admin.restoreModel(), true);
+    const restoreMs = Date.now() - tRestore;
+    assert.ok(restoreMs >= 130 && restoreMs < 400, `restoreModel settle should be ~150ms (got ${restoreMs}ms)`);
+
+    const tSwap = Date.now();
+    await admin.waitModel(true, 2000);
+    const swapMs = Date.now() - tSwap;
+    assert.ok(swapMs >= 460, `default A->B swap settle must preserve full T.settle=500ms (got ${swapMs}ms)`);
+
+    // 4. scheduler.hasOtherTenantWaiter(user)
+    let releaseHold;
+    holdCompletion = new Promise(r => { releaseHold = r; });
+    const activeTurn = engine.complete({
+        body: { prompt: 'Hold slot', max_tokens: 8, stream: false },
+        ctx: { user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S' },
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(engine.hasOtherTenantWaiter('u1'), false);
+
+    const sameUserCtrl = new AbortController();
+    const sameUserQueued = engine.complete({
+        body: { prompt: 'Same tenant', max_tokens: 8, stream: false },
+        ctx: { user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S' },
+        signal: sameUserCtrl.signal,
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(engine.hasOtherTenantWaiter('u1'), false, 'same-tenant queued waiter must return false');
+    assert.equal(engine.hasOtherTenantWaiter('u2'), true, 'different-tenant check must see u1 waiter');
+
+    const otherUserCtrl = new AbortController();
+    const otherUserQueued = engine.complete({
+        body: { prompt: 'Other tenant', max_tokens: 8, stream: false },
+        ctx: { user: 'u2', role: 'member', avatar: 'A.png', chat: 'S2' },
+        signal: otherUserCtrl.signal,
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(engine.hasOtherTenantWaiter('u1'), true, 'queued u2 waiter must be detected for u1');
+
+    otherUserCtrl.abort();
+    await otherUserQueued;
+    assert.equal(engine.hasOtherTenantWaiter('u1'), false, 'aborted other-tenant waiter must clear immediately');
+    sameUserCtrl.abort();
+    await sameUserQueued;
+    releaseHold();
+    await (await activeTurn).text();
+
+    // 5. server/relay/painter.py keep() skips _pic decode unless item['_need_pic'] is truthy
+    const painterPy = path.resolve(TESTS_DIR, '../server/relay/painter.py');
+    const pyKeep = spawnSync('python3', ['-c', `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location('painter', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+opens = []
+fake_pil = types.ModuleType('PIL')
+class FakeDecoded:
+    def load(self):
+        opens.append('load')
+class FakeImageMod:
+    @staticmethod
+    def open(bio):
+        opens.append('open')
+        return FakeDecoded()
+fake_pil.Image = FakeImageMod
+sys.modules['PIL'] = fake_pil
+
+class FakeSrc:
+    def convert(self, mode):
+        return self
+    def save(self, buf, fmt, **kw):
+        buf.write(b'\\xff\\xd8\\xff\\xe0test\\xff\\xd9')
+
+it_plain = {'_need_pic': False, '_pic': 'stale'}
+mod.keep(it_plain, FakeSrc(), 90)
+it_edit = {'_need_pic': True}
+mod.keep(it_edit, FakeSrc(), 90)
+print(json.dumps({
+    'plain_has_jpeg': bool(it_plain.get('_jpeg')),
+    'plain_has_pic': '_pic' in it_plain,
+    'edit_has_pic': '_pic' in it_edit,
+    'opens': opens,
+}))
+`, painterPy], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(pyKeep.status, 0, `painter.py keep() test failed: ${pyKeep.stderr}`);
+    const pyKeepOut = JSON.parse(pyKeep.stdout.trim());
+    assert.equal(pyKeepOut.plain_has_jpeg, true);
+    assert.equal(pyKeepOut.plain_has_pic, false, 'keep() must skip _pic decode when no edit pass is needed');
+    assert.equal(pyKeepOut.edit_has_pic, true, 'keep() must decode _pic when _need_pic is True');
+    assert.deepEqual(pyKeepOut.opens, ['open', 'load'], 'PIL.Image.open must run only once for the edit item');
+
+    // 6. web/js/painter.js: refreshImageModels dedup, checkPaintReady ping skip & progressive onItemDone
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'ProgressiveStory',
+        character: { name: 'Narrator' },
+        book: 'Chat Book ProgressiveStory',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character',
+                    depart_looks: 'copper curls',
+                    depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                },
+            },
+        },
+        lines: [{ chat_metadata: { depart: { title: 'ProgressiveStory', worldRules: { enabled: true, painter: { lorasFile: 'a.json' } } } } }],
+    });
+    let listCalls = 0;
+    let pingCalls = 0;
+    let pollStep = 0;
+    let startedIds = [];
+    const stagedHex = (n) => `api/relay/paint/staged/${String(n).padStart(32, '0')}.jpg`;
+    const webPainter = createPainterController({
+        store,
+        api: {
+            listImageModels: async () => {
+                listCalls++;
+                await new Promise(r => setTimeout(r, 15));
+                return { standard: [{ id: 'qwen', kind: 'qwen-image-2.1-turbo', supportsRefs: true, maxRefs: 6 }], nsfw: [] };
+            },
+            paintPing: async () => {
+                pingCalls++;
+                await new Promise(r => setTimeout(r, 15));
+                return { available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 6, loraChars: [] };
+            },
+            paintStart: async (req) => {
+                startedIds = req.items.map(x => x.id);
+                pollStep = 0;
+                return { job: 'prog-1' };
+            },
+            paintStatus: async () => {
+                pollStep++;
+                if (pollStep === 1) {
+                    return {
+                        phase: 'painting', done: 1, total: 2, etaSeconds: 10,
+                        results: [{ id: startedIds[0], url: stagedHex(1), seed: 1 }],
+                        failed: [],
+                    };
+                }
+                return {
+                    phase: 'done', endedAt: Date.now(), done: 2, total: 2, etaSeconds: 0,
+                    results: [
+                        { id: startedIds[0], url: stagedHex(1), seed: 1 },
+                        { id: startedIds[1], url: stagedHex(2), seed: 2 },
+                    ],
+                    failed: [],
+                };
+            },
+            paintCancel: async () => ({ ok: true, results: [] }),
+        },
+        toast: () => {},
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        persistStory: async () => ({ ok: true }),
+        persistBook: async () => ({ ok: true }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 5,
+    });
+
+    // Concurrent refreshImageModels deduplicates to 1 listImageModels + 1 paintPing
+    await Promise.all([webPainter.refreshImageModels(), webPainter.refreshImageModels()]);
+    assert.equal(listCalls, 1, 'concurrent refreshImageModels must deduplicate listImageModels');
+    assert.equal(pingCalls, 1, 'concurrent refreshImageModels must deduplicate paintPing');
+
+    // Progressive onItemDone + checkPaintReady skip (lorasFile unchanged -> pingCalls stays 1!)
+    const slots = webPainter.getExpressionSlots().slice(0, 2);
+    const midPollSnapshots = [];
+    await webPainter.paintMissingExpressions(0, slots, () => {
+        midPollSnapshots.push({
+            staged: Object.keys(webPainter.getStagedPoses('', 0)),
+            busy: webPainter.busyPoseKeys('', 0),
+        });
+    });
+    assert.equal(pingCalls, 1, 'checkPaintReady must skip redundant paintPing when checked and lorasFile unchanged');
+    assert.ok(
+        midPollSnapshots.some(s => s.staged.includes(slots[0].key) && !s.busy.includes(slots[0].key) && s.busy.includes(slots[1].key)),
+        'first tile must render progressively and leave busySlots while second tile is still painting',
+    );
+    assert.equal(Object.keys(webPainter.getStagedPoses('', 0)).length, 2);
+
+    // Changing lorasFile invalidates cached paintPing
+    store.getMeta().worldRules.painter.lorasFile = 'b.json';
+    await webPainter.paintMissingExpressions(0, slots.slice(0, 1), () => {});
+    assert.equal(pingCalls, 2, 'changing lorasFile must re-run paintPing in checkPaintReady');
+
+    // Tier 2 painter.py generate_with_custom output_resolution check (Z-Image omits; Qwen 2.1 ref-edit matches target area)
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const pyRes = spawnSync(pyBin, ['-c', `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("painter_mod", ${JSON.stringify(path.resolve(TESTS_DIR, '../server/relay/painter.py'))})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+calls = []
+class FakeModel:
+    def generate_image(self, **kw):
+        calls.append(kw)
+        return "ok"
+mod.generate_with_custom(FakeModel(), {"kind": "z-image-turbo"}, {"seed": 1, "width": 768, "height": 768, "steps": 9}, "lighthouse")
+mod.generate_with_custom(FakeModel(), {"kind": "qwen-image-2.1-turbo"}, {"seed": 2, "width": 768, "height": 1024, "steps": 8}, "portrait", image_paths=["ref.jpg"])
+mod.generate_with_custom(FakeModel(), {"kind": "qwen-image-2.1"}, {"seed": 3, "width": 768, "height": 1024, "steps": 8}, "portrait", image_paths=["ref.jpg"])
+print(json.dumps(calls))
+`], { encoding: 'utf8' });
+    assert.equal(pyRes.status, 0, `painter.py generate_with_custom failed: ${pyRes.stderr}`);
+    const pyCalls = JSON.parse(pyRes.stdout.trim());
+    assert.equal('output_resolution' in pyCalls[0], false, 'Z-Image must not pass output_resolution');
+    assert.equal(pyCalls[1].output_resolution, 896, 'Qwen 2.1 Turbo 768x1024 ref edit must pass output_resolution=896');
+    assert.equal(pyCalls[2].output_resolution, 896, 'Qwen 2.1 768x1024 ref edit must pass output_resolution=896');
 });

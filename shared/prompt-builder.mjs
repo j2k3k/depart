@@ -18,7 +18,7 @@ import {
 } from './lib/model-capabilities.js';
 import { scanStoryCards, substituteMacros } from './story-cards.mjs';
 import {
-    BANK_HEADING, SAMPLER_PRESETS, FAITHFUL_SAMPLERS, ROLE,
+    BANK_HEADING, SAMPLER_PRESETS, FAITHFUL_SAMPLERS, ROLE, STORY_BUFFER,
 } from './prompt-presets.mjs';
 import {
     renderStoryString, buildDepartPromptBlocks, resolveSteadyWindow, injectInChatPrompts,
@@ -335,6 +335,7 @@ export async function buildStoryRequest({
     maxTokens = 500,
     tokenPadding = 64,
     extraHistory = 0,
+    nCtx = 0,
     coldStory = false,
     wiSettings = {},
     books = {},
@@ -367,8 +368,9 @@ export async function buildStoryRequest({
     const isolate = !!meta.isolate;
     const charName = character.name || 'Depart Narrator';
     const isContinue = generationType === 'continue';
+    const effectiveNCtx = Number(nCtx || capabilities?.nCtx || modelState?.capabilities?.nCtx || (maxContext + extraHistory));
     const { effectiveModelState, caps } = resolveEffectiveCaps({
-        modelName, modelState, capabilities, chatTemplate, nCtx: maxContext + extraHistory,
+        modelName, modelState, capabilities, chatTemplate, nCtx: effectiveNCtx,
     });
     const gemma4 = isModelFamily('gemma4', { ...effectiveModelState, capabilities: caps }, modelName);
     const qwen4 = isModelFamily('qwen4', { ...effectiveModelState, capabilities: caps }, modelName);
@@ -385,6 +387,7 @@ export async function buildStoryRequest({
     const contextBudget = maxContext + extraHistory - maxTokens;
     const steady = resolveSteadyWindow({
         chat, meta, generationType, windowStats, contextBudget, baseBudget,
+        effectiveNCtx, maxTokens, tokenPadding,
         steadyWindow: settings.steadyWindow !== false,
         memoryEnabled: settings.memoryEnabled !== false,
         memorizedThrough,
@@ -459,11 +462,12 @@ export async function buildStoryRequest({
     });
 
     const injections = [];
-    if (blocks.bank) injections.push({ key: 'depart_bank', depth: 1, role: ROLE.SYSTEM, value: blocks.bank, dynamic: true });
+    const dynamicBank = [blocks.bank, wi.cardContinuityNotes].filter(Boolean).join('\n\n');
+    if (dynamicBank) injections.push({ key: 'depart_bank', depth: 1, role: ROLE.SYSTEM, value: dynamicBank, dynamic: true });
     const fullNote = [wi.ANTopEntries.join('\n'), notePrompt, wi.ANBottomEntries.join('\n')].join('\n').replace(/^\n+|\n+$/g, '');
-    if (fullNote) injections.push({ key: '1_authors_note', depth: noteDepth, role: noteRole, value: fullNote });
+    if (fullNote) injections.push({ key: '1_authors_note', depth: noteDepth, role: noteRole, value: fullNote, ...(noteDepth <= 4 ? { dynamic: true } : {}) });
     for (const d of wi.WIDepthEntries) {
-        injections.push({ key: `2_card_depth_${d.depth}_${d.role}`, depth: d.depth, role: d.role, value: d.entries.join('\n') });
+        injections.push({ key: `2_card_depth_${d.depth}_${d.role}`, depth: d.depth, role: d.role, value: d.entries.join('\n'), ...(d.depth <= 4 ? { dynamic: true } : {}) });
     }
 
     const { messages: injectedChat, injectedIndices: rawInjectedIndices } = injectInChatPrompts(
@@ -496,7 +500,10 @@ export async function buildStoryRequest({
     if (continueTail) basePieces.push(formatTurnSnippet(continueTail.role, continueTail.content, caps));
     if (cleanFinal) basePieces.push(formatTurnSnippet('system', cleanFinal, caps));
 
-    const historyLimit = coldStory ? baseBudget : contextBudget;
+    const lagHeadroom = (!coldStory && steady.pin !== null && effectiveNCtx > 0)
+        ? Math.max(contextBudget, Math.min(contextBudget + STORY_BUFFER, effectiveNCtx - maxTokens - tokenPadding))
+        : contextBudget;
+    const historyLimit = coldStory ? baseBudget : lagHeadroom;
     const budgeted = await budgetTurnEntries(chatTurns, injectedPositions, {
         baseTokens: (await countTokens(basePieces.join(''))) + tokenPadding,
         historyLimit,
@@ -571,9 +578,12 @@ export async function buildStoryRequest({
         gemma4: appliedGemma, extraStopStrings: extraStops,
     });
 
+    const rawTruncation = historyLimit > contextBudget
+        ? Math.max(maxContext + extraHistory, historyLimit + maxTokens + tokenPadding)
+        : (maxContext + extraHistory);
     const params = buildGenerationParams({
         prompt: rendered.prompt,
-        maxTokens, maxContext, truncationLength: maxContext + extraHistory,
+        maxTokens, maxContext, truncationLength: effectiveNCtx > 0 ? Math.min(rawTruncation, effectiveNCtx) : rawTruncation,
         samplers, apiType, apiServer, stopStrings, nameBreakers, bannedStrings, stream,
         qwen4ProfileName: qwen4Prof, isQwen4Model: qwen4,
         totalSlots: caps.totalSlots || 0, tryContext,

@@ -20,7 +20,11 @@ import { createDepartServer } from '../server/app.mjs';
 import { buildSignedGateHeaders } from '../server/gate/identity.mjs';
 import { filterRemoteModels, renderAiTab } from '../web/js/tools-ai.js';
 import { renderMemoryTab } from '../web/js/tools-memory.js';
-import { parseSseChunk } from '../web/js/stream.js';
+import { parseSseChunk, streamRelayTurn, resumePendingTurn } from '../web/js/stream.js';
+import { createLlmBackend } from '../server/relay/llm-backend.mjs';
+import { createFrontDoor } from '../server/relay/front-door.mjs';
+import { createKvBorrowCache } from '../server/relay/memory-cache.mjs';
+import { createTurnRunner } from '../web/js/turn-runner.js';
 import { rawHttpReq } from './lib/fixtures.mjs';
 
 function makeMockStream(chunks) {
@@ -1658,4 +1662,695 @@ test('B-STORY-1: isEffectiveRouteRemote unifies turn-runner & session-flow with 
     assert.equal(isEffectiveRouteRemote({ mode: 'local' }), false);
     assert.equal(isEffectiveRouteRemote({ apiEnabled: true, localAvailable: true, storyRoute: 'api', remoteTries: false }, { isTry: true }), false);
     assert.equal(isEffectiveRouteRemote({ apiEnabled: true, localAvailable: true, storyRoute: 'api', remoteTries: true }, { isTry: true }), true);
+});
+
+test('P0-1: streamPost records true streaming ttftMs on first non-empty SSE data chunk (and header timing for non-streaming)', async () => {
+    const srv = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', c => { raw += c.toString('utf8'); });
+        req.on('end', () => {
+            const body = JSON.parse(raw || '{}');
+            if (body.stream) {
+                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                setTimeout(() => {
+                    res.write(': keep-alive\n\n');
+                    setTimeout(() => {
+                        res.write('data:   \n\n');
+                        setTimeout(() => {
+                            res.write('data: {"choices":[{"text":"First token."}]}\n\n');
+                            res.write('data: [DONE]\n\n');
+                            res.end();
+                        }, 70);
+                    }, 25);
+                }, 25);
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ choices: [{ text: 'Plain reply.' }] }));
+        });
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const backend = createLlmBackend({ port: srv.address().port, backend: 'koboldcpp' });
+    try {
+        let sseMetrics = null;
+        const sseRes = await backend.streamPost('/v1/completions', Buffer.from(JSON.stringify({ prompt: 'Hi', stream: true })), {
+            stream: true,
+            onComplete: (m) => { sseMetrics = m; },
+        });
+        const sseText = await sseRes.text();
+        await sseRes.done;
+        assert.ok(sseText.includes('First token.'));
+        assert.ok(sseMetrics && sseMetrics.ttftMs >= 95, `streaming ttftMs must wait for first non-empty SSE data chunk (got ${sseMetrics?.ttftMs}ms)`);
+
+        let plainMetrics = null;
+        const plainRes = await backend.streamPost('/v1/completions', Buffer.from(JSON.stringify({ prompt: 'Hi', stream: false })), {
+            stream: false,
+            onComplete: (m) => { plainMetrics = m; },
+        });
+        await plainRes.text();
+        await plainRes.done;
+        assert.ok(plainMetrics && Number.isInteger(plainMetrics.ttftMs) && plainMetrics.ttftMs >= 0);
+    } finally {
+        backend.destroy();
+        await new Promise(r => srv.close(r));
+    }
+});
+
+test('KV abort-restore, Try/tenant guards, 60m warm TTL, warm-only canPredict, and fg helper priority', async () => {
+    // 1. memory-cache finish(false, canRestore) restores KV slot when aborted helper becomes idle without incrementing total_gens
+    {
+        const kv = createKvBorrowCache();
+        let perfCalls = 0;
+        let loadCalls = 0;
+        let clearCalls = 0;
+        let saved = false;
+        const fakeKcpp = async (url) => {
+            if (url === '/api/extra/perf') {
+                perfCalls++;
+                // Initial borrow check is idle; first post-abort poll is busy; second post-abort poll is idle with unchanged total_gens
+                const isIdle = perfCalls === 1 || perfCalls >= 3;
+                return { ok: true, json: { idle: isIdle, queue: 0, quiet: true, total_gens: 5 } };
+            }
+            if (url === '/api/v1/model') return { ok: true, json: { result: 'koboldcpp/test-gemma' } };
+            if (url === '/api/admin/check_state') {
+                return {
+                    ok: true,
+                    json: {
+                        success: true,
+                        old_states: [saved ? { tokens: 4096, size: 1024 * 1024 } : { tokens: 0, size: 0 }],
+                        new_tokens: 4096,
+                        new_state_size: 1024 * 1024,
+                    },
+                };
+            }
+            if (url === '/api/admin/save_state') { saved = true; return { ok: true, json: { success: true, new_tokens: 4096, new_state_size: 1024 * 1024 } }; }
+            if (url === '/api/admin/load_state') { loadCalls++; return { ok: true, json: { success: true, new_tokens: 4096 } }; }
+            if (url === '/api/admin/clear_state') { saved = false; clearCalls++; return { ok: true, json: { success: true } }; }
+            return { ok: false, json: null };
+        };
+        let aborted = false;
+        const finish = await kv.borrow(fakeKcpp, async () => 32, () => !aborted, null, { canRestore: () => true });
+        assert.equal(typeof finish, 'function');
+        aborted = true;
+        const restored = await finish(false);
+        assert.equal(restored, true, 'aborted helper must restore slot 0 when canRestore() holds');
+        assert.equal(loadCalls, 1);
+        assert.equal(clearCalls, 1);
+    }
+
+    // 2. front-door: abort-restore KV hit vs cross-tenant waiter skip vs fg priority tier & isStoryWarm()
+    {
+        let gens = 1;
+        let slotSaved = false;
+        let loadCount = 0;
+        let clearCount = 0;
+        let helperBusy = false;
+        const heldHelperRes = [];
+        const kcppSrv = http.createServer((req, res) => {
+            let raw = '';
+            req.on('data', c => { raw += c.toString('utf8'); });
+            req.on('end', () => {
+                const body = raw ? (() => { try { return JSON.parse(raw); } catch { return {}; } })() : {};
+                if (req.url === '/api/extra/perf') {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ idle: !helperBusy, queue: 0, quiet: true, total_gens: gens }));
+                }
+                if (req.url === '/api/v1/model') {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ result: 'koboldcpp/test-gemma' }));
+                }
+                if (req.url === '/api/admin/check_state') {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        success: true,
+                        old_states: [slotSaved ? { tokens: 4096, size: 1024 * 1024 } : { tokens: 0, size: 0 }],
+                        new_tokens: 4096,
+                        new_state_size: 1024 * 1024,
+                    }));
+                }
+                if (req.url === '/api/admin/save_state') {
+                    slotSaved = true;
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, new_tokens: 4096, new_state_size: 1024 * 1024 }));
+                }
+                if (req.url === '/api/admin/load_state') {
+                    loadCount++;
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, new_tokens: 4096 }));
+                }
+                if (req.url === '/api/admin/clear_state') {
+                    slotSaved = false;
+                    clearCount++;
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true }));
+                }
+                if (req.url === '/api/extra/abort') {
+                    setTimeout(() => { helperBusy = false; }, 20);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true }));
+                }
+                if (req.url === '/v1/completions' && body.stream) {
+                    gens++;
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write('data: {"choices":[{"text":"Story line."}]}\n\n');
+                    res.write('data: [DONE]\n\n');
+                    return res.end();
+                }
+                if (req.url === '/v1/completions' && body.prompt === 'HOLD_FOR_ABORT') {
+                    helperBusy = true;
+                    heldHelperRes.push(res);
+                    return;
+                }
+                gens++;
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ choices: [{ text: 'Helper done.' }] }));
+            });
+        });
+        await new Promise(r => kcppSrv.listen(0, '127.0.0.1', r));
+
+        const door = { holding: false, active: 0, cache: new Map(), listening: true };
+        const acquiredTiers = [];
+        let otherTenantWaiting = false;
+        const scheduler = {
+            door,
+            acquireActive() { door.active++; },
+            releaseActive() { door.active = Math.max(0, door.active - 1); },
+            acquireSlot({ tier }) {
+                acquiredTiers.push(tier);
+                door.active++;
+                return Promise.resolve({ status: 'admitted', release() { door.active = Math.max(0, door.active - 1); } });
+            },
+            hasSlotHolder: () => false,
+            hasOtherTenantWaiter: () => otherTenantWaiting,
+            waitingCount: () => 0,
+            kick() {},
+            close() {},
+        };
+        const backend = createLlmBackend({
+            port: kcppSrv.address().port,
+            backend: 'koboldcpp',
+            adminPassword: () => 'pw',
+            memory: async () => 32,
+        });
+        const front = createFrontDoor({
+            options: { kvBorrow: true },
+            backend,
+            scheduler,
+            kvCache: createKvBorrowCache(),
+            log: () => {},
+            timing: { holdMax: 5000, scrubAfter: 5000 },
+            isClosing: () => false,
+            recover: async () => {},
+        });
+
+        try {
+            assert.equal(front.isStoryWarm(), false, 'cold boot must not be warm');
+            assert.equal(front.getStatus().storyWarm, false);
+
+            // Warm story turn (> 2000 chars)
+            const storyRes = await front.complete({
+                body: { prompt: 'P'.repeat(2200), stream: true, max_tokens: 64 },
+                ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'S1' },
+            });
+            await storyRes.text();
+            await storyRes.done;
+            assert.equal(front.isStoryWarm(), true);
+            assert.equal(front.getStatus().storyWarm, true);
+
+            // Aborted helper restores KV slot and keeps story warm
+            const abortCtl = new AbortController();
+            const helperP = front.complete({
+                body: { prompt: 'HOLD_FOR_ABORT', stream: false, max_tokens: 64 },
+                ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'S1' },
+                memoryWork: true,
+                priority: 'bg',
+                telemetry: { kind: 'helper' },
+                signal: abortCtl.signal,
+            });
+            for (let i = 0; i < 40 && !helperBusy; i++) await new Promise(r => setTimeout(r, 10));
+            abortCtl.abort();
+            const abortedRes = await helperP;
+            assert.equal(abortedRes.status, 499);
+            assert.equal(loadCount, 1, 'aborted helper must restore story KV slot 0');
+            assert.equal(clearCount, 1);
+            assert.equal(front.isStoryWarm(), true, 'story must remain warm after KV abort-restore');
+
+            // Cross-tenant waiter arriving mid-flight blocks abort-restore (skips load_state, still clears slot 0)
+            const abortCtl2 = new AbortController();
+            const helperP2 = front.complete({
+                body: { prompt: 'HOLD_FOR_ABORT', stream: false, max_tokens: 64 },
+                ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'S1' },
+                memoryWork: true,
+                priority: 'bg',
+                telemetry: { kind: 'helper' },
+                signal: abortCtl2.signal,
+            });
+            for (let i = 0; i < 40 && !helperBusy; i++) await new Promise(r => setTimeout(r, 10));
+            otherTenantWaiting = true;
+            abortCtl2.abort();
+            const abortedRes2 = await helperP2;
+            assert.equal(abortedRes2.status, 499);
+            assert.equal(loadCount, 1, 'cross-tenant waiter must skip KV load_state');
+            assert.equal(clearCount, 2, 'cross-tenant waiter must still clear borrowed slot 0');
+            otherTenantWaiting = false;
+            helperBusy = false;
+
+            // Try guard abort-restore: restores while tryActive && guard.alive, skips load_state when tryActive becomes false
+            let tryOpen = true;
+            const fakeGuard = {
+                key: 'DEP_TRY_KEY',
+                alive: true,
+                reserved: false,
+                async reserve() { this.reserved = true; return true; },
+                async release() { this.reserved = false; return true; },
+                async abort() {},
+                async end() { return true; },
+            };
+            const tryBackend = createLlmBackend({
+                port: kcppSrv.address().port,
+                backend: 'koboldcpp',
+                protectTries: true,
+                adminPassword: () => 'pw',
+                memory: async () => 32,
+            });
+            const tryFront = createFrontDoor({
+                options: {
+                    kvBorrow: true,
+                    startGuard: async () => fakeGuard,
+                    tryActive: () => tryOpen,
+                    tryHeld: () => tryOpen,
+                },
+                backend: tryBackend,
+                scheduler,
+                kvCache: createKvBorrowCache(),
+                log: () => {},
+                timing: { holdMax: 5000, scrubAfter: 5000 },
+                isClosing: () => false,
+                recover: async () => {},
+            });
+            try {
+                const tryStory = await tryFront.complete({
+                    body: { prompt: 'T'.repeat(2200), stream: true, max_tokens: 64 },
+                    ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'T1', tryId: 'try-1' },
+                });
+                await tryStory.text();
+                await tryStory.done;
+                const loadsBeforeTry = loadCount;
+                const clearsBeforeTry = clearCount;
+                const tryAbort1 = new AbortController();
+                const tryHelper1 = tryFront.complete({
+                    body: { prompt: 'HOLD_FOR_ABORT', stream: false, max_tokens: 64 },
+                    ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'T1', tryId: 'try-1' },
+                    memoryWork: true,
+                    signal: tryAbort1.signal,
+                });
+                for (let i = 0; i < 40 && !helperBusy; i++) await new Promise(r => setTimeout(r, 10));
+                tryAbort1.abort();
+                assert.equal((await tryHelper1).status, 499);
+                assert.equal(loadCount, loadsBeforeTry + 1, 'open Try abort must restore KV slot 0');
+                assert.equal(clearCount, clearsBeforeTry + 1);
+                assert.equal(fakeGuard.reserved, false, 'Try guard ticket must release after abort-restore');
+
+                const tryAbort2 = new AbortController();
+                const tryHelper2 = tryFront.complete({
+                    body: { prompt: 'HOLD_FOR_ABORT', stream: false, max_tokens: 64 },
+                    ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'T1', tryId: 'try-1' },
+                    memoryWork: true,
+                    signal: tryAbort2.signal,
+                });
+                for (let i = 0; i < 40 && !helperBusy; i++) await new Promise(r => setTimeout(r, 10));
+                tryOpen = false;
+                tryAbort2.abort();
+                await tryHelper2;
+                assert.equal(loadCount, loadsBeforeTry + 1, 'closed Try must NOT restore KV slot 0');
+                assert.equal(clearCount, clearsBeforeTry + 2, 'closed Try must still clear borrowed slot 0');
+            } finally {
+                await tryFront.close();
+                tryBackend.destroy();
+            }
+
+            // Priority 'fg' honors foreground tier even when memoryWork=true and telemetry.kind='helper'
+            acquiredTiers.length = 0;
+            const fgHelper = await front.complete({
+                body: { prompt: 'Interactive helper', stream: false, max_tokens: 64 },
+                ctx: { user: 'alice', role: 'admin', avatar: 'A.png', chat: 'S1' },
+                memoryWork: true,
+                priority: 'fg',
+                telemetry: { kind: 'helper' },
+            });
+            await fgHelper.text();
+            const bgHelper = await front.complete({
+                body: { prompt: 'Background helper', stream: false, max_tokens: 64 },
+                ctx: { user: 'bob', role: 'member', avatar: 'A.png', chat: 'S2' },
+                memoryWork: true,
+                priority: 'bg',
+                telemetry: { kind: 'helper' },
+            });
+            await bgHelper.text();
+            const memberFg = await front.complete({
+                body: { prompt: 'Member interactive helper', stream: false, max_tokens: 64 },
+                ctx: { user: 'bob', role: 'member', avatar: 'A.png', chat: 'S2' },
+                memoryWork: true,
+                priority: 'fg',
+                telemetry: { kind: 'helper' },
+            });
+            await memberFg.text();
+            assert.deepEqual(acquiredTiers, ['admin-fg', 'bg', 'member-fg']);
+        } finally {
+            for (const r of heldHelperRes) { try { r.destroy(); } catch { /* ignore */ } }
+            await front.close();
+            backend.destroy();
+            await new Promise(r => kcppSrv.close(r));
+        }
+    }
+
+    // 3. Warm-only canPredict in live relay: allows /predict after warm story turn, rejects 409 after un-restored helper evicts KV
+    {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-warm-pred-'));
+        const cfgPath = path.join(tmpDir, 'config.local.json');
+        const localSrv = await startMockLocalOpenAiServer();
+        fs.writeFileSync(cfgPath, JSON.stringify({
+            port: 0,
+            dataRoot: path.join(tmpDir, 'data'),
+            modelsDir: path.join(tmpDir, 'models'),
+            kcpp: { backend: 'openai-compat', host: '127.0.0.1', port: localSrv.port, model: 'local-gemma-31b' },
+            tts: { backend: 'none' },
+            painter: { provider: 'none' },
+        }, null, 2), { mode: 0o600 });
+        const server = await createDepartServer({ configPath: cfgPath, port: 0, disableTidy: true, log: () => {}, relayLog: () => {} });
+        const port = await server.listen();
+        const base = `http://127.0.0.1:${port}`;
+        try {
+            const start1 = await fetch(`${base}/api/relay/start?id=warmTurn01&avatar=Guide.png&chat=S1&type=normal&len=1&device=d1`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: 'Story turn one.', max_tokens: 32, stream: true, api_type: 'openai-compat' }),
+            });
+            assert.equal(start1.status, 200);
+            const t1 = await start1.text();
+            await fetch(`${base}/api/relay/ack?id=warmTurn01&received=${Buffer.byteLength(t1)}`, { method: 'POST' });
+
+            const predWarm = await fetch(`${base}/api/relay/predict`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    key: 'predWarm1', after: 'warmTurn01', avatar: 'Guide.png', chat: 'S1', device: 'd1', len: 2, type: 'normal',
+                    data: { prompt: 'Next beat.', max_tokens: 32, stream: true, api_type: 'openai-compat' },
+                }),
+            });
+            assert.equal(predWarm.status, 202, 'warm story must allow /predict');
+            await fetch(`${base}/api/relay/predict/cancel`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key: 'predWarm1', after: 'warmTurn01', device: 'd1' }),
+            });
+
+            // Second turn, followed by an un-restored helper (evicts KV -> storyWarm becomes false)
+            const start2 = await fetch(`${base}/api/relay/start?id=warmTurn02&avatar=Guide.png&chat=S1&type=normal&len=2&device=d1`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: 'Story turn two.', max_tokens: 32, stream: true, api_type: 'openai-compat' }),
+            });
+            const t2 = await start2.text();
+            await fetch(`${base}/api/relay/ack?id=warmTurn02&received=${Buffer.byteLength(t2)}`, { method: 'POST' });
+
+            const hRes = await fetch(`${base}/api/depart/helper`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ avatar: 'Guide.png', file: 'S1', systemPrompt: 'Brief', prompt: 'Evict KV', priority: 'fg' }),
+            });
+            assert.equal(hRes.status, 200);
+
+            const predCold = await fetch(`${base}/api/relay/predict`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    key: 'predCold1', after: 'warmTurn02', avatar: 'Guide.png', chat: 'S1', device: 'd1', len: 3, type: 'normal',
+                    data: { prompt: 'Next cold beat.', max_tokens: 32, stream: true, api_type: 'openai-compat' },
+                }),
+            });
+            assert.equal(predCold.status, 409, 'cold/evicted KV must reject /predict with 409');
+        } finally {
+            await server.close();
+            await localSrv.close();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('stream.js 202 queued backoff (150ms initial, 500ms cap), remote helper non-interference, fg helper priorities, and post-persist non-blocking ackTurn', async () => {
+    // 1. streamRelayTurn waits 150ms before first 202 queued /status poll and caps queuedDelayMs at 500ms
+    {
+        const origSetTimeout = globalThis.setTimeout;
+        const recordedDelays = [];
+        const sseDone = new TextEncoder().encode('data: {"choices":[{"text":"Queued ok."}]}\n\ndata: [DONE]\n\n');
+        let statusPoll = 0;
+        globalThis.setTimeout = (fn, ms, ...args) => {
+            if (ms <= 5000) {
+                recordedDelays.push(ms);
+                return origSetTimeout(fn, 0, ...args);
+            }
+            return origSetTimeout(fn, ms, ...args);
+        };
+        try {
+            const out = await streamRelayTurn({
+                api: {
+                    async startTurn() {
+                        return new Response(JSON.stringify({ id: 'q-backoff-1', state: 'queued', bytes: 0 }), {
+                            status: 202,
+                            headers: { 'Content-Type': 'application/json', 'X-Relay-Job': 'q-backoff-1' },
+                        });
+                    },
+                    async statusTurn() {
+                        statusPoll++;
+                        if (statusPoll <= 5) return { id: 'q-backoff-1', state: 'queued', bytes: 0 };
+                        return { id: 'q-backoff-1', state: 'done', bytes: sseDone.length };
+                    },
+                    async streamTurn() {
+                        return new Response(new ReadableStream({ start(c) { c.enqueue(sseDone); c.close(); } }), { status: 200 });
+                    },
+                    async ackTurn() {},
+                },
+                id: 'q-backoff-1',
+                avatar: 'Guide.png',
+                chat: 'S1',
+                params: {},
+            });
+            assert.equal(out.text, 'Queued ok.');
+            assert.deepEqual(recordedDelays, [150, 250, 350, 450, 500, 500], '202 queued must wait 150ms first and cap at 500ms');
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+        }
+    }
+
+    // 2. turn-runner: remote helper is not aborted by local story turn, interactive helpers send priority='fg', and ackTurn fires non-blocking AFTER persistCurrentStory
+    {
+        const sseBody = new TextEncoder().encode('data: {"choices":[{"text":"The lantern glows brightly."}]}\n\ndata: [DONE]\n\n');
+        const helperPayloads = [];
+        let remoteHelperAborted = false;
+        let releaseRemoteHelper = null;
+        let releasePersist = null;
+        let persistCalls = 0;
+        let ackCalls = [];
+        let neverResolvingAckCalled = false;
+
+        const session = {
+            generation: 1,
+            avatar: 'Guide.png',
+            file: 'AckStory',
+            tryId: '',
+            tryLocalOnly: false,
+            kvDirty: false,
+            controller: new AbortController(),
+            lines: [
+                { chat_metadata: { depart: { title: 'AckStory' } } },
+                { is_user: false, mes: 'The quay is quiet.' },
+                { is_user: true, mes: '> You lift the lantern.' },
+            ],
+            undoStack: [],
+        };
+        const store = {
+            state: {
+                session,
+                account: { handle: 'admin', isAdmin: true },
+                generating: { active: false, submitting: false },
+                deviceId: 'dev-1',
+                nCtx: 32768,
+                models: {
+                    backend: 'koboldcpp',
+                    routing: {
+                        apiEnabled: true,
+                        localAvailable: true,
+                        storyRoute: 'local',
+                        helperRoute: 'api',
+                        remoteTries: 'auto',
+                    },
+                },
+            },
+            isCurrent: (g) => g === session.generation,
+            getMessages: () => session.lines.slice(1),
+            getHeader: () => session.lines[0],
+            getMeta: () => session.lines[0].chat_metadata.depart,
+            activeSettings: () => ({ length: 'auto', freshPhrasing: false, steadyWindow: false, keepAwake: false }),
+            pushUndoSnapshot() {},
+        };
+
+        const runner = createTurnRunner({
+            ctx: {
+                store,
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    abortTurn: async () => {},
+                    helper(payload, signal) {
+                        helperPayloads.push(payload);
+                        if (payload.prompt === 'REMOTE_INFLIGHT') {
+                            return new Promise((resolve, reject) => {
+                                releaseRemoteHelper = () => resolve({ text: 'remote done', restored: false });
+                                signal?.addEventListener('abort', () => {
+                                    remoteHelperAborted = true;
+                                    reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+                                }, { once: true });
+                            });
+                        }
+                        return Promise.resolve({ text: 'Do | Check the pier\nSay | Ask about the boat', restored: true });
+                    },
+                    async buildPrompt() { return { params: { prompt: 'P' }, promptToken: 'tok-1' }; },
+                    async startTurn() {
+                        return new Response(new ReadableStream({ start(c) { c.enqueue(sseBody); c.close(); } }), {
+                            status: 200,
+                            headers: { 'X-Relay-Job': 'job-ack-1' },
+                        });
+                    },
+                    ackTurn(id, bytes) {
+                        ackCalls.push({ id, bytes });
+                        neverResolvingAckCalled = true;
+                        return new Promise(() => {}); // intentionally pending to prove non-blocking
+                    },
+                },
+                toast() {},
+                renderAll() {},
+                persistCurrentStory() {
+                    persistCalls++;
+                    return new Promise((resolve) => { releasePersist = () => resolve({ stamp: 'st-2' }); });
+                },
+                flushPersist: async () => {},
+                getActiveBookContext: () => ({ characterBooks: [], wiSettings: {} }),
+                lastNonSystemText: () => '',
+                refreshNameBreakers: async () => {},
+                onReloadCurrentStory: async () => {},
+            },
+            getDeps: () => ({
+                renderer: {
+                    isNearBottom: () => true,
+                    scrollToBottom() {},
+                    updateLiveText() {},
+                    finishLiveReveal: async () => {},
+                    stopLiveReveal() {},
+                },
+                continuity: { memorizedThrough: () => -1, runAutoMemory: async () => 0 },
+                painter: { isPainting: false },
+                voices: null,
+                turnWork: null,
+                continueBuf: null,
+            }),
+            readProgressEl: { hidden: true },
+            readProgressLabelEl: { textContent: '' },
+            readProgressTimeEl: { textContent: '' },
+        });
+
+        // 2a. Verify priority mapping: interactive (background:false, Ideas, Expand) -> 'fg', auto-memory (background:true) -> 'bg'
+        await runner.runFaithfulHelper({ systemPrompt: 's', prompt: 'paint-compose' });
+        await runner.requestIdeas();
+        await runner.requestExpand('walk over', 'do');
+        const remoteBgJob = runner.runFaithfulHelper({ systemPrompt: 's', prompt: 'REMOTE_INFLIGHT', background: true });
+        assert.deepEqual(
+            helperPayloads.map(p => p.priority),
+            ['fg', 'fg', 'fg', 'bg'],
+            'paint/card, Ideas, Expand must send priority=fg while background memory sends priority=bg',
+        );
+
+        // 2b. Submit local story turn while remote helper is in flight: remote helper must NOT be aborted, and ackTurn waits for persistCurrentStory
+        const genP = runner.runGeneration({ type: 'normal' });
+        for (let i = 0; i < 40 && persistCalls === 0; i++) await new Promise(r => setTimeout(r, 10));
+        assert.equal(persistCalls, 1, 'local story turn must proceed without waiting on remote API helper');
+        assert.equal(remoteHelperAborted, false, 'settleActiveHelpers must not abort in-flight remote API helpers');
+        assert.equal(ackCalls.length, 0, 'ackTurn must NOT fire before persistCurrentStory succeeds');
+
+        releasePersist();
+        await genP; // resolves immediately even though ackTurn returns a never-resolving Promise!
+        assert.equal(neverResolvingAckCalled, true);
+        assert.deepEqual(ackCalls, [{ id: 'job-ack-1', bytes: sseBody.length }], 'ackTurn must fire non-blocking right after persistCurrentStory');
+
+        releaseRemoteHelper();
+        assert.equal(await remoteBgJob, 'remote done');
+
+        // 2c. Persist failure does NOT ackTurn (preserves relay chunks for reload recovery), while Try & empty reply still ack cleanly
+        const failAckCalls = [];
+        const makePersistRunner = ({ tryId = '', ssePayload = sseBody, persistImpl }) => {
+            const s = {
+                generation: 1, avatar: 'Guide.png', file: 'EdgeStory', tryId, tryLocalOnly: false,
+                kvDirty: false, controller: new AbortController(), undoStack: [],
+                lines: [{ chat_metadata: { depart: { title: 'EdgeStory' } } }, { is_user: true, mes: '> Go.' }],
+            };
+            const st = {
+                state: {
+                    session: s, account: { handle: 'admin', isAdmin: true }, generating: { active: false, submitting: false },
+                    deviceId: 'dev-1', nCtx: 32768, models: { backend: 'koboldcpp', routing: null },
+                },
+                isCurrent: (g) => g === s.generation, getMessages: () => s.lines.slice(1),
+                getHeader: () => s.lines[0], getMeta: () => s.lines[0].chat_metadata.depart,
+                activeSettings: () => ({ length: 'auto', freshPhrasing: false, steadyWindow: false, keepAwake: false }),
+                pushUndoSnapshot() {},
+            };
+            return createTurnRunner({
+                ctx: {
+                    store: st,
+                    api: {
+                        acquireWakeLock() {}, releaseWakeLock() {}, abortTurn: async () => {},
+                        async buildPrompt() { return { params: { prompt: 'P' }, promptToken: 'tok-e' }; },
+                        async startTurn() {
+                            return new Response(new ReadableStream({ start(c) { c.enqueue(ssePayload); c.close(); } }), {
+                                status: 200, headers: { 'X-Relay-Job': `job-edge-${failAckCalls.length}` },
+                            });
+                        },
+                        ackTurn(id, bytes) { failAckCalls.push({ id, bytes }); return Promise.resolve(); },
+                    },
+                    toast() {}, renderAll() {}, persistCurrentStory: persistImpl, flushPersist: async () => {},
+                    getActiveBookContext: () => ({ characterBooks: [], wiSettings: {} }),
+                    lastNonSystemText: () => '', refreshNameBreakers: async () => {}, onReloadCurrentStory: async () => {},
+                },
+                getDeps: () => ({
+                    renderer: { isNearBottom: () => true, scrollToBottom() {}, updateLiveText() {}, finishLiveReveal: async () => {}, stopLiveReveal() {} },
+                    continuity: { memorizedThrough: () => -1, runAutoMemory: async () => 0 },
+                    painter: { isPainting: false }, voices: null, turnWork: null, continueBuf: null,
+                }),
+                readProgressEl: { hidden: true }, readProgressLabelEl: { textContent: '' }, readProgressTimeEl: { textContent: '' },
+            });
+        };
+
+        await makePersistRunner({ persistImpl: async () => { throw new Error('disk offline'); } }).runGeneration({ type: 'normal' });
+        assert.equal(failAckCalls.length, 0, 'failed persistCurrentStory must NOT ackTurn so reload can recover chunks');
+
+        await makePersistRunner({ tryId: 'try-ack-1', persistImpl: async () => ({ stamp: 'mem:1' }) }).runGeneration({ type: 'normal' });
+        assert.equal(failAckCalls.length, 1, 'Try turn must ackTurn after RAM persist succeeds');
+
+        const emptySse = new TextEncoder().encode('data: {"choices":[{"text":"   "}]}\n\ndata: [DONE]\n\n');
+        await makePersistRunner({ ssePayload: emptySse, persistImpl: async () => ({ stamp: 'st-2' }) }).runGeneration({ type: 'normal' });
+        assert.equal(failAckCalls.length, 2, 'empty reply must still ackTurn to avoid leaking relay turns');
+
+        // 2d. Standalone resumePendingTurn (used by session-flow recovery) keeps deferAck=false and still acks cleanly
+        let recoveryAcked = 0;
+        const recOut = await resumePendingTurn({
+            api: {
+                async statusTurn() { return { state: 'done', bytes: sseBody.length }; },
+                async streamTurn() { return new Response(new ReadableStream({ start(c) { c.enqueue(sseBody); c.close(); } }), { status: 200 }); },
+                async ackTurn(_id, received) { recoveryAcked = received; },
+            },
+            id: 'rec-job-1',
+            delayMs: () => 0,
+        });
+        assert.equal(recOut.text, 'The lantern glows brightly.');
+        assert.equal(recoveryAcked, sseBody.length, 'resumePendingTurn recovery path must still ackTurn cleanly');
+    }
 });

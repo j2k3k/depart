@@ -249,7 +249,9 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                     syncUnfinishedTry();
                     renderHeader();
                 });
-            const extraTask = loadExtraBooks ? loadExtraBooks(session.generation) : Promise.resolve();
+            const extraTask = loadExtraBooks
+                ? loadExtraBooks(session.generation, { refreshBreakers: false })
+                : Promise.resolve();
             const booksReady = Promise.all([bookTask, extraTask]);
             const recoverTask = recoverPendingTurn({ booksReady });
 

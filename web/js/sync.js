@@ -63,6 +63,9 @@ export function createRemoteSyncHandlers({
     cancelBackgroundWork,
     getDeps,
 }) {
+    let breakersInFlight = null;
+    let breakersSeq = 0;
+
     async function refreshNameBreakers() {
         const { session } = store.state;
         const gen = session.generation;
@@ -78,16 +81,26 @@ export function createRemoteSyncHandlers({
         }
         const cacheKey = `${store.state.models.current || ''}|${names.slice().sort().join('|')}`;
         if (session.nameBreakersKey === cacheKey && Array.isArray(session.nameBreakers)) return;
-        try {
-            const res = await api.nameBreakers({ names, privateTry: !!session.tryId }, session.controller.signal);
-            if (store.isCurrent(gen) && Array.isArray(res?.breakers)) {
-                session.nameBreakers = res.breakers;
-                session.nameBreakersKey = cacheKey;
-            }
-        } catch { /* non-fatal */ }
+        if (breakersInFlight && breakersInFlight.gen === gen && breakersInFlight.key === cacheKey) {
+            return breakersInFlight.promise;
+        }
+        const seq = ++breakersSeq;
+        const promise = (async () => {
+            try {
+                const res = await api.nameBreakers({ names, privateTry: !!session.tryId }, session.controller.signal);
+                if (seq === breakersSeq && store.isCurrent(gen) && Array.isArray(res?.breakers)) {
+                    session.nameBreakers = res.breakers;
+                    session.nameBreakersKey = cacheKey;
+                }
+            } catch { /* non-fatal */ }
+        })().finally(() => {
+            if (breakersInFlight?.promise === promise) breakersInFlight = null;
+        });
+        breakersInFlight = { gen, key: cacheKey, promise };
+        return promise;
     }
 
-    async function loadExtraBooksForSession(gen) {
+    async function loadExtraBooksForSession(gen, { refreshBreakers = true } = {}) {
         const { session } = store.state;
         if (!store.isCurrent(gen)) return;
         const bookCtx = getActiveBookContext(store);
@@ -105,7 +118,7 @@ export function createRemoteSyncHandlers({
         const { tools, sceneDrawer } = getDeps();
         tools?.render?.({ preserveActiveForm: true });
         sceneDrawer?.render?.();
-        void refreshNameBreakers();
+        if (refreshBreakers) void refreshNameBreakers();
     }
 
     async function reloadCurrentStory() {

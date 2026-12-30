@@ -228,7 +228,7 @@ export async function createRelay(router, options = {}) {
         memory,
         promptCache,
         audioAhead: (turn, chunks) => voices?.prepareAudio(turn, chunks),
-        canPredict: () => !llm.isStoryRemote && !!engine?.door.listening && !engine.door.active && !engine.door.holding && !painter?.busy && !models?.busy,
+        canPredict: (ctx) => !llm.isStoryRemote && !!engine?.door.listening && !engine.door.active && !engine.door.holding && Boolean(engine.isStoryWarm(ctx)) && !painter?.busy && !models?.busy,
     });
     for (const dirs of await listDirs()) {
         recoverCommits(dirs.root);

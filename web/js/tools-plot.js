@@ -8,6 +8,7 @@ import { transactMeta } from './persistence.js';
 import { renderWorldRuleSourceOptions, importWorldRuleChoice } from './world-rules-model.js';
 
 export function renderPlotTab(ctx) {
+    ctx.syncRenderKey?.('plot');
     const { bodyEl, store, api, toast, openModal, voices, painter, onSaveMeta, state } = ctx;
     const gen = store.state.session.generation;
     const header = store.getHeader();

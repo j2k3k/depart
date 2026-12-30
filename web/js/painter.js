@@ -154,9 +154,11 @@ export function createPainterController({
     const deletingImages = new Set();
     let pendingFlip = null; // { gen, msgIndex, msg, savedIdx, timer }
     let imageModels = { available: false, checked: false, standard: [], nsfw: [], defaultStandard: '', defaultNsfw: '' };
-    const emptyPaintCaps = () => ({ provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [] });
+    const emptyPaintCaps = () => ({ provider: '', autoSupportsRefs: undefined, autoMaxRefs: 0, loraChars: [], checked: false, available: false, lorasFile: '' });
     // Cached ping capabilities (refreshed on story open / World Rules save) so previewNextShot() stays synchronous.
     let paintCaps = emptyPaintCaps();
+    let refreshModelsPromise = null;
+    let refreshModelsKey = '';
     // Unkept in-RAM relay candidates: `${book}::${uid}` -> { [slotKey]: { url, prompt, seed } | { failed, message } }
     const stagedPoses = new Map();
     const pendingStaged = new Set();
@@ -229,7 +231,7 @@ export function createPainterController({
         });
     }
 
-    function updatePaintCapsFromPing(ping) {
+    function updatePaintCapsFromPing(ping, lorasFile = undefined) {
         if (!ping || typeof ping !== 'object') return;
         paintCaps = {
             provider: typeof ping.provider === 'string' ? ping.provider : paintCaps.provider,
@@ -238,6 +240,9 @@ export function createPainterController({
                 ? Number(ping.autoMaxRefs)
                 : (ping.autoSupportsRefs === false ? 0 : paintCaps.autoMaxRefs),
             loraChars: Array.isArray(ping.loraChars) ? ping.loraChars : paintCaps.loraChars,
+            checked: true,
+            available: typeof ping.available === 'boolean' ? ping.available : paintCaps.available,
+            lorasFile: lorasFile !== undefined ? String(lorasFile || '') : paintCaps.lorasFile,
         };
     }
 
@@ -377,30 +382,40 @@ export function createPainterController({
     /* -------------------------------------------------------------- */
     /* Image Model Catalog                                            */
     /* -------------------------------------------------------------- */
-    async function refreshImageModels() {
+    function refreshImageModels() {
         const lorasFile = currentPainterRules()?.lorasFile || '';
-        try {
-            const [data, ping] = await Promise.all([
-                api.listImageModels(),
-                typeof api.paintPing === 'function' ? api.paintPing(lorasFile).catch(() => null) : Promise.resolve(null),
-            ]);
-            const standard = Array.isArray(data?.standard) ? data.standard : [];
-            const nsfw = Array.isArray(data?.nsfw) ? data.nsfw : [];
-            imageModels = {
-                available: ping ? Boolean(ping.available) : (standard.length > 0 || nsfw.length > 0),
-                checked: true,
-                standard,
-                nsfw,
-                defaultStandard: standard[0]?.id || 'auto',
-                defaultNsfw: nsfw[0]?.id || '',
-            };
-            paintCaps = emptyPaintCaps();
-            updatePaintCapsFromPing(ping);
-        } catch {
-            imageModels = { available: false, checked: true, standard: [], nsfw: [], defaultStandard: 'auto', defaultNsfw: '' };
-            paintCaps = emptyPaintCaps();
-        }
-        return imageModels;
+        if (refreshModelsPromise && refreshModelsKey === lorasFile) return refreshModelsPromise;
+        refreshModelsKey = lorasFile;
+        const p = (async () => {
+            try {
+                const [data, ping] = await Promise.all([
+                    api.listImageModels(),
+                    typeof api.paintPing === 'function' ? api.paintPing(lorasFile).catch(() => null) : Promise.resolve(null),
+                ]);
+                if (refreshModelsPromise !== p) return imageModels;
+                const standard = Array.isArray(data?.standard) ? data.standard : [];
+                const nsfw = Array.isArray(data?.nsfw) ? data.nsfw : [];
+                imageModels = {
+                    available: ping ? Boolean(ping.available) : (standard.length > 0 || nsfw.length > 0),
+                    checked: true,
+                    standard,
+                    nsfw,
+                    defaultStandard: standard[0]?.id || 'auto',
+                    defaultNsfw: nsfw[0]?.id || '',
+                };
+                paintCaps = emptyPaintCaps();
+                updatePaintCapsFromPing(ping, lorasFile);
+            } catch {
+                if (refreshModelsPromise !== p) return imageModels;
+                imageModels = { available: false, checked: true, standard: [], nsfw: [], defaultStandard: 'auto', defaultNsfw: '' };
+                paintCaps = emptyPaintCaps();
+            } finally {
+                if (refreshModelsPromise === p) refreshModelsPromise = null;
+            }
+            return imageModels;
+        })();
+        refreshModelsPromise = p;
+        return p;
     }
 
     function resolvePainterDetailTriggers() {
@@ -634,7 +649,7 @@ export function createPainterController({
         silentErrors = false,
         onStart = null,
         onProgress = null,
-        onChunkDone = null,
+        onItemDone = null,
     }) {
         const empty = { results: [], failed: [], cancelled: false, error: '', unavailable: false };
         const { session } = store.state;
@@ -679,12 +694,13 @@ export function createPainterController({
         const allFailed = [];
         const seenResultIds = new Set();
         const recordResult = (r) => {
-            if (!r?.url) return;
+            if (!r?.url) return false;
             const rk = r.id ? `${r.id}::${r.url}` : r.url;
-            if (seenResultIds.has(rk)) return;
+            if (seenResultIds.has(rk)) return false;
             seenResultIds.add(rk);
             if (ephemeral) pendingStaged.add(String(r.url).replace(/^\/+/, ''));
             allResults.push(r);
+            return true;
         };
         let lastError = '';
         let unavailable = false;
@@ -746,24 +762,34 @@ export function createPainterController({
                         etaSeconds: Number(status.etaSeconds) || 0,
                         phase: status.phase || 'painting',
                     });
+                    const chunkResults = Array.isArray(status.results) ? status.results : [];
+                    const chunkFailed = Array.isArray(status.failed) ? status.failed : [];
+                    const newResults = [];
+                    for (const r of chunkResults) {
+                        if (recordResult(r)) newResults.push(r);
+                    }
+                    if (newResults.length) {
+                        if (jobRef.busySlots.length) {
+                            const doneKeys = new Set(
+                                chunk.filter(it => newResults.some(r => r.id && r.id === it.id))
+                                    .map(it => it._slotKey).filter(Boolean),
+                            );
+                            if (doneKeys.size) jobRef.busySlots = jobRef.busySlots.filter(k => !doneKeys.has(k));
+                        }
+                        for (const r of newResults) onItemDone?.(r);
+                    }
                     if (chunkEnded) {
-                        const chunkResults = Array.isArray(status.results) ? status.results : [];
-                        const chunkFailed = Array.isArray(status.failed) ? status.failed : [];
-                        for (const r of chunkResults) recordResult(r);
                         for (const f of chunkFailed) allFailed.push(f);
                         if (status.error) lastError = status.error;
                         else if (chunkFailed[0]?.message && !lastError) lastError = chunkFailed[0].message;
 
-                        if (jobRef.busySlots.length) {
-                            const doneKeys = new Set(
-                                chunk.filter(it =>
-                                    chunkResults.some(r => r.id && r.id === it.id)
-                                    || chunkFailed.some(f => f.id && f.id === it.id),
-                                ).map(it => it._slotKey).filter(Boolean),
+                        if (jobRef.busySlots.length && chunkFailed.length) {
+                            const failKeys = new Set(
+                                chunk.filter(it => chunkFailed.some(f => f.id && f.id === it.id))
+                                    .map(it => it._slotKey).filter(Boolean),
                             );
-                            if (doneKeys.size) jobRef.busySlots = jobRef.busySlots.filter(k => !doneKeys.has(k));
+                            if (failKeys.size) jobRef.busySlots = jobRef.busySlots.filter(k => !failKeys.has(k));
                         }
-                        onChunkDone?.(chunkResults, chunkFailed);
                         if (!chunkResults.length && !chunkFailed.length && status.phase === 'failed') {
                             chunkFatal = true;
                         }
@@ -782,6 +808,7 @@ export function createPainterController({
                 if (err?.status === 503) {
                     unavailable = true;
                     toastedError = true;
+                    paintCaps = { ...paintCaps, checked: false, available: false };
                     notifyPainterUnavailable(err);
                 } else if (!silentErrors) {
                     toastedError = true;
@@ -827,9 +854,10 @@ export function createPainterController({
     async function checkPaintReady(gen) {
         if (typeof api.paintPing !== 'function') return true;
         const lorasFile = currentPainterRules()?.lorasFile || '';
+        if (paintCaps.checked && paintCaps.available && paintCaps.lorasFile === lorasFile) return true;
         const ping = await api.paintPing(lorasFile, store.state.session.controller.signal).catch(() => null);
         if (!store.isCurrent(gen) || activeJob) return false;
-        if (ping) updatePaintCapsFromPing(ping);
+        if (ping) updatePaintCapsFromPing(ping, lorasFile);
         if (ping?.available === false) {
             imageModels = { ...imageModels, available: false, checked: true };
             notifyPainterUnavailable(new Error(ping.problems?.[0] || 'Scene Painting is not configured yet.'));
@@ -1671,15 +1699,11 @@ export function createPainterController({
             busySlots: slotList.map(sl => sl.key),
             silentErrors: true,
             onStart: () => onUpdated?.(),
-            onChunkDone: (chunkRes) => {
-                if (!store.isCurrent(gen) || !chunkRes.length) return;
-                const map = ensureMap();
-                for (const r of chunkRes) {
-                    const meta = itemById.get(r.id);
-                    if (meta && r.url) {
-                        map[meta.slot.key] = { url: r.url, prompt: meta.prompt, seed: r.seed, label: meta.slot.label };
-                    }
-                }
+            onItemDone: (r) => {
+                if (!store.isCurrent(gen) || !r?.url) return;
+                const meta = itemById.get(r.id);
+                if (!meta) return;
+                ensureMap()[meta.slot.key] = { url: r.url, prompt: meta.prompt, seed: r.seed, label: meta.slot.label };
                 onUpdated?.();
             },
         });
@@ -1914,7 +1938,9 @@ export function createPainterController({
         }
         stagedPoses.clear();
         pendingStaged.clear();
-        paintCaps = { ...paintCaps, loraChars: [] };
+        refreshModelsPromise = null;
+        refreshModelsKey = '';
+        paintCaps = { ...paintCaps, loraChars: [], checked: false, lorasFile: '' };
         if (urls.size) void api.paintDiscardStaged?.([...urls]);
         void cancelActivePaint({ discardPartial: true }).then((res) => {
             const extra = (res?.results || []).map(r => r?.url).filter(Boolean);

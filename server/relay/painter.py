@@ -24,6 +24,7 @@ import glob
 import importlib
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -486,12 +487,15 @@ def as_input(ref):
 
 
 def keep(item, image, quality):
-    from PIL import Image
     buf = io.BytesIO()
     image.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
     item["_jpeg"] = buf.getvalue()
-    item["_pic"] = Image.open(io.BytesIO(item["_jpeg"]))
-    item["_pic"].load()
+    if item.pop("_need_pic", False):
+        from PIL import Image
+        item["_pic"] = Image.open(io.BytesIO(item["_jpeg"]))
+        item["_pic"].load()
+    else:
+        item.pop("_pic", None)
 
 
 def deliver(item, began, note=None):
@@ -1236,7 +1240,7 @@ def loaded_model(spec, loras=(), fallback_spec=None):
 
 
 def generate_with_custom(model, spec, item, prompt, image_paths=None, seed_offset=0):
-    _, kind_def = _spec_kind_def(spec)
+    kind, kind_def = _spec_kind_def(spec)
     seed = int(item["seed"]) + int(seed_offset)
     w, h = int(item["width"]), int(item["height"])
     steps = (
@@ -1263,6 +1267,8 @@ def generate_with_custom(model, spec, item, prompt, image_paths=None, seed_offse
         refs = [as_input(r["ref"]) for r in (item.get("_refs") or [])]
         if refs:
             kw["image_paths"] = refs
+    if kind in ("qwen-image-2.1-turbo", "qwen-image-2.1") and kw.get("image_paths"):
+        kw["output_resolution"] = max(512, min(1024, round(math.sqrt(w * h) / 32) * 32))
     return model.generate_image(**kw)
 
 
@@ -1381,9 +1387,11 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
             image_paths = [as_input(r["ref"]) for r in active_refs] if active_refs else None
             picture = generate_with_custom(handle, spec, item, prompt, image_paths=image_paths)
             item["_engine"] = label
+            needs_edit = bool(to_edit is not None and edit_passes(item, profile))
+            item["_need_pic"] = needs_edit
             keep(item, picture.image, quality)
             picture = None
-            if to_edit is not None and edit_passes(item, profile):
+            if needs_edit:
                 to_edit.append(dict(item, _began=began))
             else:
                 deliver(item, began)
@@ -1394,13 +1402,15 @@ def _paint_group(handle, items, rules, profile, quality, to_edit):
 def _run_pose_edits(editor, to_edit, profile, quality):
     for item in to_edit:
         failed = None
-        for n, (prompt, refs) in enumerate(edit_passes(item, profile)):
+        passes = edit_passes(item, profile)
+        for n, (prompt, refs) in enumerate(passes):
             edited = None
             try:
                 edited = generate_with_custom(
                     editor, editor.spec, item, prompt,
                     image_paths=[item["_pic"], *refs], seed_offset=101 * (n + 1),
                 )
+                item["_need_pic"] = (n + 1) < len(passes)
                 keep(item, edited.image, quality)
                 edited = None
             except Exception as error:

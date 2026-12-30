@@ -17,9 +17,9 @@ export function createKcppAdmin({
     let restoreTarget = 'initial_model';
     let restorePromise = null;
 
-    async function waitModel(loaded, timeoutMs) {
+    async function waitModel(loaded, timeoutMs, { settleMs = T.settle } = {}) {
         const end = Date.now() + timeoutMs;
-        await new Promise(r => setTimeout(r, T.settle));
+        await new Promise(r => setTimeout(r, settleMs));
         while (Date.now() < end) {
             const name = await modelName();
             if (name !== null && isLoaded(name) === loaded) return name;
@@ -50,7 +50,7 @@ export function createKcppAdmin({
                     if (isLoaded(await modelName())) return true;
                     if (!allowDuringClose && closingCheck?.()) return false;
                     await reload(restoreTarget);
-                    await waitModel(true, T.load);
+                    await waitModel(true, T.load, { settleMs: Math.min(T.settle ?? 150, 150) });
                     return true;
                 } catch (error) {
                     log(`Bringing the story model back failed (try ${attempt}): ${error.message}`);
