@@ -54,7 +54,8 @@
     "test:devices": "node tests/run_all.mjs --devices",
     "test:e2e": "node tests/run_all.mjs --e2e",
     "test:story": "node tests/story_test.mjs",
-    "test:live": "node tests/story_test.mjs --live"
+    "test:live": "node tests/story_test.mjs --live",
+    "test:eval": "node tests/story_eval.mjs"
   },
   "dependencies": {
     "@agnai/sentencepiece-js": "^1.0.2",

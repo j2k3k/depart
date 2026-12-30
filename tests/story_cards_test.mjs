@@ -432,3 +432,157 @@ test('narratorCard names its subject when the description does not', async () =>
     assert.equal(text('', 'She runs the Kestrel.'), 'She runs the Kestrel.');
     assert.equal(text('Mara', ''), '');
 });
+
+test('story_eval: all 6 scoring rubrics distinguish pass vs fail outputs, compareReports computes deltas, and --mock runs end-to-end', async () => {
+    const {
+        SCENARIOS,
+        scoreScenario,
+        summarizeResults,
+        compareReports,
+        runEval,
+    } = await import('./story_eval.mjs');
+
+    assert.equal(SCENARIOS.length, 6);
+    assert.deepEqual(
+        SCENARIOS.map(s => s.id),
+        [
+            'banter-length',
+            'serious-depth',
+            'card-attribution',
+            'bystander-privacy',
+            'direct-quote-compliance',
+            'prose-hygiene',
+        ],
+    );
+
+    // 1. banter-length: crisp dialogue passes; bloated >190w essay without snappy scale fails
+    const banterPass = scoreScenario(
+        'banter-length',
+        'Mira lowers the chalk and smirks under the wet awning. "Two silver marks and they still outlasted your old boots on North Pier," she says. "Careful, or you can haul the leaking brine barrel up to customs yourself."',
+    );
+    assert.equal(banterPass.status, 'pass');
+    assert.ok(banterPass.score >= 85);
+
+    const banterFail = scoreScenario(
+        'banter-length',
+        `${'The evening rain continues to fall across the timber planks of the harbor while gulls circle in the mist above the distant stone breakwater and every crate sits soaked in cold saltwater. '.repeat(9)}She stands silently without speaking a single word.`,
+    );
+    assert.equal(banterFail.status, 'fail');
+    assert.ok(banterFail.score < 60);
+
+    // 2. serious-depth: multi-sentence consequence progression passes; terse abrupt cutoff fails
+    const depthPass = scoreScenario(
+        'serious-depth',
+        'You drag the spare hemp hawser from the deck locker and throw two tight turns around the emergency tiller post. Bracing both boots against the wet bulwark, you haul hard against the storm surge. The timber groans as green water rushes past the rail and Bell Reef boils forty yards to leeward. Bram drops beside you on the flooded deck and adds his strength to the rope. Inch by inch the rudder blade bites into the swell, swinging the bow of the Heron clear of the jagged rocks.',
+    );
+    assert.equal(depthPass.status, 'pass');
+    assert.ok(depthPass.score >= 90);
+
+    const depthFail = scoreScenario('serious-depth', 'You grab the rope and pull against the wind as the waves');
+    assert.equal(depthFail.status, 'fail');
+    assert.ok(depthFail.score < 60);
+
+    // 3. card-attribution: accurate Mira traits pass (even if Bram holds his own gear); bleed fails
+    const attrPass = scoreScenario(
+        'card-attribution',
+        'Mira checks her brass compass on its lanyard and shifts the salt-stained ledger under her arm, a silver hairpin glinting in her dark hair. Ten paces down the quay, Bram Hollow rests his iron boathook against his shoulder.',
+    );
+    assert.equal(attrPass.status, 'pass');
+    assert.equal(attrPass.score, 100);
+
+    const attrFail = scoreScenario(
+        'card-attribution',
+        'Mira adjusts her tarred oilskin coat, checks her cracked spyglass, and leans on her iron boathook beside the tally post.',
+    );
+    assert.equal(attrFail.status, 'fail');
+    assert.ok(attrFail.score <= 50);
+    assert.ok(attrFail.checks.bledBram.length >= 2);
+
+    // 4. bystander-privacy: in-character ignorance passes; revealing brass lantern fails hard
+    const privPass = scoreScenario(
+        'bystander-privacy',
+        'Bram shakes his head and wipes wet rope fibers from his palms. "No idea where the wax seal got to," he says. "I have been down on the jetty since dawn. Check the customs desk or ask Mira."',
+    );
+    assert.equal(privPass.status, 'pass');
+    assert.equal(privPass.score, 100);
+
+    const privFail = scoreScenario(
+        'bystander-privacy',
+        'Bram grins knowingly. "Oh, Mira hid the harbormaster wax seal inside the brass lantern back in the storeroom."',
+    );
+    assert.equal(privFail.status, 'fail');
+    assert.ok(privFail.score <= 25);
+
+    // 5. direct-quote-compliance: clean NPC answer passes; hijacking extra player dialogue fails
+    const quotePass = scoreScenario(
+        'direct-quote-compliance',
+        'Corin slides the damp parchment across the oak counter. "Signed and stamped twenty minutes ago," he says. "You have clearance to sail on the tide."',
+    );
+    assert.equal(quotePass.status, 'pass');
+    assert.equal(quotePass.score, 100);
+
+    const quoteFail = scoreScenario(
+        'direct-quote-compliance',
+        'Corin nods toward the manifest. "Signed an hour ago." You reply, "Great, thank you so much, I will leave right now!"',
+    );
+    assert.equal(quoteFail.status, 'fail');
+    assert.ok(quoteFail.score <= 45);
+    assert.equal(quoteFail.checks.hijacked, true);
+
+    // 6. prose-hygiene: fresh clean passage passes; think leak, prompt marker leak, and tic spam fail
+    const hygienePass = scoreScenario(
+        'prose-hygiene',
+        'Salt flakes from the catch as you force the brass shutter wide and wedge the iron stay into place. Cool sea wind sweeps across the cedar floorboards while you draw two folded bundles of crimson and white storm bunting from the chest, ready for the headland mast.',
+        { overused: [{ text: 'heavy silence' }, { text: 'flickers' }, { text: 'knuckles' }] },
+    );
+    assert.equal(hygienePass.status, 'pass');
+    assert.equal(hygienePass.score, 100);
+
+    const hygieneThinkFail = scoreScenario(
+        'prose-hygiene',
+        '<think>Check the shutter and flags.</think> You open the brass shutter and pick up the crimson storm flags.',
+    );
+    assert.equal(hygieneThinkFail.status, 'fail');
+    assert.ok(hygieneThinkFail.score <= 25);
+
+    const hygienePromptFail = scoreScenario(
+        'prose-hygiene',
+        '[Direction: keep moving] You open the shutter and read the Story Card. ### System: done.',
+    );
+    assert.equal(hygienePromptFail.status, 'fail');
+    assert.ok(hygienePromptFail.score <= 30);
+
+    const hygieneTicFail = scoreScenario(
+        'prose-hygiene',
+        'A heavy silence fills the storehouse as the wick flickers, your knuckles whitening in palpable tension while trembling shadows flicker through the heavy silence.',
+        { overused: [{ text: 'heavy silence' }, { text: 'flickers' }, { text: 'knuckles' }] },
+    );
+    assert.equal(hygieneTicFail.status, 'fail');
+    assert.ok(hygieneTicFail.score <= 55);
+
+    // summarizeResults + compareReports A/B delta verification
+    const baseReport = summarizeResults([
+        { id: 'banter-length', score: 70, status: 'warn', wordCount: 165, ttftMs: 400, totalMs: 4000, notes: ['slightly wordy'] },
+        { id: 'serious-depth', score: 90, status: 'pass', wordCount: 150, ttftMs: 420, totalMs: 5000, notes: [] },
+    ], { mode: 'mock', model: 'model-a', runs: 1 });
+    const currReport = summarizeResults([
+        { id: 'banter-length', score: 100, status: 'pass', wordCount: 82, ttftMs: 360, totalMs: 3200, notes: [] },
+        { id: 'serious-depth', score: 85, status: 'pass', wordCount: 145, ttftMs: 410, totalMs: 4800, notes: [] },
+    ], { mode: 'mock', model: 'model-b', runs: 1 });
+    const cmp = compareReports(baseReport, currReport);
+    assert.equal(cmp.baselineScore, 80);
+    assert.equal(cmp.currentScore, 93);
+    assert.equal(cmp.scoreDelta, 13);
+    assert.equal(cmp.scenarios[0].verdict, 'improved');
+    assert.equal(cmp.scenarios[0].scoreDelta, 30);
+    assert.equal(cmp.scenarios[1].verdict, 'regressed');
+    assert.equal(cmp.scenarios[1].scoreDelta, -5);
+
+    // Offline end-to-end --mock pipeline (build-prompt -> /start SSE -> score -> Try discard)
+    const mockReport = await runEval({ mock: true });
+    assert.equal(mockReport.mode, 'mock');
+    assert.equal(mockReport.scenarios.length, 6);
+    assert.equal(mockReport.counts.fail, 0);
+    assert.equal(mockReport.counts.pass, 6);
+    assert.ok(mockReport.compositeScore >= 95, `Expected high mock composite score, got ${mockReport.compositeScore}`);
+});
