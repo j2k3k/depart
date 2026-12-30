@@ -156,9 +156,40 @@ test('Add-on manager security: SHA-256 verification, repo scoping, Tar-Slip, and
             () => installImportersAddon(tmpRoot, { fetchImpl: makeMockGitHubFetch(wrongId) }),
             /does not contain a valid Depart Importers add-on/i,
         );
+        // 7. Bounded-body overflow on checksum stream cancels reader and fails closed
+        let shaStreamCancelled = false;
+        await assert.rejects(
+            () => installImportersAddon(tmpRoot, {
+                fetchImpl: async (url) => {
+                    const u = String(url);
+                    if (u.endsWith('/releases/latest')) {
+                        return new Response(JSON.stringify({
+                            tag_name: 'v0.1.9',
+                            draft: false,
+                            assets: [
+                                { name: good.assetName, browser_download_url: `https://github.com/j2k3k/depart/releases/download/v0.1.9/${good.assetName}` },
+                                { name: `${good.assetName}.sha256`, browser_download_url: `https://github.com/j2k3k/depart/releases/download/v0.1.9/${good.assetName}.sha256` },
+                            ],
+                        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                    }
+                    let count = 0;
+                    const stream = new ReadableStream({
+                        pull(controller) {
+                            count++;
+                            if (count > 8) { controller.close(); return; }
+                            controller.enqueue(Buffer.alloc(2048, 0x30));
+                        },
+                        cancel() { shaStreamCancelled = true; },
+                    });
+                    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+                },
+            }),
+            /Download exceeds size limit/i,
+        );
+        assert.equal(shaStreamCancelled, true, 'oversized addon .sha256 stream must cancel reader');
         assert.equal(getImportersAddonStatus(tmpRoot).installed, false, 'failed installs must leave clean uninstalled state');
 
-        // 7. Valid SHA-256 install + remove
+        // 8. Valid SHA-256 install + remove
         const installed = await installImportersAddon(tmpRoot, { fetchImpl: makeMockGitHubFetch(good) });
         assert.equal(installed.installed, true);
         assert.equal(installed.version, '0.1.9');

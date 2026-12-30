@@ -35,7 +35,8 @@ import { buildStarterConfig, resolveConfig } from '../server/config.mjs';
 import { hasAnyImageModel } from '../server/relay/image_models.mjs';
 import { createDepartServer } from '../server/app.mjs';
 import { createEncryptedBackup, restoreEncryptedBackup, verifyEncryptedBackup } from '../server/backup.mjs';
-import { downloadToModelsDir } from '../server/cli/download-ai.mjs';
+import { downloadKoboldCpp, downloadRecommendedModel, downloadToModelsDir } from '../server/cli/download-ai.mjs';
+import { previewLocalTtsVoice } from '../server/setup.mjs';
 import { isAllowedLoopbackBrowserUrl } from '../server/cli/runtime.mjs';
 import { startTestServer } from './lib/fixtures.mjs';
 
@@ -3120,4 +3121,275 @@ test('Setup shows when a resumed download is being checked rather than downloade
     const running = { state: 'running', label: 'Qwen3-8B', received: 10, total: 10, pct: 100 };
     assert.match(String(renderDownloadBanner(running)), /Downloading Qwen3-8B/);
     assert.match(String(renderDownloadBanner({ ...running, verifying: true })), /Checking Qwen3-8B/);
+});
+
+test('C3 download integrity: unsupported platform/arch refusal and downloadRecommendedModel SHA-256 verification', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-c3-dl-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sha = buf => createHash('sha256').update(buf).digest('hex');
+    const onProgress = () => {};
+
+    // 1. downloadKoboldCpp refuses unsupported platform/arch cleanly (download-ai.mjs:474-480)
+    const releasePayload = {
+        tag_name: 'v1.99',
+        assets: [{
+            name: 'koboldcpp-mac-arm64',
+            browser_download_url: 'https://github.com/LostRuins/koboldcpp/releases/download/v1.99/koboldcpp-mac-arm64',
+            digest: `sha256:${'a'.repeat(64)}`,
+        }],
+    };
+    const unsupportedOs = await downloadKoboldCpp({
+        modelsDir: dir,
+        platform: 'freebsd',
+        arch: 'riscv64',
+        hasNvidia: false,
+        onProgress,
+        fetchImpl: async () => new Response(JSON.stringify(releasePayload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.equal(unsupportedOs.ok, false);
+    assert.equal(unsupportedOs.unsupported, true);
+    assert.equal(unsupportedOs.tag, 'v1.99');
+    assert.match(unsupportedOs.reason, /No prebuilt KoboldCpp binary in release v1\.99 for freebsd\/riscv64/);
+
+    const missingArchAsset = await downloadKoboldCpp({
+        modelsDir: dir,
+        platform: 'darwin',
+        arch: 'x64',
+        hasNvidia: false,
+        onProgress,
+        fetchImpl: async () => new Response(JSON.stringify(releasePayload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.equal(missingArchAsset.ok, false);
+    assert.equal(missingArchAsset.unsupported, true);
+    assert.match(missingArchAsset.reason, /darwin\/x64/);
+
+    await assert.rejects(
+        () => downloadKoboldCpp({
+            modelsDir: dir,
+            platform: 'darwin',
+            arch: 'arm64',
+            hasNvidia: false,
+            onProgress,
+            fetchImpl: async () => new Response('upstream unavailable', { status: 503 }),
+        }),
+        /Could not query KoboldCpp releases \(HTTP 503\)/,
+    );
+
+    // 2. downloadRecommendedModel validates model config and verifies SHA-256 via local mock HTTP server (download-ai.mjs:509-530)
+    await assert.rejects(
+        () => downloadRecommendedModel({ model: { id: 'no-hf', label: 'No HF Model' }, modelsDir: dir, onProgress }),
+        /does not have a single-file GGUF download configured/,
+    );
+    await assert.rejects(
+        () => downloadRecommendedModel({ model: { id: 'repo-only', hfRepo: 'org/starter' }, modelsDir: dir, onProgress }),
+        /does not have a single-file GGUF download configured/,
+    );
+
+    const ggufPayload = Buffer.concat([Buffer.from('GGUF', 'ascii'), Buffer.alloc(4096, 0x3b)]);
+    const validSha = sha(ggufPayload);
+    let servedEtag = validSha;
+    const mockHttp = http.createServer((req, res) => {
+        if (req.url === '/org/starter-gguf/resolve/main/Q4_K_M/starter%20model.gguf'
+            || req.url === '/org/starter-gguf/resolve/main/Q4_K_M/bad-sha.gguf') {
+            res.writeHead(302, {
+                Location: 'https://cdn-lfs.hf.co/blobs/starter.gguf',
+                'x-linked-etag': `"${servedEtag}"`,
+            });
+            res.end();
+            return;
+        }
+        if (req.url === '/blobs/starter.gguf') {
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(ggufPayload.length),
+            });
+            res.end(ggufPayload);
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise(r => mockHttp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => {
+        mockHttp.close(() => r());
+        mockHttp.closeAllConnections?.();
+    }));
+    const mockPort = mockHttp.address().port;
+
+    const seenUrls = [];
+    const routedFetch = async (rawUrl, init) => {
+        seenUrls.push(String(rawUrl));
+        const u = new URL(rawUrl);
+        assert.equal(u.protocol, 'https:');
+        assert.ok(u.hostname === 'huggingface.co' || u.hostname === 'cdn-lfs.hf.co', `unexpected host ${u.hostname}`);
+        return fetch(`http://127.0.0.1:${mockPort}${u.pathname}${u.search}`, {
+            method: init?.method || 'GET',
+            headers: init?.headers,
+            redirect: 'manual',
+            signal: init?.signal,
+        });
+    };
+
+    const okModel = await downloadRecommendedModel({
+        model: {
+            id: 'starter-q4',
+            label: 'Starter Q4',
+            hfRepo: 'org/starter-gguf',
+            hfFile: 'Q4_K_M/starter model.gguf',
+        },
+        modelsDir: dir,
+        fetchImpl: routedFetch,
+        onProgress,
+    });
+    assert.equal(okModel.verified, true);
+    assert.equal(okModel.filename, 'starter model.gguf');
+    assert.equal(okModel.sizeBytes, ggufPayload.length);
+    assert.deepEqual(seenUrls, [
+        'https://huggingface.co/org/starter-gguf/resolve/main/Q4_K_M/starter%20model.gguf',
+        'https://cdn-lfs.hf.co/blobs/starter.gguf',
+    ]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'starter model.gguf')), ggufPayload);
+
+    // Mismatched SHA-256 on downloadRecommendedModel rejects and cleans up .part (also covers fallback label)
+    servedEtag = '0'.repeat(64);
+    await assert.rejects(
+        () => downloadRecommendedModel({
+            model: {
+                id: 'starter-bad',
+                hfRepo: 'org/starter-gguf',
+                hfFile: 'Q4_K_M/bad-sha.gguf',
+            },
+            modelsDir: dir,
+            fetchImpl: routedFetch,
+            onProgress,
+        }),
+        /Checksum mismatch/,
+    );
+    assert.equal(fs.existsSync(path.join(dir, 'bad-sha.gguf')), false);
+    assert.equal(fs.existsSync(path.join(dir, 'bad-sha.gguf.part')), false);
+});
+
+test('E1 setup voice preview overflow: Content-Length cap, >2 MiB chunked overflow, mid-stream error, and fallback', async () => {
+    const TWO_MIB = 2 * 1024 * 1024;
+
+    // 1. Oversized Content-Length header pre-rejects and cancels body stream
+    let cancelledCl = false;
+    const clOver = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => new Response(
+            new ReadableStream({ cancel() { cancelledCl = true; } }),
+            { status: 200, headers: { 'Content-Type': 'audio/wav', 'Content-Length': String(TWO_MIB + 1) } },
+        ),
+    });
+    assert.equal(clOver.ok, false);
+    assert.equal(clOver.status, 502);
+    assert.equal(clOver.error, 'Voice preview exceeded size limit.');
+    assert.equal(cancelledCl, true);
+
+    // 2. Chunked stream without Content-Length exceeding 2 MiB cancels reader and returns 502
+    let cancelledChunked = false;
+    let chunksPulled = 0;
+    const chunkedOver = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => new Response(
+            new ReadableStream({
+                pull(controller) {
+                    chunksPulled++;
+                    controller.enqueue(new Uint8Array(512 * 1024));
+                },
+                cancel() { cancelledChunked = true; },
+            }),
+            { status: 200, headers: { 'Content-Type': 'audio/wav' } },
+        ),
+    });
+    assert.equal(chunkedOver.ok, false);
+    assert.equal(chunkedOver.status, 502);
+    assert.equal(chunkedOver.error, 'Voice preview exceeded size limit.');
+    assert.equal(cancelledChunked, true);
+    assert.ok(chunksPulled >= 5 && chunksPulled <= 6, `expected early abort near 2 MiB, pulled ${chunksPulled} chunks`);
+
+    // 3. Mid-stream read error releases reader lock and returns 502 interrupted error
+    let reads = 0;
+    let lockReleased = false;
+    const midStreamErr = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'Content-Type': 'audio/wav' }),
+            body: {
+                getReader() {
+                    return {
+                        async read() {
+                            reads++;
+                            if (reads === 1) return { done: false, value: Buffer.from('RIFF\x24\x00\x00\x00WAVE') };
+                            throw new Error('simulated mid-stream read error');
+                        },
+                        async cancel() {},
+                        releaseLock() { lockReleased = true; },
+                    };
+                },
+            },
+        }),
+    });
+    assert.equal(midStreamErr.ok, false);
+    assert.equal(midStreamErr.status, 502);
+    assert.equal(midStreamErr.error, 'Voice preview timed out or was interrupted.');
+    assert.equal(lockReleased, true);
+
+    // 4. Non-stream response (no getReader) exceeding 2 MiB returns 502 size limit
+    const arrayBufOver = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'Content-Type': 'audio/wav' }),
+            body: null,
+            async arrayBuffer() { return new ArrayBuffer(TWO_MIB + 1); },
+        }),
+    });
+    assert.equal(arrayBufOver.ok, false);
+    assert.equal(arrayBufOver.status, 502);
+    assert.equal(arrayBufOver.error, 'Voice preview exceeded size limit.');
+
+    // 5. Validation, network failure, and non-2xx upstream status errors
+    const emptyVoice = await previewLocalTtsVoice({ endpoint: 'http://127.0.0.1:8880', voice: '   ' });
+    assert.equal(emptyVoice.ok, false);
+    assert.equal(emptyVoice.status, 400);
+
+    const netErr = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
+    });
+    assert.equal(netErr.ok, false);
+    assert.equal(netErr.status, 502);
+
+    const authErr = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => new Response('Unauthorized', { status: 401 }),
+    });
+    assert.equal(authErr.ok, false);
+    assert.equal(authErr.status, 502);
+    assert.match(authErr.error, /API key/);
+
+    const upstreamErr = await previewLocalTtsVoice({
+        endpoint: 'http://127.0.0.1:8880',
+        voice: 'af_heart',
+        fetchImpl: async () => new Response('Server error', { status: 500 }),
+    });
+    assert.equal(upstreamErr.ok, false);
+    assert.equal(upstreamErr.status, 502);
+    assert.match(upstreamErr.error, /HTTP 500/);
 });

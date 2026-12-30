@@ -786,13 +786,33 @@ test('Zero-Apple everyday expressive delivery triggers, continuing whisper, non-
     const carried = continuingDelivery(carryChat, 1, carrySpans, new Map([['spk_sora', '@auto']]), carryHist, null, rules);
     assert.equal(carried?.get(0), 'whisper', 'continuingDelivery must carry whisper -> whisper for @auto speakers');
 
-    // 3. speechChunks does not fragment a speech turn on '@auto' transitions
-    const partsForChunk = [
+    // 3. speechChunks merges neutral turns for '@auto' speakers, separates them for non-'@auto' expressive voices,
+    //    splits on explicit delivery transitions, and emits reaction spans only outside narrator mode
+    const neutralParts = [
+        { text: 'First beat.', dialogue: true, speaker: 'Sora', paragraph: 1 },
+        { text: 'Second beat.', dialogue: true, speaker: 'Sora', paragraph: 1 },
+    ];
+    const autoChunks = speechChunks(neutralParts, 'full', new Map([['Sora', '@auto']]));
+    assert.equal(autoChunks.length, 1, '@auto sentinel must not split consecutive neutral beats into extra chunks');
+    assert.equal(autoChunks[0].text, 'First beat. Second beat.');
+
+    const expressiveChunks = speechChunks(neutralParts, 'full', new Map([['Sora', 'preset:Sora']]));
+    assert.equal(expressiveChunks.length, 2, 'non-@auto expressive voice must separate neutral beats for tone routing');
+
+    const transitionParts = [
         { text: 'First beat.', dialogue: true, speaker: 'Sora', paragraph: 1 },
         { text: 'Second beat.', dialogue: true, speaker: 'Sora', paragraph: 1, style: 'whisper' },
+        { reaction: true, speaker: 'Sora', style: 'gasp' },
     ];
-    const chunks = speechChunks(partsForChunk, { separate: (sp) => (sp.style === 'whisper' ? '@auto' : '') });
-    assert.equal(chunks.length, 1, '@auto sentinel must not split a single speaker turn into extra chunks');
+    const autoSources = [];
+    const transitionChunks = speechChunks(transitionParts, 'full', new Map([['Sora', '@auto']]), autoSources);
+    assert.equal(transitionChunks.length, 3, '@auto speaker must split on explicit delivery change and keep reaction spans');
+    assert.equal(transitionChunks[1].style, 'whisper');
+    assert.deepEqual(transitionChunks[2], { text: '', reaction: true, speaker: 'Sora', style: 'gasp' });
+    assert.equal(autoSources.length, 3);
+
+    const narrOnlyChunks = speechChunks(transitionParts, 'narrator', new Map([['Sora', '@auto']]));
+    assert.equal(narrOnlyChunks.some(c => c.reaction), false, 'narrator mode must omit reaction spans');
 
     // 4. End-to-end voice relay: attach base voice + whisper Layer B delivery take on Elena -> plan & speak routes whisper take + target_peak 0.48 + @narrator!
     const tmpRoot = makeTempDir('depart-play-');

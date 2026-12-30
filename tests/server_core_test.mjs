@@ -16,7 +16,7 @@ import { writePngCard } from '../server/util.mjs';
 import { forkMetadata } from '../shared/lib/memory.js';
 import { createKvBorrowCache } from '../server/relay/memory-cache.mjs';
 import { createMemoryStore } from '../server/relay/memory.mjs';
-import { startFakeKobold, startTestServer, rawHttpReq, createStandaloneScheduler } from './lib/fixtures.mjs';
+import { startFakeKobold, startTestServer, rawHttpReq, createStandaloneScheduler, createTinyPng } from './lib/fixtures.mjs';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -850,6 +850,7 @@ test('server regressions: direct gate status, fresh import PNG, rename syncs for
 
 test('backend concurrency & safety regressions: startGuard race, sync pre-save backup, Try shared/original books & tidy fail-closed, cancelled HTTP paint, null modelName, and settings isolation', async (t) => {
     const { createFrontDoor } = await import('../server/relay/front-door.mjs');
+    const { createLlmBackend } = await import('../server/relay/llm-backend.mjs');
     const { createEngine } = await import('../server/relay/engine.mjs');
     const { createStorageState } = await import('../server/story-files.mjs');
     const { createStoryCatalog } = await import('../server/story-catalog.mjs');
@@ -864,41 +865,51 @@ test('backend concurrency & safety regressions: startGuard race, sync pre-save b
     let releaseGuard;
     let endedCount = 0;
     let abortedCount = 0;
-    const makeFront = (tryActiveFn = () => true) => createFrontDoor({
-        options: {
-            kcppHost: '127.0.0.1',
-            kcppPort: fakeKcpp.port,
+    const makeFront = (tryActiveFn = () => true) => {
+        const timing = { scrubAfter: 1000, holdMax: 5000 };
+        const backend = createLlmBackend({
+            host: '127.0.0.1',
+            port: fakeKcpp.port,
             backend: 'koboldcpp',
             protectTries: true,
             adminPassword: () => 'pw',
-            tryActive: tryActiveFn,
-            startGuard: async () => {
-                startGuardCalls++;
-                await new Promise(r => { releaseGuard = r; });
-                return {
-                    key: `KEY${startGuardCalls}`,
-                    alive: true,
-                    reserved: false,
-                    async abort() { abortedCount++; },
-                    async end() { endedCount++; return true; },
-                    async release() { return true; },
-                };
-            },
-        },
-        admin: {
-            getRestoreTarget: () => 'default',
-            kcpp: async () => ({ ok: true, json: {} }),
             memory: async () => 16,
-            modelName: async () => 'test-model',
-        },
-        kvCache: { borrow: async () => null },
-        scheduler: createStandaloneScheduler({ scrubAfter: 1000, holdMax: 5000 }),
-        modelProfiles: null,
-        log: () => {},
-        timing: { scrubAfter: 1000, holdMax: 5000 },
-        isClosing: () => false,
-        recover: async () => true,
-    });
+            isClosing: () => false,
+            log: () => {},
+            timing,
+        });
+        backend.setRestoreTarget('default');
+        return createFrontDoor({
+            options: {
+                kcppHost: '127.0.0.1',
+                kcppPort: fakeKcpp.port,
+                backend: 'koboldcpp',
+                protectTries: true,
+                adminPassword: () => 'pw',
+                tryActive: tryActiveFn,
+                startGuard: async () => {
+                    startGuardCalls++;
+                    await new Promise(r => { releaseGuard = r; });
+                    return {
+                        key: `KEY${startGuardCalls}`,
+                        alive: true,
+                        reserved: false,
+                        async abort() { abortedCount++; },
+                        async end() { endedCount++; return true; },
+                        async release() { return true; },
+                    };
+                },
+            },
+            backend,
+            kvCache: { borrow: async () => null },
+            scheduler: createStandaloneScheduler(timing),
+            modelProfiles: null,
+            log: () => {},
+            timing,
+            isClosing: () => false,
+            recover: async () => true,
+        });
+    };
 
     // Race A: two concurrent requests in the same Try serialize cleanly through FIFO queue and invoke startGuard() strictly ONCE
     const frontA = makeFront();
@@ -3443,4 +3454,1338 @@ rl.on('line', (line) => {
     assert.equal(engine.isWarmExclusive, false);
     assert.equal(painter.daemonActive, false);
     assert.equal(restoreCalls, 4);
+});
+
+test('C2 Painter Subprocess Gate: daemon and one-shot yield/requeue, item error/fatal/exit, cancel/timeout, and Try stderr/redaction', async (t) => {
+    const { createPainter } = await import('../server/relay/painter.mjs');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-w0c-paint-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    const modelDir = path.join(tmp, 'model');
+    fs.mkdirSync(modelDir, { recursive: true });
+    const probeLog = path.join(tmp, 'probe.jsonl');
+    const scriptPath = path.join(tmp, 'fake_painter_gate.mjs');
+    fs.writeFileSync(scriptPath, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const probePath = ${JSON.stringify(probeLog)};
+const isDaemon = process.argv.includes('--daemon');
+const jpgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
+
+function emit(obj) {
+    process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+function recordProbe(msg) {
+    let stderrCharDev = false;
+    try { stderrCharDev = fs.fstatSync(2).isCharacterDevice(); } catch { /* ignore */ }
+    fs.appendFileSync(probePath, JSON.stringify({
+        daemon: isDaemon,
+        stderrCharDev,
+        ids: (msg.items || []).map(x => x.id),
+        firstPrompt: msg.items?.[0]?.prompt || '',
+    }) + '\\n');
+}
+
+async function runJob(msg) {
+    recordProbe(msg);
+    const items = Array.isArray(msg.items) ? msg.items : [];
+    const firstPrompt = String(items[0]?.prompt || '');
+    emit({ event: 'loaded', seconds: 0.01 });
+
+    if (firstPrompt.includes('HANG_FOREVER')) {
+        setInterval(() => {}, 60000);
+        await new Promise(() => {});
+        return;
+    }
+    if (firstPrompt.includes('FATAL_FINISHED')) {
+        emit({ event: 'fatal', message: 'FATAL_CANARY_8821' });
+        emit({ event: 'finished', seconds: 0.01 });
+        return;
+    }
+    if (firstPrompt.includes('FATAL_EXIT_3')) {
+        emit({ event: 'fatal', message: 'FATAL_EXIT_CANARY_33' });
+        setTimeout(() => process.exit(3), 15);
+        return;
+    }
+    if (firstPrompt.includes('CRASH_STDERR')) {
+        process.stderr.write('STDERR_CRASH_CANARY_771\\n');
+        if (firstPrompt.includes('WITH_FATAL')) {
+            emit({ event: 'fatal', message: 'FATAL_SECRET_CANARY_99' });
+        }
+        setTimeout(() => process.exit(2), 15);
+        return;
+    }
+    if (firstPrompt.includes('PARTIAL_CRASH')) {
+        emit({ event: 'done', id: items[0].id, seconds: 0.01, jpeg: jpgB64, engine: 'FakePaint' });
+        setTimeout(() => process.exit(1), 15);
+        return;
+    }
+
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (i > 0) await new Promise(r => setTimeout(r, 25));
+        if (it.id.startsWith('err-')) {
+            emit({ event: 'error', id: it.id, message: 'ITEM_ERR_CANARY_' + it.id });
+        } else if (it.id.startsWith('baddone-')) {
+            emit({ event: 'done', id: it.id, seconds: 0.01 });
+        } else {
+            emit({ event: 'done', id: it.id, seconds: 0.01, jpeg: jpgB64, engine: 'FakePaint' });
+        }
+    }
+    if (isDaemon) {
+        emit({ event: 'finished', seconds: 0.02 });
+    } else {
+        process.exit(0);
+    }
+}
+
+if (isDaemon) {
+    emit({ event: 'ready' });
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const msg = JSON.parse(trimmed);
+        if (msg.cmd === 'shutdown') {
+            emit({ event: 'bye' });
+            process.exit(0);
+        }
+        void runJob(msg);
+    });
+} else {
+    const chunks = [];
+    process.stdin.on('data', c => chunks.push(c));
+    process.stdin.on('end', () => {
+        const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        void runJob(msg);
+    });
+}
+`);
+
+    const makeMockEngine = () => {
+        let fgWaiters = false;
+        let enqueues = 0;
+        const rawErrors = [];
+        const onEnqueueHooks = [];
+        let chain = Promise.resolve();
+        return {
+            backend: 'koboldcpp',
+            capabilities: { canUnload: true },
+            door: { listening: true, recovery: null },
+            hasForegroundWaiters: () => fgWaiters,
+            setForegroundWaiters: (v) => { fgWaiters = Boolean(v); },
+            get enqueues() { return enqueues; },
+            rawErrors,
+            onNextEnqueue(fn) { onEnqueueHooks.push(fn); },
+            cancelQueued: () => false,
+            enqueueExclusive(task) {
+                enqueues++;
+                const idx = enqueues;
+                const hook = onEnqueueHooks.shift();
+                chain = chain.then(async () => {
+                    hook?.(idx, task);
+                    if (task.isCancelled?.()) {
+                        task.onError?.(new Error('Cancelled'));
+                        task.onFinished?.();
+                        return;
+                    }
+                    try {
+                        await task.work();
+                    } catch (err) {
+                        rawErrors.push(String(err?.message || err));
+                        task.onError?.(err);
+                    } finally {
+                        task.onFinished?.();
+                    }
+                });
+                return task;
+            },
+            async close() { await chain; },
+        };
+    };
+
+    const waitEnded = async (painter, jid, user = 'u1') => {
+        for (let i = 0; i < 200; i++) {
+            const st = painter.status(jid, user);
+            if (st?.endedAt) return st;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        throw new Error(`Paint job ${jid} timed out`);
+    };
+
+    const waitPhase = async (painter, jid, phase, user = 'u1') => {
+        for (let i = 0; i < 150; i++) {
+            const st = painter.status(jid, user);
+            if (st?.phase === phase || st?.endedAt) return st;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        throw new Error(`Paint job ${jid} did not reach phase ${phase}`);
+    };
+
+    for (const mode of ['daemon', 'oneshot']) {
+        const isDaemon = mode === 'daemon';
+        const mockEngine = makeMockEngine();
+        const painter = createPainter({
+            engine: mockEngine,
+            adminPassword: () => 'pw',
+            provider: 'mflux',
+            python: process.execPath,
+            script: scriptPath,
+            daemonScript: isDaemon,
+            keepWarm: isDaemon,
+            model: modelDir,
+            log: () => {},
+        });
+        t.after(async () => { await painter.close(); });
+
+        // (a) Between-item yield on done AND on error when engine.hasForegroundWaiters() is true + remaining-item requeue
+        mockEngine.setForegroundWaiters(false);
+        mockEngine.onNextEnqueue(() => {}); // chunk 1: ok-1 saves -> flips fgWaiters=true -> yields after ok-1
+        mockEngine.onNextEnqueue(() => { mockEngine.setForegroundWaiters(true); }); // chunk 2: err-2 emits error -> yields again
+        mockEngine.onNextEnqueue(() => { mockEngine.setForegroundWaiters(false); }); // chunk 3: baddone-3 + ok-4 finish
+        const jYield = painter.start({
+            user: 'u1',
+            role: 'admin',
+            avatar: 'Guide.png',
+            chat: `YieldStory-${mode}`,
+            items: [
+                { id: 'ok-1', prompt: `Scene one ${mode}`, seed: 101 },
+                { id: 'err-2', prompt: `Scene two ${mode}`, seed: 102 },
+                { id: 'baddone-3', prompt: `Scene three ${mode}`, seed: 103 },
+                { id: 'ok-4', prompt: `Scene four ${mode}`, seed: 104 },
+            ],
+            save: (name) => {
+                if (name.includes('-101.')) mockEngine.setForegroundWaiters(true);
+                return `/user/images/Guide/${name}`;
+            },
+        });
+        const stYield = await waitEnded(painter, jYield);
+        assert.equal(stYield.phase, 'done', `${mode}: yielded batch must finish done`);
+        assert.equal(mockEngine.enqueues, 3, `${mode}: must requeue remaining items across 3 chunks`);
+        assert.deepEqual(stYield.results.map(r => r.id), ['ok-1', 'ok-4'], `${mode}: completed items preserved across yield`);
+        assert.deepEqual(stYield.failed.map(f => f.id), ['err-2', 'baddone-3'], `${mode}: failed items preserved across yield`);
+        assert.equal(stYield.failed[0].message, 'ITEM_ERR_CANARY_err-2');
+        assert.equal(stYield.failed[1].message, 'The painter sent no picture');
+
+        // (b) Try item error redaction
+        const jTryErr = painter.start({
+            user: 'u1',
+            role: 'admin',
+            avatar: 'Guide.png',
+            chat: `TryErr-${mode}`,
+            tryId: `try-item-err-${mode}`,
+            items: [
+                { id: 'err-secret', prompt: 'Private scene', seed: 201 },
+                { id: 'ok-after', prompt: 'Private scene 2', seed: 202 },
+            ],
+            save: (name) => `/api/relay/memory/try-item-err-${mode}/${name}`,
+        });
+        const stTryErr = await waitEnded(painter, jTryErr);
+        assert.equal(stTryErr.phase, 'done');
+        assert.equal(stTryErr.failed.length, 1);
+        assert.equal(stTryErr.failed[0].message, 'Painting failed.', `${mode}: Try item error must be redacted`);
+
+        // (b2) Daemon fatal + finished (non-Try and Try)
+        if (isDaemon) {
+            const jFatal = painter.start({
+                user: 'u1', role: 'admin', avatar: 'Guide.png', chat: 'FatalStory',
+                items: [{ id: 'f1', prompt: 'FATAL_FINISHED', seed: 210 }],
+                save: (name) => `/user/images/Guide/${name}`,
+            });
+            const stFatal = await waitEnded(painter, jFatal);
+            assert.equal(stFatal.phase, 'failed');
+            assert.equal(stFatal.error, 'FATAL_CANARY_8821');
+
+            const jFatalTry = painter.start({
+                user: 'u1', role: 'admin', avatar: 'Guide.png', chat: 'FatalTry', tryId: 'try-fatal-1',
+                items: [{ id: 'f2', prompt: 'FATAL_FINISHED', seed: 211 }],
+                save: (name) => `/api/relay/memory/try-fatal-1/${name}`,
+            });
+            const stFatalTry = await waitEnded(painter, jFatalTry);
+            assert.equal(stFatalTry.phase, 'failed');
+            assert.equal(stFatalTry.error, 'Painting failed.');
+        }
+
+        // (b3) Fatal event followed by abnormal non-zero exit code (3)
+        const errLenBeforeFatalExit = mockEngine.rawErrors.length;
+        const jFatalExit = painter.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `FatalExit-${mode}`,
+            items: [{ id: 'fe1', prompt: `FATAL_EXIT_3 ${mode}`, seed: 220 }],
+            save: (name) => `/user/images/Guide/${name}`,
+        });
+        const stFatalExit = await waitEnded(painter, jFatalExit);
+        assert.equal(stFatalExit.phase, 'failed');
+        assert.equal(mockEngine.rawErrors[errLenBeforeFatalExit], 'The painter stopped (3): FATAL_EXIT_CANARY_33');
+        assert.equal(stFatalExit.error, 'The painter stopped (3): FATAL_EXIT_CANARY_33');
+
+        // (b4) Non-Try abnormal exit code (2) surfaces stderr tail
+        const errLenBeforeCrash = mockEngine.rawErrors.length;
+        const jCrash = painter.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `Crash-${mode}`,
+            items: [{ id: 'c1', prompt: `CRASH_STDERR non-try-${mode}`, seed: 230 }],
+            save: (name) => `/user/images/Guide/${name}`,
+        });
+        const stCrash = await waitEnded(painter, jCrash);
+        assert.equal(stCrash.phase, 'failed');
+        assert.equal(mockEngine.rawErrors[errLenBeforeCrash], 'The painter stopped (2): STDERR_CRASH_CANARY_771');
+        assert.equal(stCrash.error, 'The painter stopped (2): STDERR_CRASH_CANARY_771');
+
+        // (c) Try privacy invariant: abnormal exit redacts raw error to 'no details', public status to 'Painting failed.', and one-shot uses stderr: 'ignore'
+        const errLenBeforeTryCrash = mockEngine.rawErrors.length;
+        const jTryCrash = painter.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `TryCrash-${mode}`, tryId: `try-crash-${mode}`,
+            items: [{ id: 'tc1', prompt: `CRASH_STDERR WITH_FATAL try-${mode}`, seed: 231 }],
+            save: (name) => `/api/relay/memory/try-crash-${mode}/${name}`,
+        });
+        const stTryCrash = await waitEnded(painter, jTryCrash);
+        assert.equal(stTryCrash.phase, 'failed');
+        assert.equal(
+            mockEngine.rawErrors[errLenBeforeTryCrash],
+            'The painter stopped (2): no details',
+            `${mode}: Try crash must redact internal error detail to 'no details'`,
+        );
+        assert.equal(stTryCrash.error, 'Painting failed.', `${mode}: Try crash public error must be scrubbed`);
+        assert.equal(stTryCrash.error.includes('STDERR_CRASH_CANARY'), false);
+        assert.equal(stTryCrash.error.includes('FATAL_SECRET_CANARY'), false);
+
+        // (b5) Partial result before abnormal exit still finishes done with produced image
+        const jPartial = painter.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `Partial-${mode}`,
+            items: [
+                { id: 'pc1', prompt: `PARTIAL_CRASH ${mode}`, seed: 240 },
+                { id: 'pc2', prompt: `Never reached ${mode}`, seed: 241 },
+            ],
+            save: (name) => `/user/images/Guide/${name}`,
+        });
+        const stPartial = await waitEnded(painter, jPartial);
+        assert.equal(stPartial.phase, 'done');
+        assert.equal(stPartial.results.length, 1);
+
+        // (b6) Mid-flight cancel cleanly transitions to Cancelled
+        const jCancel = painter.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `Cancel-${mode}`,
+            items: [{ id: 'cn1', prompt: `HANG_FOREVER cancel-${mode}`, seed: 250 }],
+            save: (name) => `/user/images/Guide/${name}`,
+        });
+        await waitPhase(painter, jCancel, 'painting');
+        assert.equal(painter.cancel(jCancel, 'u1'), true);
+        const stCancel = await waitEnded(painter, jCancel);
+        assert.equal(stCancel.phase, 'failed');
+        assert.equal(stCancel.error, 'Cancelled');
+    }
+
+    // Verify one-shot stderr: 'ignore' on Try vs 'pipe' on non-Try (POSIX /dev/null is char device)
+    const probes = fs.readFileSync(probeLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    if (process.platform !== 'win32') {
+        const oneShotNonTry = probes.find(p => !p.daemon && p.firstPrompt.includes('CRASH_STDERR non-try-oneshot'));
+        const oneShotTry = probes.find(p => !p.daemon && p.firstPrompt.includes('CRASH_STDERR WITH_FATAL try-oneshot'));
+        assert.ok(oneShotNonTry, 'expected non-Try one-shot probe record');
+        assert.ok(oneShotTry, 'expected Try one-shot probe record');
+        assert.equal(oneShotNonTry.stderrCharDev, false, 'non-Try one-shot painter must pipe stderr');
+        assert.equal(oneShotTry.stderrCharDev, true, 'Try one-shot painter must spawn with stderr: ignore');
+    }
+
+    // Run daemon and one-shot timeout paths in parallel (1s floor -> ~1s wall time total)
+    await Promise.all(['daemon', 'oneshot'].map(async (mode) => {
+        const isDaemon = mode === 'daemon';
+        const mockEngine = makeMockEngine();
+        const tp = createPainter({
+            engine: mockEngine,
+            adminPassword: () => 'pw',
+            provider: 'mflux',
+            python: process.execPath,
+            script: scriptPath,
+            daemonScript: isDaemon,
+            keepWarm: isDaemon,
+            model: modelDir,
+            timing: { base: 0, perItem: 0 },
+            log: () => {},
+        });
+        t.after(async () => { await tp.close(); });
+        const jTo = tp.start({
+            user: 'u1', role: 'admin', avatar: 'Guide.png', chat: `Timeout-${mode}`,
+            items: [{ id: 'to1', prompt: `HANG_FOREVER timeout-${mode}`, seed: 260 }],
+            save: (name) => `/user/images/Guide/${name}`,
+        });
+        const stTo = await waitEnded(tp, jTo);
+        assert.equal(stTo.phase, 'failed');
+        assert.equal(stTo.error, 'Painting took too long');
+    }));
+});
+
+test('Turn Relay & Engine: /predict adopt hit & hash-miss discard, 202 queued abort + error terminal state, and runExclusiveBatch cancelled middle + FG yield + warm-standby wake', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const { Readable } = await import('node:stream');
+    const express = (await import('express')).default;
+    const { createTurnRelay } = await import('../server/relay/turns.mjs');
+    const { createEngine } = await import('../server/relay/engine.mjs');
+
+    // 1. Speculative /predict -> /start adoption hit, hash-miss discard, /predict/cancel, and 202 queued abort + error terminal states
+    let completeCalls = 0;
+    let abortCalls = 0;
+    let nextCompleteMode = 'normal';
+    let predDoneResolve = null;
+    let predDone = Promise.resolve();
+    let predAdmitResolve = null;
+    let predAdmitted = Promise.resolve();
+    let predMissChunk = null;
+    let releaseQueueErr = null;
+    let relay = null;
+    const audioAheadCalls = [];
+
+    const mockEngine = {
+        backend: 'koboldcpp',
+        isRemote: false,
+        door: { listening: true },
+        async complete({ body, idleKey, signal, onQueued, onAdmitted }) {
+            completeCalls++;
+            if (idleKey) {
+                const admitted = relay.admitPrediction(idleKey);
+                assert.equal(admitted, true, `prediction ${idleKey} must be admitted`);
+                onAdmitted?.();
+                if (nextCompleteMode === 'pred-hit') {
+                    const stream = new EventEmitter();
+                    setImmediate(() => {
+                        stream.emit('data', Buffer.from('data: {"choices":[{"text":"Speculative harbour reply."}]}\n\ndata: [DONE]\n\n'));
+                        stream.emit('end');
+                        predDoneResolve?.();
+                    });
+                    return { ok: true, status: 200, statusText: 'OK', body: stream };
+                }
+                if (nextCompleteMode === 'pred-open') {
+                    const stream = new EventEmitter();
+                    predMissChunk = Buffer.from('data: {"choices":[{"text":"STALE_PRED_CHUNK"}]}\n\n');
+                    signal.addEventListener('abort', () => {
+                        stream.emit('close');
+                    }, { once: true });
+                    setImmediate(() => {
+                        stream.emit('data', predMissChunk);
+                        predAdmitResolve?.();
+                    });
+                    return { ok: true, status: 200, statusText: 'OK', body: stream };
+                }
+            }
+            if (nextCompleteMode === 'queue-abort') {
+                onQueued?.();
+                await new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(new Error('Aborted in queue')), { once: true });
+                });
+            }
+            if (nextCompleteMode === 'queue-503') {
+                onQueued?.();
+                await new Promise(r => { releaseQueueErr = r; });
+                onAdmitted?.();
+                return {
+                    ok: false,
+                    status: 503,
+                    statusText: 'Service Unavailable',
+                    text: async () => JSON.stringify({ error: 'GPU overloaded' }),
+                };
+            }
+            if (nextCompleteMode === 'queue-throw') {
+                onQueued?.();
+                await new Promise(r => { releaseQueueErr = r; });
+                onAdmitted?.();
+                throw new Error('Socket reset after queue');
+            }
+            onAdmitted?.();
+            return {
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                body: Readable.from([Buffer.from(`data: {"choices":[{"text":"Fresh reply for ${String(body.prompt || '').slice(0, 20)}"}]}\n\ndata: [DONE]\n\n`)]),
+            };
+        },
+        async abort() {
+            abortCalls++;
+            return { ok: true, status: 200 };
+        },
+    };
+
+    relay = createTurnRelay({
+        engine: mockEngine,
+        userKey: () => 'u1',
+        memory: createMemoryStore(),
+        canPredict: () => true,
+        audioAhead: async (turn, chunks) => {
+            audioAheadCalls.push({ id: turn.id, mode: turn.mode, complete: Boolean(chunks) });
+        },
+    });
+    t.after(() => relay.shutdown());
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.user = { profile: { handle: 'u1', role: 'admin' } }; next(); });
+    const router = express.Router();
+    relay.registerRoutes(router);
+    app.use(router);
+    const srv = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    t.after(() => new Promise(r => { srv.closeAllConnections?.(); srv.close(() => r()); }));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+
+    // 1a. Complete + ack prior turn so it is eligible as /predict `after`
+    const priorRes = await fetch(`${base}/start?id=priorJob01&avatar=Guide.png&chat=StoryP&type=normal&len=2&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Prior turn prompt' }),
+    });
+    assert.equal(priorRes.status, 200);
+    const priorText = await priorRes.text();
+    const ackPrior = await fetch(`${base}/ack?id=priorJob01&received=${Buffer.byteLength(priorText)}`, { method: 'POST' });
+    assert.equal((await ackPrior.json()).delivered, true);
+
+    // 1b. /predict starts speculative job, second /predict on same prior returns 409, then /start adopts HIT
+    nextCompleteMode = 'pred-hit';
+    predDone = new Promise(r => { predDoneResolve = r; });
+    const predPrompt = 'Continue harbour scene.';
+    const predRes1 = await fetch(`${base}/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            key: 'predHit01',
+            after: 'priorJob01',
+            avatar: 'Guide.png',
+            chat: 'StoryP',
+            len: 3,
+            type: 'normal',
+            device: 'dev1',
+            audio: 'full',
+            data: { api_type: 'koboldcpp', stream: true, prompt: predPrompt },
+        }),
+    });
+    assert.equal(predRes1.status, 202);
+    const dupPred = await fetch(`${base}/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            key: 'predDup01',
+            after: 'priorJob01',
+            avatar: 'Guide.png',
+            chat: 'StoryP',
+            len: 3,
+            type: 'normal',
+            device: 'dev1',
+            data: { api_type: 'koboldcpp', stream: true, prompt: predPrompt },
+        }),
+    });
+    assert.equal(dupPred.status, 409, 'second /predict on an already-offered prior turn must return 409');
+    await predDone;
+    await new Promise(r => setTimeout(r, 15));
+
+    const callsBeforeAdopt = completeCalls;
+    const adoptRes = await fetch(`${base}/start?id=adoptHit01&avatar=Guide.png&chat=StoryP&type=normal&len=3&device=dev1`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Depart-Prediction': 'predHit01',
+            'X-Depart-Read': 'full',
+        },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: predPrompt }),
+    });
+    assert.equal(adoptRes.status, 200);
+    assert.equal(adoptRes.headers.get('x-depart-prepared'), '1', 'matching /start must adopt speculative prediction');
+    const adoptText = await adoptRes.text();
+    assert.match(adoptText, /Speculative harbour reply\./);
+    assert.equal(completeCalls, callsBeforeAdopt, 'adopted prediction must not re-invoke engine.complete');
+    assert.ok(audioAheadCalls.length >= 1);
+
+    // Ack adopted turn so it becomes eligible for the hash-miss prediction
+    const ackAdopt = await fetch(`${base}/ack?id=adoptHit01&received=${Buffer.byteLength(adoptText)}`, { method: 'POST' });
+    assert.equal((await ackAdopt.json()).delivered, true);
+
+    // 1c. /predict followed by /start with DIFFERENT prompt -> hash-miss discards and wipes prediction
+    nextCompleteMode = 'pred-open';
+    predAdmitted = new Promise(r => { predAdmitResolve = r; });
+    const predRes2 = await fetch(`${base}/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            key: 'predMiss01',
+            after: 'adoptHit01',
+            avatar: 'Guide.png',
+            chat: 'StoryP',
+            len: 4,
+            type: 'normal',
+            device: 'dev1',
+            audio: 'full',
+            data: { api_type: 'koboldcpp', stream: true, prompt: 'Speculative prompt X' },
+        }),
+    });
+    assert.equal(predRes2.status, 202);
+    await predAdmitted;
+    await new Promise(r => setTimeout(r, 15));
+
+    nextCompleteMode = 'normal';
+    const abortsBeforeMiss = abortCalls;
+    const missRes = await fetch(`${base}/start?id=missTurn01&avatar=Guide.png&chat=StoryP&type=normal&len=4&device=dev1`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Depart-Prediction': 'predMiss01',
+            'X-Depart-Read': 'dialogue',
+        },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Different actual prompt Y' }),
+    });
+    assert.equal(missRes.status, 200);
+    assert.equal(missRes.headers.get('x-depart-prepared'), null, 'hash-miss /start must NOT set X-Depart-Prepared');
+    const missText = await missRes.text();
+    assert.match(missText, /Fresh reply for Different actual pro/);
+    assert.ok(abortCalls > abortsBeforeMiss, 'hash-miss must cancel running stale prediction');
+    assert.equal(predMissChunk.every(b => b === 0), true, 'discarded prediction chunk buffer must be wiped');
+
+    // 1d. /predict/cancel stops an active prediction cleanly; duplicate /start on known done job replays it;
+    // adopted prediction with mismatched audio mode cancels prediction audio; remote direct-prompt guards (turns.mjs:358-377, 404-405, 431)
+    const knownReplay = await fetch(`${base}/start?id=adoptHit01&avatar=Guide.png&chat=StoryP&type=normal&len=3&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: predPrompt }),
+    });
+    assert.equal(knownReplay.status, 200);
+    assert.equal(knownReplay.headers.get('x-relay-job'), 'adoptHit01');
+    await knownReplay.text();
+
+    await fetch(`${base}/ack?id=missTurn01&received=${Buffer.byteLength(missText)}`, { method: 'POST' });
+    nextCompleteMode = 'pred-hit';
+    predDone = new Promise(r => { predDoneResolve = r; });
+    const predAudioMismatch = await fetch(`${base}/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            key: 'predAud01',
+            after: 'missTurn01',
+            avatar: 'Guide.png',
+            chat: 'StoryP',
+            len: 5,
+            type: 'normal',
+            device: 'dev1',
+            audio: 'full',
+            data: { api_type: 'koboldcpp', stream: true, prompt: 'Audio mismatch prompt' },
+        }),
+    });
+    assert.equal(predAudioMismatch.status, 202);
+    await predDone;
+    await new Promise(r => setTimeout(r, 15));
+    const adoptNoAudio = await fetch(`${base}/start?id=adoptAud01&avatar=Guide.png&chat=StoryP&type=normal&len=5&device=dev1`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Depart-Prediction': 'predAud01',
+            'X-Depart-Read': 'off',
+        },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Audio mismatch prompt' }),
+    });
+    assert.equal(adoptNoAudio.status, 200);
+    assert.equal(adoptNoAudio.headers.get('x-depart-prepared'), '1');
+    const adoptNoAudioText = await adoptNoAudio.text();
+    await fetch(`${base}/ack?id=adoptAud01&received=${Buffer.byteLength(adoptNoAudioText)}`, { method: 'POST' });
+
+    nextCompleteMode = 'pred-open';
+    predAdmitted = new Promise(r => { predAdmitResolve = r; });
+    const predRes3 = await fetch(`${base}/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            key: 'predCan01',
+            after: 'adoptAud01',
+            avatar: 'Guide.png',
+            chat: 'StoryP',
+            len: 6,
+            type: 'normal',
+            device: 'dev1',
+            data: { api_type: 'koboldcpp', stream: true, prompt: 'To be cancelled' },
+        }),
+    });
+    assert.equal(predRes3.status, 202);
+    await predAdmitted;
+    const cancelPredRes = await fetch(`${base}/predict/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'predCan01', after: 'adoptAud01', device: 'dev1' }),
+    });
+    assert.equal(cancelPredRes.status, 204);
+
+    // Local route rejects remote-api payload with 410 prompt_expired
+    const localRejectRemote = await fetch(`${base}/start?id=locRej01&avatar=Guide.png&chat=StoryP&type=normal&len=7&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'remote-api', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(localRejectRemote.status, 410);
+    assert.equal((await localRejectRemote.json()).code, 'prompt_expired');
+
+    // Remote route without promptToken: 410 wrong api_type, 400 missing messages, 413 >2 MiB, and max_tokens clamp
+    const seenRemoteBodies = [];
+    const remoteRelay = createTurnRelay({
+        llm: {
+            routeEpoch: 1,
+            resolve: () => ({
+                ok: true,
+                mode: 'api',
+                isRemote: true,
+                model: 'test-remote-model',
+                routeEpoch: 1,
+                engine: {
+                    isRemote: true,
+                    async complete({ body }) {
+                        seenRemoteBodies.push(body);
+                        return {
+                            ok: true,
+                            status: 200,
+                            statusText: 'OK',
+                            body: Readable.from([Buffer.from('data: {"choices":[{"text":"Remote ok."}]}\n\ndata: [DONE]\n\n')]),
+                        };
+                    },
+                },
+            }),
+        },
+        userKey: () => 'u1',
+        memory: createMemoryStore(),
+    });
+    t.after(() => remoteRelay.shutdown());
+    const remApp = express();
+    remApp.use(express.json({ limit: '5mb' }));
+    remApp.use((req, _res, next) => { req.user = { profile: { handle: 'u1', role: 'member' } }; next(); });
+    const remRouter = express.Router();
+    remoteRelay.registerRoutes(remRouter);
+    remApp.use(remRouter);
+    const remSrv = await new Promise(r => { const s = remApp.listen(0, '127.0.0.1', () => r(s)); });
+    t.after(() => new Promise(r => { remSrv.closeAllConnections?.(); remSrv.close(() => r()); }));
+    const remBase = `http://127.0.0.1:${remSrv.address().port}`;
+
+    const remWrongType = await fetch(`${remBase}/start?id=remBadT1&avatar=Guide.png&chat=StoryR`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'wrong' }),
+    });
+    assert.equal(remWrongType.status, 410);
+    assert.equal((await remWrongType.json()).code, 'prompt_expired');
+
+    const remNoMsgs = await fetch(`${remBase}/start?id=remNoM01&avatar=Guide.png&chat=StoryR`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'remote-api', stream: true }),
+    });
+    assert.equal(remNoMsgs.status, 400);
+
+    const remHuge = await fetch(`${remBase}/start?id=remBig01&avatar=Guide.png&chat=StoryR`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'remote-api', stream: true, messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024 + 64) }] }),
+    });
+    assert.equal(remHuge.status, 413);
+
+    const remClamp = await fetch(`${remBase}/start?id=remOk001&avatar=Guide.png&chat=StoryR`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'remote-api', stream: true, max_tokens: 99999, messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    assert.equal(remClamp.status, 200);
+    await remClamp.text();
+    assert.equal(seenRemoteBodies[0].max_tokens, 4096, 'member direct remote turn must clamp max_tokens to 4096');
+    assert.equal(seenRemoteBodies[0].model, 'test-remote-model');
+
+    // 2a. 202 queued turn abort
+    nextCompleteMode = 'queue-abort';
+    const abortsBeforeQueued = abortCalls;
+    const qAbortStart = await fetch(`${base}/start?id=qAbort01&avatar=Guide.png&chat=StoryQ&type=normal&len=1&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Queued abort turn' }),
+    });
+    assert.equal(qAbortStart.status, 202);
+    assert.equal(qAbortStart.headers.get('x-relay-job'), 'qAbort01');
+    const qAbortJson = await qAbortStart.json();
+    assert.equal(qAbortJson.state, 'queued');
+    assert.equal(qAbortJson.bytes, 0);
+
+    // Duplicate /start while still queued returns 202 Accepted again
+    const qAbortDup = await fetch(`${base}/start?id=qAbort01&avatar=Guide.png&chat=StoryQ&type=normal&len=1&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Queued abort turn' }),
+    });
+    assert.equal(qAbortDup.status, 202);
+    assert.equal((await qAbortDup.json()).state, 'queued');
+
+    const abortQueuedRes = await fetch(`${base}/abort?id=qAbort01`, { method: 'POST' });
+    assert.equal(abortQueuedRes.status, 200);
+    const abortedQueued = await abortQueuedRes.json();
+    assert.equal(abortedQueued.state, 'aborted');
+    assert.equal(abortedQueued.delivered, true);
+    assert.equal(abortCalls, abortsBeforeQueued, 'aborting a queued-not-admitted turn must not call upstream abortModel');
+
+    // 2b. 202 queued turn -> upstream 503 error terminal state
+    nextCompleteMode = 'queue-503';
+    const q503Start = await fetch(`${base}/start?id=qErr503&avatar=Guide.png&chat=StoryQ&type=normal&len=2&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Queued 503 turn' }),
+    });
+    assert.equal(q503Start.status, 202);
+    assert.equal((await q503Start.json()).state, 'queued');
+    releaseQueueErr();
+    let st503 = null;
+    for (let i = 0; i < 60; i++) {
+        st503 = await (await fetch(`${base}/status?id=qErr503`)).json();
+        if (st503.state !== 'queued' && st503.state !== 'running') break;
+        await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(st503.state, 'error');
+    assert.equal(st503.status, 503);
+    assert.equal(st503.error, 'GPU overloaded');
+    const q503Stream = await fetch(`${base}/stream?id=qErr503`);
+    assert.equal(q503Stream.status, 503);
+    assert.equal(await q503Stream.text(), 'GPU overloaded');
+    const q503Dup = await fetch(`${base}/start?id=qErr503&avatar=Guide.png&chat=StoryQ&type=normal&len=2&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Queued 503 turn' }),
+    });
+    assert.equal(q503Dup.status, 503);
+
+    // 2c. 202 queued turn -> thrown upstream error terminal state
+    nextCompleteMode = 'queue-throw';
+    const qThrowStart = await fetch(`${base}/start?id=qErrThrow&avatar=Guide.png&chat=StoryQ&type=normal&len=3&device=dev1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_type: 'koboldcpp', stream: true, prompt: 'Queued throw turn' }),
+    });
+    assert.equal(qThrowStart.status, 202);
+    assert.equal((await qThrowStart.json()).state, 'queued');
+    releaseQueueErr();
+    let stThrow = null;
+    for (let i = 0; i < 60; i++) {
+        stThrow = await (await fetch(`${base}/status?id=qErrThrow`)).json();
+        if (stThrow.state !== 'queued' && stThrow.state !== 'running') break;
+        await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(stThrow.state, 'error');
+    assert.equal(stThrow.status, 502);
+    assert.equal(stThrow.error, 'Socket reset after queue');
+
+    // 3. Multi-item runExclusiveBatch: thrown item, cancelled middle item, foreground yield, and warm-standby synchronous wake
+    const timeline = [];
+    let loadedModel = 'koboldcpp/Batch-Model';
+    let unloadCalls = 0;
+    let restoreCalls = 0;
+    const mockKcpp = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            let body = {};
+            try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* empty */ }
+            const sendJson = (obj) => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(obj));
+            };
+            if (req.url === '/api/v1/model') return sendJson({ result: loadedModel });
+            if (req.url === '/api/extra/perf') return sendJson({ idle: true, queue: 0, total_gens: 1, quiet: true });
+            if (req.url === '/api/admin/reload_config') {
+                if (body.filename === 'unload_model') {
+                    unloadCalls++;
+                    loadedModel = 'koboldcpp/Inactive';
+                    timeline.push('kcpp:unload');
+                } else {
+                    restoreCalls++;
+                    loadedModel = 'koboldcpp/Batch-Model';
+                    timeline.push('kcpp:restore');
+                }
+                return sendJson({ success: true });
+            }
+            if (req.url === '/v1/completions') {
+                timeline.push('fg:complete');
+                return sendJson({ choices: [{ text: 'Foreground turn reply.' }] });
+            }
+            sendJson({ ok: true });
+        });
+    });
+    await new Promise(r => mockKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => { mockKcpp.closeAllConnections?.(); mockKcpp.close(() => r()); }));
+
+    const engine = createEngine({
+        kcppPort: mockKcpp.address().port,
+        adminPassword: () => 'pw',
+        memory: async () => 32,
+        protectTries: false,
+        log: () => {},
+        timing: { unload: 2000, load: 2000, holdMax: 5000, settle: 5, poll: 15 },
+    });
+    await engine.listen();
+    t.after(() => engine.close());
+
+    // 3a. Multi-item batch: t1 throws, t2 cancelled middle item, t3 yields to foreground LLM turn before t4 runs
+    let t4Done;
+    const t4Finished = new Promise(r => { t4Done = r; });
+    let fgTurnPromise = null;
+    engine.enqueueExclusive({
+        user: 'u1',
+        isCancelled: () => false,
+        work: async () => { timeline.push('t1:work'); throw new Error('boom-t1'); },
+        onError: (e) => timeline.push(`t1:err:${e.message}`),
+        onFinished: () => timeline.push('t1:done'),
+    });
+    engine.enqueueExclusive({
+        user: 'u1',
+        isCancelled: () => true,
+        work: async () => { timeline.push('t2:work'); },
+        onError: (e) => timeline.push(`t2:err:${e.message}`),
+        onFinished: () => timeline.push('t2:done'),
+    });
+    engine.enqueueExclusive({
+        user: 'u1',
+        isCancelled: () => false,
+        work: async () => {
+            timeline.push('t3:work');
+            fgTurnPromise = engine.complete({
+                body: { prompt: 'Urgent foreground turn', max_tokens: 16, stream: false },
+                ctx: { user: 'u2', avatar: 'Guide.png', chat: 'FgStory' },
+            }).then(async (res) => {
+                await res.text();
+                return res;
+            });
+            await new Promise(r => setTimeout(r, 20));
+            assert.equal(engine.hasForegroundWaiters(), true, 'foreground turn must be waiting while t3 finishes');
+        },
+        onError: (e) => timeline.push(`t3:err:${e.message}`),
+        onFinished: () => timeline.push('t3:done'),
+    });
+    engine.enqueueExclusive({
+        user: 'u1',
+        isCancelled: () => false,
+        work: async () => { timeline.push('t4:work'); },
+        onError: (e) => timeline.push(`t4:err:${e.message}`),
+        onFinished: () => { timeline.push('t4:done'); t4Done(); },
+    });
+
+    await t4Finished;
+    const fgRes = await fgTurnPromise;
+    assert.equal(fgRes.status, 200);
+    assert.equal(timeline.includes('t2:work'), false, 'cancelled middle item must never execute work()');
+    assert.ok(timeline.includes('t1:err:boom-t1'), 'thrown exclusive task error must invoke onError');
+    assert.ok(timeline.includes('t2:err:Cancelled'), 'cancelled middle item must receive Cancelled error');
+    assert.ok(timeline.indexOf('t3:work') < timeline.indexOf('fg:complete'), 'foreground turn runs after t3 yields');
+    assert.ok(timeline.indexOf('fg:complete') < timeline.indexOf('t4:work'), 'foreground turn completes before t4 resumes');
+    assert.equal(unloadCalls, 2, 'yielded batch must unload once before yield and once for t4');
+    assert.equal(restoreCalls, 2, 'yielded batch must restore for foreground turn and after t4');
+
+    // 3b. Warm standby synchronous wake (engine.mjs:571-572) + cancelled item skip inside warm-standby resume loop
+    let w3Done;
+    const w3Finished = new Promise(r => { w3Done = r; });
+    const unloadsBeforeWarm = unloadCalls;
+    const restoresBeforeWarm = restoreCalls;
+    engine.enqueueExclusive({
+        user: 'u1',
+        keepWarm: true,
+        isCancelled: () => false,
+        work: async () => { timeline.push('w1:work'); },
+        onFinished: () => {
+            timeline.push('w1:done');
+            // Synchronously enqueue a cancelled item + live item during warm standby entry so queue.length > 0 wakes immediately
+            engine.enqueueExclusive({
+                user: 'u1',
+                keepWarm: false,
+                isCancelled: () => true,
+                work: async () => { timeline.push('w2:work'); },
+                onError: (e) => timeline.push(`w2:err:${e.message}`),
+                onFinished: () => timeline.push('w2:done'),
+            });
+            engine.enqueueExclusive({
+                user: 'u1',
+                keepWarm: false,
+                isCancelled: () => false,
+                work: async () => { timeline.push('w3:work'); },
+                onFinished: () => { timeline.push('w3:done'); w3Done(); },
+            });
+        },
+    });
+    await w3Finished;
+    assert.equal(timeline.includes('w2:work'), false, 'cancelled warm-standby task must never execute work()');
+    assert.ok(timeline.includes('w2:err:Cancelled'));
+    assert.ok(timeline.includes('w3:work'));
+    assert.equal(unloadCalls, unloadsBeforeWarm + 1, 'warm standby synchronous resume must reuse single unload cycle');
+    assert.equal(restoreCalls, restoresBeforeWarm + 1);
+});
+
+test('Storage, Import & Sandboxed Media: forked import parentIntegrity backfill/conflict, Try 9-field parity + unavailable 503, /api/depart/helper redaction, staged-commit symlink-dir rejection, and /memory/:id/:name header parity', async (t) => {
+    const express = (await import('express')).default;
+    const { MEDIA_SANDBOX_CSP } = await import('../server/middleware/security.mjs');
+    const { registerMemoryRoutes } = await import('../server/relay/memory-routes.mjs');
+
+    let kcppMode = 'ok';
+    const mockKcpp = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+            if (req.url === '/api/v1/model') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ result: 'koboldcpp/w0c-helper-model' }));
+            }
+            if (req.url === '/api/extra/perf') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ idle: true, queue: 0, quiet: true, total_gens: 1 }));
+            }
+            if (req.url === '/v1/completions') {
+                if (kcppMode === '500') {
+                    res.writeHead(500, { 'Content-Type': 'text/plain' });
+                    return res.end('HELPER_UPSTREAM_CANARY_4412');
+                }
+                if (kcppMode === 'drop') {
+                    return res.destroy();
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: 'Helper ok.' }] }));
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise(r => mockKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => { mockKcpp.closeAllConnections?.(); mockKcpp.close(() => r()); }));
+
+    const tinyPngB64 = createTinyPng().toString('base64');
+    let holdSdGate = null;
+    let onSdRequest = null;
+    const mockSd = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', async () => {
+            onSdRequest?.();
+            onSdRequest = null;
+            if (holdSdGate) {
+                const g = holdSdGate;
+                holdSdGate = null;
+                await g;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ images: [tinyPngB64] }));
+        });
+    });
+    await new Promise(r => mockSd.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => { mockSd.closeAllConnections?.(); mockSd.close(() => r()); }));
+
+    const { srv, base, tmp, postJson: post } = await startTestServer(t, {
+        prefix: 'dep-w0c-media-',
+        makeOptions: (dir) => ({
+            dataRoot: path.join(dir, 'data'),
+            modelsDir: path.join(dir, 'models'),
+            kcpp: { backend: 'koboldcpp', host: '127.0.0.1', port: mockKcpp.address().port, protectTries: false },
+            painter: { provider: 'sd-webui', endpoint: `http://127.0.0.1:${mockSd.address().port}`, unloadLlm: false },
+        }),
+    });
+
+    await post('/api/characters/create', { name: 'Guide', description: 'Narrator.' });
+    const saveParent = await post('/api/chats/save', {
+        avatar_url: 'Guide.png',
+        file_name: 'ImportParent',
+        chat: [
+            { chat_metadata: { integrity: 'imp-parent-uuid-77', depart: { title: 'Import Parent' } } },
+            { is_user: false, mes: 'A stone lantern glows.' },
+        ],
+    });
+    assert.equal(saveParent.status, 200);
+
+    // 1. Import forked JSONL without parentIntegrity -> backfills parentIntegrity; Try-marked JSONL -> 409 StoryConflict
+    const forkedJsonl = [
+        JSON.stringify({
+            chat_metadata: {
+                integrity: 'imp-child-uuid-88',
+                depart: { title: 'Imported Fork', forkOf: { chat: 'ImportParent', at: 0 } },
+            },
+        }),
+        JSON.stringify({ is_user: false, mes: 'Imported branch prose.' }),
+    ].join('\n');
+    const impOk = await post('/api/import/story', {
+        avatar_url: 'Guide.png',
+        file_name: 'ImportedFork',
+        content: forkedJsonl,
+    });
+    assert.equal(impOk.status, 200);
+    const impLoaded = await post('/api/chats/get', { avatar_url: 'Guide.png', file_name: 'ImportedFork' });
+    assert.equal(impLoaded.status, 200);
+    assert.equal(
+        impLoaded.data[0].chat_metadata.depart.forkOf.parentIntegrity,
+        'imp-parent-uuid-77',
+        'import-routes must backfill forkOf.parentIntegrity from StoryCatalog',
+    );
+
+    const tryConflictJsonl = [
+        JSON.stringify({
+            chat_metadata: {
+                integrity: 'imp-try-bad',
+                depart: { tryId: 'try-conflict-1', forkOf: { chat: 'ImportParent', temporary: true } },
+            },
+        }),
+        JSON.stringify({ is_user: false, mes: 'Should never import.' }),
+    ].join('\n');
+    const impConflict = await post('/api/import/story', {
+        avatar_url: 'Guide.png',
+        file_name: 'ImportedTryBlocked',
+        content: tryConflictJsonl,
+    });
+    assert.equal(impConflict.status, 409, 'importing Try-marked JSONL must return 409 StoryConflict');
+
+    // 2. Try summary 9-field parity across /api/relay/memory/list and /api/stories + memory/create 503 no_engine
+    await post('/api/books/edit', {
+        name: 'ParitySharedBook',
+        data: { entries: { 0: { uid: 0, comment: 'Warden', key: ['Warden'], content: 'Keeps the key.' } } },
+    });
+    const health = await (await fetch(`${base}/api/relay/health`)).json();
+    const unsavedTryFile = `Depart Try ${crypto.randomUUID()}`;
+    const savedTryFile = `Depart Try ${crypto.randomUUID()}`;
+    const savedTryBook = `Chat Book ${savedTryFile}`;
+    const tcUnsaved = await post('/api/relay/memory/create', {
+        avatar: 'Guide.png',
+        file: unsavedTryFile,
+        parent: 'ImportParent',
+        book: `Chat Book ${unsavedTryFile}`,
+        character: 'Guide',
+        isolated: true,
+        protocol: health.version,
+    });
+    assert.equal(tcUnsaved.status, 200);
+
+    const tcSaved = await post('/api/relay/memory/create', {
+        avatar: 'Guide.png',
+        file: savedTryFile,
+        parent: 'ImportParent',
+        book: savedTryBook,
+        character: 'Guide',
+        isolated: true,
+        protocol: health.version,
+    });
+    assert.equal(tcSaved.status, 200);
+    const tryId = tcSaved.data.id;
+
+    const saveTryChat = await post('/api/relay/memory/chats/save', {
+        avatar_url: 'Guide.png',
+        file_name: savedTryFile,
+        tryId,
+        chat: [
+            { chat_metadata: { integrity: 'try-parity-1', book: savedTryBook, depart: { title: 'Parity Try', tryId, forkOf: { chat: 'ImportParent', temporary: true } } } },
+            { is_user: false, mes: 'Try branch text.' },
+        ],
+    });
+    assert.equal(saveTryChat.status, 200);
+    assert.equal((await post('/api/relay/memory/books/get', {
+        name: 'ParitySharedBook', avatar: 'Guide.png', file: savedTryFile, tryId,
+    })).status, 200);
+    assert.equal((await post('/api/relay/memory/books/edit', {
+        name: 'ParitySharedBook',
+        avatar: 'Guide.png',
+        file: savedTryFile,
+        tryId,
+        expected: 0,
+        data: { entries: { 0: { uid: 0, comment: 'Warden', key: ['Warden'], content: 'Edited in Try.' } } },
+    })).status, 200);
+
+    const memList = await (await fetch(`${base}/api/relay/memory/list`)).json();
+    const storiesLib = await (await fetch(`${base}/api/stories`)).json();
+    assert.deepEqual(storiesLib.tries, memList, '/api/stories tries summary must match /api/relay/memory/list exactly');
+    const expectedKeys = ['avatar', 'book', 'character', 'file', 'id', 'localOnly', 'parent', 'saved', 'shared'];
+    assert.equal(memList.length, 2);
+    for (const item of memList) {
+        assert.deepEqual(Object.keys(item).sort(), expectedKeys, 'Try summary must contain exact 9 canonical fields');
+    }
+    const savedRow = memList.find(x => x.id === tryId);
+    const unsavedRow = memList.find(x => x.id === tcUnsaved.data.id);
+    assert.equal(savedRow.saved, true);
+    assert.deepEqual(savedRow.shared, ['ParitySharedBook']);
+    assert.equal(savedRow.parent, 'ImportParent');
+    assert.equal(savedRow.book, savedTryBook);
+    assert.equal(savedRow.character, 'Guide');
+    assert.equal(savedRow.localOnly, Boolean(tcSaved.data.localOnly));
+    assert.equal(unsavedRow.saved, false);
+    assert.deepEqual(unsavedRow.shared, []);
+
+    // Direct memory-routes test for llm.effectiveTryMode() === 'unavailable' -> 503 no_engine (memory-routes.mjs:185-189)
+    const noEngineApp = express();
+    noEngineApp.use(express.json());
+    noEngineApp.use((req, _res, next) => {
+        req.user = { profile: { handle: 'u1', role: 'admin' }, directories: srv.userDirs };
+        next();
+    });
+    const noEngineRouter = express.Router();
+    registerMemoryRoutes(noEngineRouter, {
+        memory: createMemoryStore(),
+        voices: null,
+        llm: { effectiveTryMode: () => 'unavailable' },
+        userKey: () => 'u1',
+        matchesTry: () => true,
+        staleTry: (res) => res.sendStatus(409),
+        stopWorkFor: () => ({ replies: 0, painting: 0 }),
+        picturesOnTheirWay: () => false,
+        storyEvents: null,
+        version: 5,
+    });
+    noEngineApp.use(noEngineRouter);
+    const noEngSrv = await new Promise(r => { const s = noEngineApp.listen(0, '127.0.0.1', () => r(s)); });
+    t.after(() => new Promise(r => { noEngSrv.closeAllConnections?.(); noEngSrv.close(() => r()); }));
+    const unavailRes = await fetch(`http://127.0.0.1:${noEngSrv.address().port}/memory/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'Guide.png', file: 'NoEngTry', isolated: true, protocol: 5 }),
+    });
+    assert.equal(unavailRes.status, 503);
+    assert.equal((await unavailRes.json()).code, 'no_engine');
+
+    // 3. /api/depart/helper error redaction (prompt-routes.mjs:669-673 and catch 680-687)
+    kcppMode = '500';
+    const helperNonTry500 = await post('/api/depart/helper', {
+        avatar: 'Guide.png',
+        file: 'ImportParent',
+        systemPrompt: 'Summarize.',
+        prompt: 'What happened?',
+    });
+    assert.equal(helperNonTry500.status, 500);
+    assert.match(String(helperNonTry500.data.error || ''), /HELPER_UPSTREAM_CANARY_4412/);
+
+    const helperTry500 = await post('/api/depart/helper', {
+        avatar: 'Guide.png',
+        file: savedTryFile,
+        tryId,
+        systemPrompt: 'Summarize.',
+        prompt: 'What happened?',
+    });
+    assert.equal(helperTry500.status, 500);
+    assert.equal(helperTry500.data.error, 'Helper unavailable', 'Try /api/depart/helper must redact non-ok upstream error');
+    assert.equal(String(helperTry500.data.error || '').includes('HELPER_UPSTREAM_CANARY_4412'), false);
+
+    kcppMode = 'drop';
+    const helperNonTryDrop = await post('/api/depart/helper', {
+        avatar: 'Guide.png',
+        file: 'ImportParent',
+        systemPrompt: 'Summarize.',
+        prompt: 'Drop socket.',
+    });
+    assert.equal(helperNonTryDrop.status, 502);
+    assert.ok(String(helperNonTryDrop.data.error || '').length > 0);
+
+    const helperTryDrop = await post('/api/depart/helper', {
+        avatar: 'Guide.png',
+        file: savedTryFile,
+        tryId,
+        systemPrompt: 'Summarize.',
+        prompt: 'Drop socket.',
+    });
+    assert.equal(helperTryDrop.status, 502);
+    assert.equal(helperTryDrop.data.error, 'Helper unavailable', 'Try /api/depart/helper must redact caught upstream error');
+    kcppMode = 'ok';
+
+    // 4. Non-ephemeral paint write + TOCTOU symlink-dir rejection & staged-commit symlink-dir rejection (paint-routes.mjs:384-392, 465-472)
+    const outsideDir = path.join(tmp, 'outside-paint-target');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(srv.userDirs.userImages, { recursive: true });
+
+    const waitPaintStatus = async (jobId) => {
+        for (let i = 0; i < 100; i++) {
+            const st = await (await fetch(`${base}/api/relay/paint/status?job=${encodeURIComponent(jobId)}`)).json();
+            if (st?.endedAt) return st;
+            await new Promise(r => setTimeout(r, 15));
+        }
+        throw new Error(`Paint status timeout for ${jobId}`);
+    };
+
+    // 4a. Non-ephemeral happy path writes image to disk (paint-routes.mjs:384-392)
+    const realPaintStart = await post('/api/relay/paint', {
+        avatar: 'Guide.png',
+        chat: 'ImportParent',
+        character: 'DiskPaintChar',
+        items: [{ id: 'dp1', prompt: 'Brass lantern', seed: 10 }],
+    });
+    assert.equal(realPaintStart.status, 200);
+    const realPaintDone = await waitPaintStatus(realPaintStart.data.job);
+    assert.equal(realPaintDone.phase, 'done');
+    assert.equal(realPaintDone.results.length, 1);
+    assert.match(realPaintDone.results[0].url, /^user\/images\/DiskPaintChar\//);
+    const writtenRel = realPaintDone.results[0].url.slice('user/images/'.length);
+    assert.equal(fs.existsSync(path.join(srv.userDirs.userImages, writtenRel)), true);
+
+    // 4b. Non-ephemeral TOCTOU symlink-dir rejection inside save callback (paint-routes.mjs:386-388)
+    if (process.platform !== 'win32') {
+        let releaseSd;
+        holdSdGate = new Promise(r => { releaseSd = r; });
+        const sdArrived = new Promise(r => { onSdRequest = r; });
+        const toctouStart = await post('/api/relay/paint', {
+            avatar: 'Guide.png',
+            chat: 'ImportParent',
+            character: 'ToctouSymChar',
+            items: [{ id: 'tp1', prompt: 'Symlink race', seed: 11 }],
+        });
+        assert.equal(toctouStart.status, 200);
+        await sdArrived;
+        const toctouLink = path.join(srv.userDirs.userImages, 'ToctouSymChar');
+        fs.symlinkSync(outsideDir, toctouLink);
+        releaseSd();
+        const toctouDone = await waitPaintStatus(toctouStart.data.job);
+        assert.equal(toctouDone.phase, 'failed');
+        assert.match(String(toctouDone.error || ''), /Invalid image folder/i);
+        assert.equal(fs.readdirSync(outsideDir).length, 0, 'TOCTOU symlink paint must write zero files outside');
+        fs.unlinkSync(toctouLink);
+
+        // 4c. Staged paint + staged GET header parity + staged-commit symlink-dir rejection (paint-routes.mjs:465-472)
+        const stagedStart = await post('/api/relay/paint', {
+            avatar: 'Guide.png',
+            chat: 'ImportParent',
+            character: 'StagedSymChar',
+            ephemeral: true,
+            items: [{ id: 'sp1', prompt: 'Staged portrait', seed: 12 }],
+        });
+        assert.equal(stagedStart.status, 200);
+        const stagedDone = await waitPaintStatus(stagedStart.data.job);
+        assert.equal(stagedDone.phase, 'done');
+        const stagedUrl = stagedDone.results[0].url;
+        assert.match(stagedUrl, /^api\/relay\/paint\/staged\//);
+
+        const stagedGet = await fetch(`${base}/${stagedUrl}`);
+        assert.equal(stagedGet.status, 200);
+        assert.equal(stagedGet.headers.get('content-type'), 'image/png');
+        assert.equal(stagedGet.headers.get('content-security-policy'), MEDIA_SANDBOX_CSP);
+        assert.equal(stagedGet.headers.get('cache-control'), 'no-store');
+        assert.equal(stagedGet.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(stagedGet.headers.get('referrer-policy'), 'no-referrer');
+        assert.equal(stagedGet.headers.get('etag'), null);
+
+        const missingCommit = await post('/api/relay/paint/staged/commit', {
+            keepUrls: ['api/relay/paint/staged/0123456789abcdef0123456789abcdef.png'],
+        });
+        assert.equal(missingCommit.status, 404, 'staged/commit must return 404 for unknown/expired staged picture');
+
+        const stagedLink = path.join(srv.userDirs.userImages, 'StagedSymChar');
+        fs.symlinkSync(outsideDir, stagedLink);
+        const symCommit = await post('/api/relay/paint/staged/commit', { keepUrls: [stagedUrl] });
+        assert.equal(symCommit.status, 400, 'staged/commit must reject symlinked character image folder');
+        assert.equal(symCommit.data.error, 'Invalid image folder');
+        assert.equal(fs.readdirSync(outsideDir).length, 0, 'rejected staged/commit must write zero files outside');
+
+        fs.unlinkSync(stagedLink);
+        const okCommit = await post('/api/relay/paint/staged/commit', { keepUrls: [stagedUrl] });
+        assert.equal(okCommit.status, 200);
+        assert.match(okCommit.data.committed[stagedUrl], /^user\/images\/StagedSymChar\//);
+        const committedRel = okCommit.data.committed[stagedUrl].slice('user/images/'.length);
+        assert.equal(fs.existsSync(path.join(srv.userDirs.userImages, committedRel)), true);
+    }
+
+    // 5. Exact sandboxed media header parity on /api/relay/memory/:id/:name across JPEG, PNG, WebP, and 404 (memory-routes.mjs:397-411)
+    const relay = srv.getRelay();
+    const heldTry = relay.memory.byId('default-user', tryId);
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+    const pngBytes = createTinyPng();
+    const webpBytes = Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00\x00\x00\x00\x00', 'binary');
+    for (const [name, bytes, expectedMime] of [
+        ['pic.jpg', jpegBytes, 'image/jpeg'],
+        ['pic.png', pngBytes, 'image/png'],
+        ['pic.webp', webpBytes, 'image/webp'],
+    ]) {
+        const memUrl = relay.memory.putPicture('default-user', heldTry, name, bytes);
+        const res = await fetch(`${base}/${memUrl}`);
+        assert.equal(res.status, 200, `${name} must serve 200`);
+        assert.equal(res.headers.get('content-type'), expectedMime, `${name} MIME must match magic bytes`);
+        assert.equal(res.headers.get('content-security-policy'), MEDIA_SANDBOX_CSP, `${name} CSP must match MEDIA_SANDBOX_CSP`);
+        assert.equal(res.headers.get('cache-control'), 'no-store', `${name} Cache-Control must be no-store`);
+        assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${name} X-Content-Type-Options must be nosniff`);
+        assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${name} Referrer-Policy must be no-referrer`);
+        assert.equal(res.headers.get('etag'), null, `${name} must not emit ETag header`);
+    }
+    const missingMemPic = await fetch(`${base}/api/relay/memory/${tryId}/does-not-exist.jpg`);
+    assert.equal(missingMemPic.status, 404);
 });

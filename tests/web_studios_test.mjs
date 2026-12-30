@@ -1386,6 +1386,444 @@ test('Painter wake-aware polling, helper network retry, and friendly connection-
     });
 });
 
+function makeHtmlContainer(initialTag = 'div') {
+    const decodeHtml = (s) => String(s || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+    const toCamel = (s) => s.replace(/-([a-z0-9])/gi, (_, c) => c.toUpperCase());
+
+    const makeNode = (tag = 'div', attrs = new Map(), inner = '') => {
+        const listeners = new Map();
+        const classes = new Set(String(attrs.get('class') || '').split(/\s+/).filter(Boolean));
+        const dataset = {};
+        for (const [k, v] of attrs) {
+            if (k.startsWith('data-')) dataset[toCamel(k.slice(5))] = v;
+        }
+        const tagUpper = String(tag || 'div').toUpperCase();
+        let initialVal = attrs.has('value') ? attrs.get('value') : '';
+        if (tagUpper === 'TEXTAREA') {
+            initialVal = decodeHtml(inner);
+        } else if (tagUpper === 'SELECT') {
+            const selOpt = /<option\b([^>]*)>/gi;
+            let firstVal = '';
+            let pickedVal = null;
+            let om;
+            while ((om = selOpt.exec(inner)) !== null) {
+                const rawA = om[1] || '';
+                const vm = /\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(rawA);
+                const ov = vm ? decodeHtml(vm[1] ?? vm[2] ?? vm[3] ?? '') : '';
+                if (!firstVal && vm) firstVal = ov;
+                if (/\bselected\b/i.test(rawA)) { pickedVal = ov; break; }
+            }
+            initialVal = pickedVal !== null ? pickedVal : firstVal;
+        }
+
+        let _html = inner;
+        let _parsed = null;
+        const children = [];
+        const node = {
+            tagName: tagUpper,
+            id: attrs.get('id') || '',
+            type: attrs.get('type') || '',
+            value: initialVal,
+            checked: attrs.has('checked'),
+            disabled: attrs.has('disabled'),
+            open: attrs.has('open'),
+            hidden: attrs.has('hidden'),
+            isConnected: true,
+            style: {},
+            dataset,
+            children,
+            files: [],
+            selectionStart: 0,
+            selectionEnd: 0,
+            textContent: decodeHtml(inner.replace(/<[^>]*>/g, '')),
+            classList: {
+                add: (...cs) => cs.forEach(c => { if (c) classes.add(c); }),
+                remove: (...cs) => cs.forEach(c => classes.delete(c)),
+                toggle: (c, force) => {
+                    const next = force === undefined ? !classes.has(c) : Boolean(force);
+                    if (next) classes.add(c);
+                    else classes.delete(c);
+                    return next;
+                },
+                contains: (c) => classes.has(c),
+            },
+            get className() { return [...classes].join(' '); },
+            set className(v) {
+                classes.clear();
+                for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+            },
+            get innerHTML() { return _html; },
+            set innerHTML(v) {
+                _html = String(v ?? '');
+                _parsed = null;
+                children.length = 0;
+            },
+            getAttribute(name) {
+                if (name === 'id') return node.id || null;
+                if (name === 'class') return node.className || null;
+                if (name.startsWith('data-')) {
+                    const k = toCamel(name.slice(5));
+                    return Object.hasOwn(dataset, k) ? String(dataset[k]) : null;
+                }
+                return attrs.has(name) ? attrs.get(name) : null;
+            },
+            hasAttribute(name) {
+                if (name === 'id') return Boolean(node.id);
+                if (name === 'disabled') return Boolean(node.disabled);
+                if (name === 'hidden') return Boolean(node.hidden);
+                if (name === 'checked') return Boolean(node.checked);
+                if (name === 'open') return Boolean(node.open);
+                if (name.startsWith('data-')) return Object.hasOwn(dataset, toCamel(name.slice(5)));
+                return attrs.has(name);
+            },
+            setAttribute(name, val) {
+                const s = String(val ?? '');
+                attrs.set(name, s);
+                if (name === 'id') node.id = s;
+                else if (name === 'class') node.className = s;
+                else if (name === 'disabled') node.disabled = true;
+                else if (name === 'hidden') node.hidden = true;
+                else if (name.startsWith('data-')) dataset[toCamel(name.slice(5))] = s;
+            },
+            removeAttribute(name) {
+                attrs.delete(name);
+                if (name === 'disabled') node.disabled = false;
+                else if (name === 'hidden') node.hidden = false;
+                else if (name === 'src') node._scrubbedSrc = true;
+                else if (name.startsWith('data-')) delete dataset[toCamel(name.slice(5))];
+            },
+            addEventListener(ev, fn) {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(fn);
+            },
+            removeEventListener(ev, fn) {
+                const list = listeners.get(ev);
+                if (list) listeners.set(ev, list.filter(f => f !== fn));
+            },
+            async emit(ev, extra = {}) {
+                const eventObj = {
+                    target: node,
+                    currentTarget: node,
+                    preventDefault() { this.defaultPrevented = true; },
+                    stopPropagation() { this.propagationStopped = true; },
+                    ...extra,
+                };
+                const list = [...(listeners.get(ev) || [])];
+                for (const fn of list) await fn(eventObj);
+                return eventObj;
+            },
+            click() { return node.emit('click'); },
+            append(...items) {
+                for (const it of items) {
+                    if (it && typeof it === 'object') { it.parentElement = node; children.push(it); }
+                }
+            },
+            appendChild(it) { node.append(it); return it; },
+            prepend(...items) {
+                for (let i = items.length - 1; i >= 0; i--) {
+                    const it = items[i];
+                    if (it && typeof it === 'object') { it.parentElement = node; children.unshift(it); }
+                }
+            },
+            replaceChildren(...items) {
+                children.length = 0;
+                _html = '';
+                _parsed = null;
+                node.append(...items);
+            },
+            remove() { node.isConnected = false; },
+            focus() { node._focused = true; },
+            select() { node._selected = true; },
+            scrollIntoView() { node._scrolled = true; },
+            setSelectionRange(a, b) { node.selectionStart = a; node.selectionEnd = b; },
+            checkValidity: () => true,
+            reportValidity: () => true,
+            closest: () => null,
+            _ensureParsed() {
+                if (_parsed) return _parsed;
+                _parsed = [];
+                if (!_html) return _parsed;
+                const tagRe = /<([a-z][a-z0-9-]*)(\s[^>]*?)?(\/?)>/gi;
+                const voidTags = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'source']);
+                let m;
+                while ((m = tagRe.exec(_html)) !== null) {
+                    const tName = m[1].toLowerCase();
+                    const rawAttrs = m[2] || '';
+                    const selfClose = Boolean(m[3]) || voidTags.has(tName);
+                    const attrMap = new Map();
+                    const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+                    let am;
+                    while ((am = attrRe.exec(rawAttrs)) !== null) {
+                        const k = am[1].toLowerCase();
+                        const v = am[2] ?? am[3] ?? am[4] ?? '';
+                        attrMap.set(k, decodeHtml(v));
+                    }
+                    let innerText = '';
+                    if (!selfClose && (tName === 'select' || tName === 'textarea' || tName === 'button' || tName === 'span' || tName === 'small' || tName === 'strong' || tName === 'div' || tName === 'option' || tName === 'details')) {
+                        const closeIdx = _html.indexOf(`</${tName}>`, tagRe.lastIndex);
+                        if (closeIdx !== -1) innerText = _html.slice(tagRe.lastIndex, closeIdx);
+                    }
+                    _parsed.push(makeNode(tName, attrMap, innerText));
+                }
+                return _parsed;
+            },
+            querySelectorAll(sel) {
+                const parts = String(sel || '').split(',').map(s => s.trim()).filter(Boolean);
+                const pool = [];
+                const seen = new Set();
+                const collect = (n) => {
+                    for (const c of n.children) {
+                        if (!seen.has(c)) { seen.add(c); pool.push(c); collect(c); }
+                    }
+                    for (const p of n._ensureParsed()) {
+                        if (!seen.has(p)) { seen.add(p); pool.push(p); }
+                    }
+                };
+                collect(node);
+                const matchSingle = (el, single) => {
+                    const tokens = single.trim().split(/\s+/);
+                    const targetSel = tokens[tokens.length - 1];
+                    const stripped = targetSel.replace(/\[[^\]]*\]/g, '');
+                    const tagM = /^([a-z][a-z0-9-]*)/i.exec(stripped);
+                    if (tagM && el.tagName !== tagM[1].toUpperCase()) return false;
+                    for (const idM of stripped.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
+                        if (el.id !== idM[1]) return false;
+                    }
+                    for (const clsM of stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+                        if (!el.classList.contains(clsM[1])) return false;
+                    }
+                    for (const attrM of targetSel.matchAll(/\[([a-zA-Z0-9_-]+)(?:(\^?=)(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g)) {
+                        const an = attrM[1];
+                        const op = attrM[2];
+                        const av = attrM[3] ?? attrM[4] ?? attrM[5];
+                        if (!op) {
+                            if (!el.hasAttribute(an)) return false;
+                        } else if (op === '=') {
+                            if (el.getAttribute(an) !== av) return false;
+                        } else if (op === '^=') {
+                            if (!String(el.getAttribute(an) || '').startsWith(av)) return false;
+                        }
+                    }
+                    return true;
+                };
+                return pool.filter(el => parts.some(p => matchSingle(el, p)));
+            },
+            querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+        };
+        return node;
+    };
+
+    return makeNode(initialTag);
+}
+
+test('help.js bootHelpPage, initFaqAndCopy, and copyText fallback', async () => {
+    const mountEl = makeHtmlContainer('div');
+    mountEl.id = 'setupWizardMount';
+    const setupSection = makeHtmlContainer('section');
+    setupSection.id = 'setup';
+    const faqSearch = makeHtmlContainer('input');
+    faqSearch.id = 'faqSearch';
+    const faqCategories = makeHtmlContainer('div');
+    faqCategories.id = 'faqCategories';
+    const catAll = makeHtmlContainer('button');
+    catAll.dataset.faqCat = 'all';
+    const catVoices = makeHtmlContainer('button');
+    catVoices.dataset.faqCat = 'voices';
+    faqCategories.append(catAll, catVoices);
+    const faqCount = makeHtmlContainer('span');
+    faqCount.id = 'faqCount';
+    const faqEmpty = makeHtmlContainer('div');
+    faqEmpty.id = 'faqEmpty';
+    const btnFaqReset = makeHtmlContainer('button');
+    btnFaqReset.id = 'btnFaqReset';
+    const aboutFooterVer = makeHtmlContainer('span');
+    aboutFooterVer.id = 'aboutFooterVer';
+    const metaTheme = { content: '', setAttribute(k, v) { if (k === 'content') this.content = v; } };
+
+    const makeFaqItem = (cat, keywords, text) => {
+        const it = makeHtmlContainer('details');
+        it.dataset.cat = cat;
+        it.dataset.keywords = keywords;
+        it.textContent = text;
+        it.hidden = false;
+        return it;
+    };
+    const faqItems = [
+        makeFaqItem('general', 'quickstart', 'How do I start playing?'),
+        makeFaqItem('voices', 'kokoro speech', 'How do I install Kokoro?'),
+        makeFaqItem('painting', 'forge flux', 'How do I set up Scene Painting?'),
+    ];
+
+    const insertedWraps = [];
+    const preEl = makeHtmlContainer('pre');
+    preEl.textContent = '  node bin/depart.mjs doctor  ';
+    preEl.parentElement = { classList: { contains: () => false } };
+    preEl.parentNode = {
+        insertBefore(wrap) {
+            insertedWraps.push(wrap);
+            preEl.parentElement = wrap;
+        },
+    };
+
+    const docListeners = new Map();
+    const appendedBodyNodes = [];
+    let execCopyCalls = 0;
+    const fakeDoc = {
+        hidden: false,
+        documentElement: { dataset: {}, style: {} },
+        body: {
+            classList: { toggle() {} },
+            appendChild(n) { appendedBodyNodes.push(n); return n; },
+        },
+        getElementById(id) {
+            if (id === 'setupWizardMount') return mountEl;
+            if (id === 'setup') return setupSection;
+            if (id === 'faqSearch') return faqSearch;
+            if (id === 'faqCategories') return faqCategories;
+            if (id === 'faqCount') return faqCount;
+            if (id === 'faqEmpty') return faqEmpty;
+            if (id === 'btnFaqReset') return btnFaqReset;
+            if (id === 'aboutFooterVer') return aboutFooterVer;
+            return null;
+        },
+        querySelector(sel) {
+            if (sel === 'meta[name="theme-color"]') return metaTheme;
+            return null;
+        },
+        querySelectorAll(sel) {
+            if (sel === '.dep-faq-item') return faqItems;
+            if (sel === '.dep-help-card pre') return [preEl];
+            return [];
+        },
+        createElement(tag) { return makeHtmlContainer(tag); },
+        execCommand(cmd) {
+            if (cmd === 'copy') { execCopyCalls++; return true; }
+            return false;
+        },
+        addEventListener(ev, fn) {
+            if (!docListeners.has(ev)) docListeners.set(ev, []);
+            docListeners.get(ev).push(fn);
+        },
+        removeEventListener() {},
+    };
+    const copiedViaClipboard = [];
+    let failClipboard = false;
+    const fakeNav = {
+        clipboard: {
+            async writeText(t) {
+                if (failClipboard) throw new Error('clipboard denied');
+                copiedViaClipboard.push(t);
+            },
+        },
+    };
+    const fakeWin = {
+        addEventListener() {},
+        removeEventListener() {},
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+    const fakeFetch = async (url) => {
+        if (String(url).includes('/__gate/status')) {
+            return new Response(JSON.stringify({ gate: false, locked: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ version: '0.1.11', user: { handle: 'friend', isAdmin: false } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    };
+
+    await withMockGlobals({
+        document: fakeDoc,
+        window: fakeWin,
+        navigator: fakeNav,
+        location: { search: '?step=voices', hash: '', replace() {} },
+        fetch: fakeFetch,
+        BroadcastChannel: undefined,
+        localStorage: null,
+    }, async () => {
+        await import('../web/js/help.js');
+        await new Promise(r => setTimeout(r, 25));
+
+        assert.equal(aboutFooterVer.textContent, 'v0.1.11');
+        assert.equal(faqCount.textContent, '3 common questions');
+        assert.equal(faqEmpty.hidden, true);
+
+        // Search filter
+        faqSearch.value = 'kokoro';
+        await faqSearch.emit('input');
+        assert.equal(faqItems[0].hidden, true);
+        assert.equal(faqItems[1].hidden, false);
+        assert.equal(faqItems[2].hidden, true);
+        assert.equal(faqCount.textContent, 'Showing 1 of 3 questions');
+        assert.equal(faqEmpty.hidden, true);
+
+        // Zero-match shows empty notice
+        faqSearch.value = 'nonexistent-term';
+        await faqSearch.emit('input');
+        assert.equal(faqCount.textContent, 'Showing 0 of 3 questions');
+        assert.equal(faqEmpty.hidden, false);
+
+        // Reset button clears search and restores all items
+        await btnFaqReset.click();
+        assert.equal(faqSearch.value, '');
+        assert.equal(faqCount.textContent, '3 common questions');
+        assert.equal(faqItems.every(it => !it.hidden), true);
+
+        // Category filter toggles active class & aria-pressed
+        await faqCategories.emit('click', { target: { closest: (s) => (s === '[data-faq-cat]' ? catVoices : null) } });
+        assert.equal(catVoices.classList.contains('is-active'), true);
+        assert.equal(catVoices.getAttribute('aria-pressed'), 'true');
+        assert.equal(faqItems[1].hidden, false);
+        assert.equal(faqItems[0].hidden, true);
+        assert.equal(faqCount.textContent, 'Showing 1 of 3 questions');
+
+        // Document click on [data-jump-step] scrolls setup section
+        let jumpedDefaultPrevented = false;
+        const jumpBtn = { dataset: { jumpStep: 'painting' } };
+        for (const fn of docListeners.get('click') || []) {
+            fn({
+                preventDefault() { jumpedDefaultPrevented = true; },
+                target: { closest: (s) => (s === '[data-jump-step]' ? jumpBtn : null) },
+            });
+        }
+        assert.equal(jumpedDefaultPrevented, true);
+        assert.equal(setupSection._scrolled, true);
+
+        // Document click on [data-copy-text] uses clipboard API and updates label
+        const copyBtn = makeHtmlContainer('button');
+        copyBtn.textContent = 'Copy';
+        copyBtn.dataset.copyText = 'node bin/depart.mjs start';
+        for (const fn of docListeners.get('click') || []) {
+            fn({
+                preventDefault() {},
+                target: { closest: (s) => (s === '[data-copy-text]' ? copyBtn : null) },
+            });
+        }
+        await new Promise(r => setTimeout(r, 10));
+        assert.deepEqual(copiedViaClipboard, ['node bin/depart.mjs start']);
+        assert.equal(copyBtn.textContent, 'Copied');
+        clearTimeout(copyBtn._copyTimer);
+
+        // Wrapped .dep-help-card pre gets Copy button; rejecting clipboard falls back to execCommand('copy')
+        assert.equal(insertedWraps.length, 1);
+        const wrap = insertedWraps[0];
+        assert.equal(wrap.className, 'dep-code-wrap');
+        const preCopyBtn = wrap.children.find(c => c.tagName === 'BUTTON');
+        assert.ok(preCopyBtn, 'pre block must get an auto-wrapped Copy button');
+        failClipboard = true;
+        await preCopyBtn.click();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(execCopyCalls, 1, 'clipboard failure must fall back to textarea + execCommand copy');
+        assert.equal(appendedBodyNodes.at(-1)?.value, 'node bin/depart.mjs doctor');
+        assert.equal(preCopyBtn.textContent, 'Copied');
+        clearTimeout(preCopyBtn._copyTimer);
+    });
+});
+
 test('Missing voice/painter setup offers and unified /help graphical setup walkthrough', async () => {
     const { createVoicesController } = await import('../web/js/voices.js');
     const { createPainterController } = await import('../web/js/painter.js');
@@ -1646,6 +2084,478 @@ test('Missing voice/painter setup offers and unified /help graphical setup walkt
     // Voice Studio unavailability copy links directly to /help?step=voices#setup
     const voiceStudioSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../web/js/voice-studio-ui.js'), 'utf8');
     assert.match(voiceStudioSrc, /\/help\?step=voices#setup/);
+});
+
+test('help.js F Gate: all 9 untested data-act actions, syncInputs, draft resets, and pollDownload/pollEngineLaunch', async () => {
+    const { mountHelpSetup } = await import('../web/js/help.js');
+
+    const intervals = new Map();
+    let nextIntId = 1;
+    const fakeSetInterval = (fn) => {
+        const id = nextIntId++;
+        intervals.set(id, fn);
+        return id;
+    };
+    const fakeClearInterval = (id) => { intervals.delete(id); };
+    const tickIntervals = async () => {
+        for (const fn of [...intervals.values()]) await fn();
+    };
+
+    const makeBaseStatus = (overrides = {}) => ({
+        ok: true,
+        detected: [
+            { backend: 'koboldcpp', host: '127.0.0.1', port: 5011, label: 'KoboldCpp', ok: true, isCurrent: true, activeModel: 'Gemma-31B' },
+            { backend: 'openai-compat', host: '127.0.0.1', port: 11434, label: 'Ollama', ok: true, isCurrent: false, activeModel: 'qwen3:32b' },
+        ],
+        presets: [
+            { id: 'koboldcpp', label: 'KoboldCpp', backend: 'koboldcpp', host: '127.0.0.1', port: 5011, recommended: true },
+            { id: 'ollama', label: 'Ollama', backend: 'openai-compat', host: '127.0.0.1', port: 11434 },
+            { id: 'lmstudio', label: 'LM Studio', backend: 'openai-compat', host: '127.0.0.1', port: 1234 },
+            { id: 'llama-server', label: 'llama-server', backend: 'openai-compat', host: '127.0.0.1', port: 8080 },
+        ],
+        hardware: { platform: 'win32', arch: 'x64', totalMemoryGB: 32 },
+        current: { backend: 'koboldcpp', host: '127.0.0.1', port: 5011, model: '', modelsDir: './models', playerName: 'Traveler', connected: true },
+        api: {
+            enabled: false,
+            provider: 'openrouter',
+            protocol: 'openai-chat',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            hasApiKey: false,
+            model: '',
+            helperModel: '',
+            maxContext: 32768,
+            storyRoute: 'api',
+            helperRoute: 'local',
+            remoteTries: 'auto',
+            privateHosts: ['192.168.1.50:11434', 'lan.ts.net'],
+        },
+        localFiles: { kcppBinaryFound: false, ggufCount: 0, ggufNames: [] },
+        optional: { ttsBackend: 'none', ttsReady: false, painterProvider: 'none', painterReady: false },
+        tts: { backend: 'none', endpoint: 'http://127.0.0.1:8880', model: 'kokoro', defaultVoice: 'af_heart', ready: false, mlx: {}, detected: [] },
+        painter: { provider: 'none', endpoint: 'http://127.0.0.1:7860', remoteModel: '', unloadLlm: true, ready: false, mfluxReady: false, detected: [] },
+        gate: { enabled: false, port: 8001, tailscaleServe: false },
+        engineLaunch: { state: 'idle' },
+        ...overrides,
+    });
+
+    await withMockGlobals({
+        setInterval: fakeSetInterval,
+        clearInterval: fakeClearInterval,
+        BroadcastChannel: undefined,
+    }, async () => {
+        // 1. Initial load failure -> rescan retries refreshStatus cleanly
+        let failFirstStatus = true;
+        let currentStatus = makeBaseStatus();
+        let dlState = { state: 'idle' };
+        const applyLlmCalls = [];
+        const applyApiCalls = [];
+        const probeLlmCalls = [];
+        const probeApiCalls = [];
+        const applyAddonCalls = [];
+        const startDownloadCalls = [];
+        let startEngineCalls = 0;
+        let startEngineMode = 'already';
+        let nextApplyApiBehavior = 'ok';
+        let nextProbeApiBehavior = 'ok';
+        let nextProbeLlmOk = true;
+        let nextApplyPaintReady = true;
+
+        const root = makeHtmlContainer('div');
+        const wiz = mountHelpSetup(root, {
+            initialStep: 'story',
+            api: {
+                setAccountHandle: () => {},
+                ping: async () => ({ version: '0.1.11', user: { handle: 'admin', isAdmin: true } }),
+                status: async () => {
+                    if (failFirstStatus) { failFirstStatus = false; throw new Error('Host unreachable'); }
+                    return structuredClone(currentStatus);
+                },
+                downloadStatus: async () => ({ ok: true, download: structuredClone(dlState) }),
+                startDownload: async (p) => {
+                    startDownloadCalls.push(p);
+                    dlState = { state: 'running', label: p.target === 'koboldcpp' ? 'KoboldCpp' : p.modelId, received: 1048576, total: 10485760, pct: 10 };
+                    return { ok: true, download: structuredClone(dlState) };
+                },
+                probeLlm: async (p) => {
+                    probeLlmCalls.push(p);
+                    return nextProbeLlmOk
+                        ? { ok: true, activeModel: 'Gemma-31B-Q4' }
+                        : { ok: false, error: 'Connection refused on 5012' };
+                },
+                applyLlm: async (p) => {
+                    applyLlmCalls.push(p);
+                    currentStatus.current = { ...currentStatus.current, backend: p.backend, host: p.host, port: p.port, modelsDir: p.modelsDir || currentStatus.current.modelsDir, playerName: p.playerName || currentStatus.current.playerName };
+                    return { ok: true };
+                },
+                probeApi: async (p) => {
+                    probeApiCalls.push(p);
+                    if (nextProbeApiBehavior === 'suggested') {
+                        throw Object.assign(new Error('Host not allowlisted'), { data: { suggestedHostPort: '10.0.0.9:11434' } });
+                    }
+                    if (nextProbeApiBehavior === 'fail') {
+                        return { ok: false, error: 'Invalid API key' };
+                    }
+                    return {
+                        ok: true,
+                        models: [
+                            { id: 'anthropic/claude-sonnet-4.6', name: 'Claude Sonnet', contextLength: 200000 },
+                            { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini', contextLength: 128000 },
+                        ],
+                    };
+                },
+                applyApi: async (p) => {
+                    applyApiCalls.push(p);
+                    if (nextApplyApiBehavior === 'suggested') {
+                        nextApplyApiBehavior = 'ok';
+                        throw Object.assign(new Error('Private host blocked'), { data: { suggestedHostPort: '10.0.0.5:11434' } });
+                    }
+                    if (nextApplyApiBehavior === '409') {
+                        nextApplyApiBehavior = 'ok';
+                        throw Object.assign(new Error('Concurrent setup edit'), { status: 409 });
+                    }
+                    currentStatus.api = {
+                        ...currentStatus.api,
+                        enabled: Boolean(p.enabled),
+                        provider: p.provider || currentStatus.api.provider,
+                        protocol: p.protocol || currentStatus.api.protocol,
+                        baseUrl: p.baseUrl ?? currentStatus.api.baseUrl,
+                        hasApiKey: Boolean(p.apiKey || (currentStatus.api.hasApiKey && !p.clearApiKey)),
+                        model: p.model || '',
+                        helperModel: p.helperModel || '',
+                        maxContext: p.maxContext || 32768,
+                        storyRoute: p.storyRoute || 'api',
+                        helperRoute: p.helperRoute || 'local',
+                        remoteTries: p.remoteTries || 'auto',
+                    };
+                    if (p.disableLocal) currentStatus.current.backend = 'none';
+                    if (p.playerName) currentStatus.current.playerName = p.playerName;
+                    return { ok: true };
+                },
+                startEngine: async () => {
+                    startEngineCalls++;
+                    if (startEngineMode === 'already') {
+                        currentStatus.current.connected = true;
+                        return { ok: true, alreadyRunning: true };
+                    }
+                    currentStatus.engineLaunch = { state: 'starting', pct: 35, stage: 'Loading layers' };
+                    return { ok: true, engineLaunch: structuredClone(currentStatus.engineLaunch) };
+                },
+                probeAddon: async () => ({ ok: true, endpoint: 'http://127.0.0.1:7860', models: ['flux-dev'] }),
+                applyAddon: async (p) => {
+                    applyAddonCalls.push(p);
+                    if (p.kind === 'painter') {
+                        currentStatus.painter.provider = p.provider;
+                        currentStatus.painter.endpoint = p.endpoint || '';
+                        currentStatus.painter.ready = nextApplyPaintReady && p.provider !== 'none';
+                        currentStatus.optional.painterProvider = p.provider;
+                        currentStatus.optional.painterReady = currentStatus.painter.ready;
+                        return { ok: true, painter: { ready: currentStatus.painter.ready } };
+                    }
+                    return { ok: true, tts: { ready: true } };
+                },
+            },
+        });
+        await new Promise(r => setTimeout(r, 20));
+        assert.match(root.innerHTML, /Host unreachable/);
+
+        // Rescan recovers from initial !data loadError
+        await root.querySelector('[data-act="rescan"]').click();
+        await new Promise(r => setTimeout(r, 20));
+        assert.match(root.innerHTML, /1\. Your Name/);
+
+        // 2. probe-story (success + failure) & syncInputs on local story fields
+        root.querySelector('#hsPlayerName').value = 'Rowan';
+        root.querySelector('#hsHost').value = '127.0.0.1';
+        root.querySelector('#hsPort').value = '5012';
+        root.querySelector('#hsModelsDir').value = './custom-models';
+        await root.querySelector('[data-act="probe-story"]').click();
+        assert.equal(probeLlmCalls.length, 1);
+        assert.equal(probeLlmCalls[0].port, 5012);
+        assert.equal(probeLlmCalls[0].modelsDir, './custom-models');
+        assert.match(root.querySelector('[data-setup-msg]').innerHTML, /Connected \u2014 Gemma-31B-Q4/);
+
+        nextProbeLlmOk = false;
+        await root.querySelector('[data-act="probe-story"]').click();
+        assert.match(root.querySelector('[data-setup-msg]').innerHTML, /Connection refused on 5012/);
+
+        // 3. save-story (local mode) sends dirty playerName/host/port/modelsDir and advances to voices
+        await root.querySelector('[data-act="save-story"]').click();
+        assert.equal(applyLlmCalls.length, 1);
+        assert.equal(applyLlmCalls[0].playerName, 'Rowan');
+        assert.equal(applyLlmCalls[0].port, 5012);
+        assert.equal(applyLlmCalls[0].modelsDir, './custom-models');
+        assert.match(root.innerHTML, /2\. Read Aloud/);
+
+        // 4. back from voices -> story (data-prev="story")
+        await root.querySelector('[data-act="back"]').click();
+        assert.match(root.innerHTML, /1\. Your Name/);
+
+        // 5. pollDownload via [data-dl-kcpp] (running -> in-place banner update -> done -> refreshStatus)
+        await root.querySelector('[data-dl-kcpp]').click();
+        assert.equal(startDownloadCalls.length, 1);
+        assert.equal(startDownloadCalls[0].target, 'koboldcpp');
+        assert.equal(intervals.size, 1, 'startDownload must start pollDownload interval');
+
+        dlState = { state: 'running', label: 'KoboldCpp', received: 5242880, total: 10485760, pct: 50 };
+        await tickIntervals();
+        assert.match(root.querySelector('[data-download-banner]').innerHTML, /50%/);
+
+        dlState = { state: 'done', label: 'KoboldCpp', filename: 'koboldcpp.exe' };
+        await tickIntervals();
+        assert.equal(intervals.size, 0, 'pollDownload must stop interval when download completes');
+        assert.match(root.innerHTML, /Downloaded koboldcpp\.exe into your models folder/);
+
+        // 6. start-engine (alreadyRunning + starting -> pollEngineLaunch)
+        currentStatus.current.connected = false;
+        currentStatus.localFiles = { kcppBinaryFound: true, ggufCount: 2, ggufNames: ['a.gguf', 'b.gguf'] };
+        await wiz.refreshStatus({ silent: true });
+        assert.ok(root.querySelector('[data-act="start-engine"]'), 'Start Story AI button should render when local files exist and disconnected');
+
+        startEngineMode = 'already';
+        await root.querySelector('[data-act="start-engine"]').click();
+        assert.equal(startEngineCalls, 1);
+        assert.match(root.innerHTML, /Story AI is already running and connected!/);
+
+        // Now test start-engine launching + pollEngineLaunch ticks
+        currentStatus.current.connected = false;
+        await wiz.refreshStatus({ silent: true });
+        startEngineMode = 'starting';
+        await root.querySelector('[data-act="start-engine"]').click();
+        assert.equal(startEngineCalls, 2);
+        assert.equal(intervals.size, 1, 'start-engine must start pollEngineLaunch interval');
+
+        currentStatus.engineLaunch = { state: 'starting', pct: 64, stage: 'Warming KV' };
+        await tickIntervals();
+        assert.match(root.querySelector('[data-engine-banner]').innerHTML, /64%/);
+
+        currentStatus.current.connected = true;
+        currentStatus.engineLaunch = { state: 'ready' };
+        await tickIntervals();
+        assert.equal(intervals.size, 0, 'pollEngineLaunch must stop once connected');
+        assert.match(root.innerHTML, /Story AI is running and ready to play!/);
+
+        // 7. Remote API mode: probe-api, quick-pick, filter, provider & private-host draft reset, suggestedHostPort, 409 dirty reset, save-story (api)
+        await root.querySelector('[data-story-mode="api"]').click();
+        assert.ok(root.querySelector('#hsApiProvider'));
+
+        // Populate fields & test probe-api success + baseUrl/protocol change handlers
+        root.querySelector('#hsApiKey').value = 'sk-or-test-123';
+        await root.querySelector('#hsApiKey').emit('input');
+        root.querySelector('#hsApiBaseUrl').value = 'https://openrouter.ai/api/v1';
+        await root.querySelector('#hsApiBaseUrl').emit('change');
+        await root.querySelector('#hsApiProtocol').emit('change');
+        await root.querySelector('[data-act="probe-api"]').click();
+        assert.equal(probeApiCalls.length, 1);
+        assert.equal(probeApiCalls[0].apiKey, 'sk-or-test-123');
+        assert.match(root.innerHTML, /2 models loaded/);
+        assert.match(root.innerHTML, /anthropic\/claude-sonnet-4\.6/);
+
+        // Quick-pick helper model & filter input
+        await root.querySelector('[data-pick-api-helper="openai/gpt-4o-mini"]').click();
+        assert.equal(root.querySelector('#hsApiHelperModel').value, 'openai/gpt-4o-mini');
+        root.querySelector('#hsApiModelFilter').value = 'gpt-4o';
+        await root.querySelector('#hsApiModelFilter').emit('input');
+        assert.match(root.innerHTML, /openai\/gpt-4o-mini/);
+        assert.equal(root.innerHTML.includes('data-pick-api-story="anthropic/claude-sonnet-4.6"'), false);
+
+        // Provider change resets draft (apiKey, model, helperModel, modelFilter, discoveredModels)
+        root.querySelector('#hsApiProvider').value = 'anthropic';
+        await root.querySelector('#hsApiProvider').emit('change');
+        assert.equal(root.querySelector('#hsApiModel').value, '');
+        assert.equal(root.querySelector('#hsApiHelperModel').value, '');
+        assert.equal(root.querySelector('#hsApiKey').value, '');
+        assert.equal(root.querySelector('#hsApiProtocol').value, 'anthropic');
+
+        // Private host click (with port -> http://, without port -> https://) resets provider to custom & clears draft
+        root.querySelector('#hsApiModel').value = 'stale-model';
+        await root.querySelector('[data-pick-private-host="192.168.1.50:11434"]').click();
+        assert.equal(root.querySelector('#hsApiProvider').value, 'custom');
+        assert.equal(root.querySelector('#hsApiBaseUrl').value, 'http://192.168.1.50:11434/v1');
+        assert.equal(root.querySelector('#hsApiModel').value, '');
+
+        await root.querySelector('[data-pick-private-host="lan.ts.net"]').click();
+        assert.equal(root.querySelector('#hsApiBaseUrl').value, 'https://lan.ts.net/v1');
+
+        // probe-api suggestedHostPort error renders privateHosts snippet
+        nextProbeApiBehavior = 'suggested';
+        await root.querySelector('[data-act="probe-api"]').click();
+        assert.match(root.innerHTML, /"privateHosts": \["10\.0\.0\.9:11434"\]/);
+        nextProbeApiBehavior = 'ok';
+
+        // save-story in API mode: suggestedHostPort error
+        root.querySelector('#hsApiModel').value = 'llama-3.3-70b';
+        root.querySelector('#hsApiMaxCtx').value = '65536';
+        root.querySelector('#hsApiRemoteTries').value = 'block';
+        nextApplyApiBehavior = 'suggested';
+        await root.querySelector('[data-act="save-story"]').click();
+        assert.match(root.innerHTML, /"privateHosts": \["10\.0\.0\.5:11434"\]/);
+        assert.match(root.innerHTML, /Private host blocked/);
+
+        // save-story in API mode: 409 conflict resets dirty story/api/playerName back to server status
+        root.querySelector('#hsPlayerName').value = 'UnsavedStaleName';
+        nextApplyApiBehavior = '409';
+        await root.querySelector('[data-act="save-story"]').click();
+        assert.match(root.innerHTML, /Concurrent setup edit/);
+        assert.equal(root.querySelector('#hsPlayerName').value, 'Rowan', '409 must reset dirty playerName back to server value');
+
+        // save-story in API mode: success sends disableLocal: true and advances to voices
+        await root.querySelector('[data-story-mode="api"]').click();
+        root.querySelector('#hsApiModel').value = 'anthropic/claude-sonnet-4.6';
+        await root.querySelector('[data-act="save-story"]').click();
+        const apiSavePayload = applyApiCalls.at(-1);
+        assert.equal(apiSavePayload.enabled, true);
+        assert.equal(apiSavePayload.disableLocal, true);
+        assert.equal(apiSavePayload.storyRoute, 'api');
+        assert.equal(apiSavePayload.helperRoute, 'api');
+        assert.match(root.innerHTML, /2\. Read Aloud/);
+
+        // 8. save-story in Hybrid mode (applyLlm + applyApi disableLocal: false + storyRoute/helperRoute)
+        wiz.setStep('story');
+        await root.querySelector('[data-story-mode="hybrid"]').click();
+        root.querySelector('#hsApiStoryRoute').value = 'api';
+        root.querySelector('#hsApiHelperRoute').value = 'local';
+        root.querySelector('#hsApiModel').value = 'anthropic/claude-sonnet-4.6';
+        await root.querySelector('[data-act="save-story"]').click();
+        const hybPayload = applyApiCalls.at(-1);
+        assert.equal(hybPayload.enabled, true);
+        assert.equal(hybPayload.disableLocal, false);
+        assert.equal(hybPayload.storyRoute, 'api');
+        assert.equal(hybPayload.helperRoute, 'local');
+        assert.match(root.innerHTML, /2\. Read Aloud/);
+
+        // Switching back from hybrid -> local calls applyApi({ enabled: false, clearApiKey: false })
+        // AND auto-starts installed disconnected KoboldCpp silently
+        wiz.setStep('story');
+        currentStatus.current.connected = false;
+        currentStatus.engineLaunch = { state: 'idle' };
+        startEngineMode = 'already';
+        await root.querySelector('[data-story-mode="local"]').click();
+        await root.querySelector('[data-act="save-story"]').click();
+        assert.equal(applyApiCalls.at(-1).enabled, false);
+        assert.equal(startEngineCalls, 3, 'local save-story auto-starts installed disconnected KoboldCpp');
+
+        // 9. Voices step: syncInputs, voice pickers, tabs, detected tts pick, preview-voice errors/stop, rescan, skip-voices -> painting
+        currentStatus.tts.detected = [{ label: 'Kokoro Local', endpoint: 'http://127.0.0.1:8880', model: 'kokoro', voices: ['af_heart', 'am_adam'], defaultVoice: 'af_heart' }];
+        await wiz.refreshStatus({ silent: true });
+        await root.querySelector('[data-pick-tts="0"]').click();
+        assert.match(root.innerHTML, /Selected Kokoro Local/);
+        root.querySelector('#hsTtsVoicePick').value = 'am_adam';
+        await root.querySelector('#hsTtsVoicePick').emit('change');
+        root.querySelector('#hsTtsVoice').value = 'bf_emma';
+        await root.querySelector('#hsTtsVoice').emit('change');
+        await root.querySelector('[data-tts-backend="none"]').click();
+        await root.querySelector('[data-tts-backend="openai-tts"]').click();
+        currentStatus.tts.detected = [];
+        await wiz.refreshStatus({ silent: true });
+        await root.querySelector('[data-voice-tab="docker-cpu"]').click();
+        assert.match(root.innerHTML, /kokoro-fastapi-cpu/);
+
+        root.querySelector('#hsTtsEndpoint').value = 'http://127.0.0.1:8881';
+        root.querySelector('#hsTtsModel').value = 'kokoro-v2';
+        root.querySelector('#hsTtsVoice').value = 'am_adam';
+        await root.querySelector('[data-act="rescan"]').click();
+        assert.match(root.innerHTML, /Scan complete/);
+        assert.match(root.innerHTML, /127\.0\.0\.1:8881/);
+        await root.querySelector('[data-act="skip-voices"]').click();
+        assert.match(root.innerHTML, /3\. Scene Painting/);
+        assert.match(root.innerHTML, /Skipped/);
+
+        // 10. Painting step: syncInputs, preset/protocol switches, detected painter pick, rescan, back, save-paint (not ready -> ready -> none)
+        await root.querySelector('[data-act="back"]').click();
+        assert.match(root.innerHTML, /2\. Read Aloud/, 'back on painting must return to voices via data-prev="voices"');
+        await root.querySelector('[data-act="skip-voices"]').click();
+
+        currentStatus.painter.detected = [{ label: 'Forge Local', provider: 'sd-webui', endpoint: 'http://127.0.0.1:7860', models: ['flux-dev'] }];
+        await wiz.refreshStatus({ silent: true });
+        await root.querySelector('[data-pick-paint="0"]').click();
+        assert.match(root.innerHTML, /Selected Forge Local/);
+        currentStatus.painter.detected = [];
+
+        await root.querySelector('[data-paint-preset="koboldcpp-sd"]').click();
+        assert.equal(root.querySelector('#hsPaintEndpoint').value, 'http://127.0.0.1:5012');
+        await root.querySelector('[data-paint-preset="forge"]').click();
+        assert.equal(root.querySelector('#hsPaintEndpoint').value, 'http://127.0.0.1:7860');
+        root.querySelector('#hsPaintProviderSel').value = 'openai-images';
+        await root.querySelector('#hsPaintProviderSel').emit('change');
+        assert.equal(root.querySelector('#hsPaintEndpoint').value, 'http://127.0.0.1:8080');
+        root.querySelector('#hsPaintProviderSel').value = 'sd-webui';
+        await root.querySelector('#hsPaintProviderSel').emit('change');
+        assert.equal(root.querySelector('#hsPaintEndpoint').value, 'http://127.0.0.1:7860');
+        root.querySelector('#hsPaintEndpoint').value = 'http://127.0.0.1:7861';
+        root.querySelector('#hsPaintModel').value = 'flux-klein';
+        root.querySelector('#hsPaintUnload').checked = false;
+
+        // save-paint when painter not ready stays on painting with calm guidance
+        nextApplyPaintReady = false;
+        await root.querySelector('[data-act="save-paint"]').click();
+        assert.equal(applyAddonCalls.at(-1).kind, 'painter');
+        assert.equal(applyAddonCalls.at(-1).endpoint, 'http://127.0.0.1:7861');
+        assert.equal(applyAddonCalls.at(-1).remoteModel, 'flux-klein');
+        assert.equal(applyAddonCalls.at(-1).unloadLlm, false);
+        assert.match(root.innerHTML, /Saved your Scene Painting preference/);
+
+        // rescan on painting step
+        await root.querySelector('[data-act="rescan"]').click();
+        assert.match(root.innerHTML, /Scan complete/);
+
+        // save-paint with provider: 'none' marks skipped and advances to remote
+        await root.querySelector('[data-paint-preset="none"]').click();
+        await root.querySelector('[data-act="save-paint"]').click();
+        assert.equal(applyAddonCalls.at(-1).provider, 'none');
+        assert.match(root.innerHTML, /4\. Phone &amp; Tablet Access/);
+
+        // Back to painting -> forge ready -> save-paint clears skipped and advances to remote
+        await root.querySelector('[data-act="back"]').click();
+        await root.querySelector('[data-paint-preset="forge"]').click();
+        nextApplyPaintReady = true;
+        await root.querySelector('[data-act="save-paint"]').click();
+        assert.match(root.innerHTML, /4\. Phone &amp; Tablet Access/);
+
+        // 11. Remote step: rescan, skip-remote -> back -> finish-remote -> done rescan
+        await root.querySelector('[data-act="rescan"]').click();
+        assert.match(root.innerHTML, /local browser mode only/i);
+
+        await root.querySelector('[data-act="skip-remote"]').click();
+        assert.match(root.innerHTML, /5\. You/);
+        assert.match(root.innerHTML, /data-step-nav="remote"[\s\S]*?Skipped/);
+
+        wiz.setStep('remote');
+        await root.querySelector('[data-act="back"]').click();
+        assert.match(root.innerHTML, /3\. Scene Painting/, 'back on remote must return to painting via data-prev="painting"');
+
+        wiz.setStep('remote');
+        await root.querySelector('[data-act="finish-remote"]').click();
+        assert.match(root.innerHTML, /5\. You/);
+        const remoteNavMatch = root.innerHTML.match(/<button[^>]*data-step-nav="remote"[^>]*>[\s\S]*?<\/button>/);
+        assert.ok(remoteNavMatch, 'remote step nav button should render');
+        assert.equal(remoteNavMatch[0].includes('Skipped'), false, 'finish-remote clears skipped badge on remote');
+
+        // rescan on done step + story step (authRequired + other detected)
+        await root.querySelector('[data-act="rescan"]').click();
+        assert.match(root.innerHTML, /Story AI:/);
+
+        wiz.setStep('story');
+        currentStatus.current.connected = false;
+        currentStatus.detected = [
+            { backend: 'koboldcpp', host: '127.0.0.1', port: 5012, label: 'KoboldCpp', ok: false, isCurrent: true, authRequired: true },
+        ];
+        await root.querySelector('[data-act="rescan"]').click();
+        assert.match(root.innerHTML, /needs its password/i);
+
+        // Switching preset to Ollama updates painter unloadLlm via reconcilePainterWithStoryBackend
+        await root.querySelector('[data-preset-llm="ollama"]').click();
+        assert.equal(root.querySelector('#hsPort').value, '11434');
+
+        // Selecting detected LLM populates storyDraft
+        currentStatus.detected = [
+            { backend: 'openai-compat', host: '127.0.0.1', port: 11434, label: 'Ollama', ok: true, isCurrent: false, activeModel: 'gemma3:27b' },
+        ];
+        await wiz.refreshStatus({ silent: true });
+        await root.querySelector('[data-pick-llm="0"]').click();
+        assert.match(root.innerHTML, /Selected Ollama \(gemma3:27b\)/);
+
+        wiz.destroy();
+    });
 });
 
 test('Track 3 invariants: JSON continuity rejection, digestPlan/storyRecap, store defaultPlayerName, resolveLlmPreset, api onNeedFresh', async () => {
@@ -2292,7 +3202,7 @@ test('per-card expression portraits & portrait upload/remove lifecycle: independ
     assert.equal(resolved2[0].url, 'user/images/N/mira-terrified.jpg');
     assert.equal(resolved2[1].url, 'user/images/N/bram-worried.jpg');
 
-    // 4. End-to-end painter controller: uploadCardPortrait, paintPosePortrait (with base portrait ref), paintPassage mood switch, and removeCardPortrait
+    // 4. End-to-end painter controller: uploadCardPortrait, paintMissingExpressions + keepStagedPoses (with base portrait ref), paintPassage mood switch, and removeCardPortrait
     const store = createStore({ storage: null });
     store.beginSession({
         avatar: 'Narrator.png',
@@ -2324,6 +3234,7 @@ test('per-card expression portraits & portrait upload/remove lifecycle: independ
         type: 'image/png',
         arrayBuffer: async () => Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]).buffer,
     };
+    const stagedPoseUrl = 'api/relay/paint/staged/00000000000000000000000000000001.jpg';
     const painter = createPainterController({
         store,
         api: {
@@ -2332,9 +3243,19 @@ test('per-card expression portraits & portrait upload/remove lifecycle: independ
                 return { ok: true, url: `user/images/Narrator/depart-upload-${uploaded.length}.png` };
             },
             deleteImage: async (body) => { deleted.push(body.path); return { ok: true }; },
-            paintPing: async () => ({ available: true }),
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: [] }),
             paintStart: async (body) => { paintCalls.push(body); return { job: `j-expr-${paintCalls.length}` }; },
-            paintStatus: async () => ({ phase: 'done', endedAt: Date.now(), results: [{ id: 'r1', url: `user/images/Narrator/depart-pose-${paintCalls.length}.jpg`, seed: 7 }] }),
+            paintStatus: async () => {
+                const req = paintCalls.at(-1);
+                const itemId = req?.items?.[0]?.id || 'r1';
+                const url = req?.ephemeral ? stagedPoseUrl : `user/images/Narrator/depart-pose-${paintCalls.length}.jpg`;
+                return { phase: 'done', endedAt: Date.now(), results: [{ id: itemId, url, seed: 7 }] };
+            },
+            paintCommitStaged: async ({ keepUrls }) => ({
+                ok: true,
+                committed: Object.fromEntries(keepUrls.map(u => [u, 'user/images/Narrator/depart-pose-1.jpg'])),
+            }),
+            paintDiscardStaged: async () => ({ ok: true }),
             paintCancel: async () => ({}),
         },
         toast: () => {},
@@ -2354,12 +3275,15 @@ test('per-card expression portraits & portrait upload/remove lifecycle: independ
     await painter.uploadCardPortrait(0, fakePng, () => {});
     assert.equal(store.state.session.bookData.entries[0].depart_portrait?.url, 'user/images/Narrator/depart-upload-1.png');
 
-    // Paint Smiling expression directly from base portrait (must send refs: true + base portrait [ref: Mira = ...])
+    // Paint Smiling expression directly from base portrait via paintMissingExpressions + keepStagedPoses
     const smileSlot = painter.getExpressionSlots().find(s => s.key === 'ref_smiling');
-    await painter.paintPosePortrait(0, smileSlot, () => {});
+    await painter.paintMissingExpressions(0, [smileSlot], () => {});
     assert.equal(paintCalls.length, 1);
-    assert.equal(paintCalls[0].items[0].refs, true, 'paintPosePortrait must enable refs');
+    assert.equal(paintCalls[0].ephemeral, true);
+    assert.equal(paintCalls[0].items[0].refs, true, 'paintMissingExpressions must enable refs');
+    assert.equal(paintCalls[0].items[0].edit_mode, 'pose');
     assert.ok(paintCalls[0].items[0].prompt.includes('[ref: Mira = user/images/Narrator/depart-upload-1.png]'));
+    await painter.keepStagedPoses(0, ['ref_smiling'], () => {});
     assert.equal(
         store.state.session.bookData.entries[0].depart_pose_portraits?.ref_smiling?.url,
         'user/images/Narrator/depart-pose-1.jpg',
@@ -3616,6 +4540,955 @@ test('Guided + (Tweak) passage pictures: scene_tweak, prompt steering, Try/matur
     assert.equal(openedModals.length, 3);
     assert.equal(openedModals[2].mock.modeBtns.length, 0);
     assert.equal(openedModals[2].mock.rewriteEl, null, 'Mature slot must hide story AI rewrite toggle');
+});
+
+test('Painter & Cards UI Gates: commitStagedPortraits Try block, upload/removePlayerPortrait, openGuidedPaintModal interactions, PORTRAIT_FRAMINGS, and clearCardEdit src-scrub', async () => {
+    const { openPortraitStudio, mountExpressionBox, renderExpressionBox, expressionSheetModel } = await import('../web/js/portrait-studio.js');
+    const { createTools } = await import('../web/js/tools.js');
+    const { renderCardsTab } = await import('../web/js/tools-cards.js');
+    const { STANDARD_EXPRESSION_PRESETS } = await import('../shared/lib/pictures.js');
+
+    const hex32 = 'c1d2e3f405162738495a6b7c8d9e0f12';
+    const fakePng = {
+        size: 16,
+        type: 'image/png',
+        arrayBuffer: async () => Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]).buffer,
+    };
+
+    // 1. commitStagedPortraits Try-blocked (bookName: 'shared'), uploadPlayerPortrait lifecycle, and removePlayerPortrait lifecycle
+    const store = createStore({ storage: null });
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Harbour',
+        tryId: 'try-port-1',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Harbour',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character',
+                    depart_looks: 'brass goggles', depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Clara' } } },
+            {
+                is_user: false,
+                mes: 'Mira stands by the lantern.',
+                extra: {
+                    media: [{
+                        url: 'user/images/Narrator/p1.jpg',
+                        type: 'image',
+                        title: 'Mira by the lantern',
+                        depart: true,
+                        prompt: 'Candid 35mm film still, Mira by the lantern. [ref: Mira = user/images/Narrator/mira.jpg]',
+                        slot: 'standard',
+                        refs: true,
+                    }],
+                    media_index: 0,
+                },
+            },
+        ],
+    });
+
+    const toasts = [];
+    const deletedUrls = [];
+    let uploadCalls = 0;
+    let commitCalls = 0;
+    let failUpload = false;
+    let switchDuringUpload = false;
+    let persistStoryMode = 'ok';
+    let commitMapMode = 'ok';
+    const dispatched = [];
+    let helperCalls = 0;
+    let picSeq = 0;
+
+    const modals = [];
+    const painter = createPainterController({
+        store,
+        api: {
+            listImageModels: async () => ({ standard: [], nsfw: [] }),
+            paintPing: async () => ({ available: true, provider: 'mflux', autoSupportsRefs: true, autoMaxRefs: 4, loraChars: [] }),
+            uploadImage: async () => {
+                uploadCalls++;
+                if (failUpload) throw new Error('Upload failed');
+                const url = `user/images/Narrator/player-up-${uploadCalls}.png`;
+                if (switchDuringUpload) {
+                    switchDuringUpload = false;
+                    store.beginSession({
+                        avatar: 'Narrator.png',
+                        file: 'OtherStory',
+                        lines: [{ chat_metadata: { depart: { playerName: 'Other' } } }],
+                    });
+                }
+                return { ok: true, url };
+            },
+            deleteImage: async ({ path: p }) => { deletedUrls.push(p); return { ok: true }; },
+            paintCommitStaged: async ({ keepUrls }) => {
+                commitCalls++;
+                if (commitMapMode === 'expired') return { ok: true, committed: {} };
+                return { ok: true, committed: Object.fromEntries(keepUrls.map((u, i) => [u, `user/images/Narrator/staged-commit-${i}.jpg`])) };
+            },
+            paintDiscardStaged: async () => ({ ok: true }),
+            paintStart: async (payload) => { dispatched.push(payload); return { job: `gp-${++picSeq}` }; },
+            paintStatus: async ({ job }) => ({
+                phase: 'done',
+                endedAt: Date.now(),
+                results: [{ id: dispatched.at(-1).items[0].id, url: `user/images/Narrator/${job}.jpg`, seed: 77 }],
+            }),
+            paintCancel: async () => ({ ok: true, results: [] }),
+        },
+        toast: (m, k) => toasts.push({ m, k }),
+        openModal: (cfg) => {
+            const body = makeHtmlContainer('div');
+            body.innerHTML = cfg.bodyHtml || '';
+            let closed = false;
+            let activeBtns = cfg.buttons || [];
+            const modalApi = {
+                footerEl: makeHtmlContainer('div'),
+                setTitle() {},
+                setButtons(btns) { activeBtns = btns; },
+                close() { closed = true; cfg.onClose?.(); },
+            };
+            cfg.onMount?.(body, modalApi);
+            const rec = { cfg, body, getButtons: () => activeBtns, isClosed: () => closed, close: modalApi.close };
+            modals.push(rec);
+            return true;
+        },
+        bannerEl: { hidden: true },
+        bannerTextEl: { textContent: '' },
+        bannerCancelBtn: null,
+        lightboxEl: null,
+        runFaithfulHelper: async () => {
+            helperCalls++;
+            return 'Warm rewritten scene of Mira smiling beside a brass lantern.';
+        },
+        persistStory: async () => {
+            if (persistStoryMode === 'conflict') return { stamp: 's-conf', conflicted: true };
+            return { stamp: 's-ok' };
+        },
+        persistBook: async () => ({ stamp: 'b-ok' }),
+        persistSettings: async () => {},
+        onRender: () => {},
+        pollMs: 0,
+    });
+    await painter.refreshImageModels();
+
+    // commitStagedPortraits blocked in Try (including bookName: 'shared')
+    const tryBlocked = await painter.commitStagedPortraits({
+        cardUid: 0,
+        bookName: 'shared',
+        picks: [{ slotKey: 'ref_smiling', label: 'Smiling', url: `api/relay/paint/staged/${hex32}.jpg` }],
+    });
+    assert.equal(tryBlocked.status, 'blocked');
+    assert.equal(commitCalls, 0);
+    assert.match(toasts.at(-1).m, /Exit Try to paint, tweak, or upload portraits/);
+
+    // uploadPlayerPortrait blocked in Try
+    let updatedCount = 0;
+    await painter.uploadPlayerPortrait(fakePng, () => { updatedCount++; });
+    assert.equal(uploadCalls, 0);
+    assert.equal(updatedCount, 0);
+    assert.match(toasts.at(-1).m, /Exit Try to upload a saved player portrait/);
+
+    // Exit Try -> test commitStagedPortraits noop & expired staged URL
+    store.state.session.tryId = '';
+    const noopOut = await painter.commitStagedPortraits({ cardUid: 0, picks: [] });
+    assert.equal(noopOut.status, 'noop');
+
+    commitMapMode = 'expired';
+    const expOut = await painter.commitStagedPortraits({
+        cardUid: 0,
+        picks: [{ slotKey: 'ref_smiling', label: 'Smiling', url: `api/relay/paint/staged/${hex32}.jpg` }],
+    });
+    assert.equal(expOut.status, 'error');
+    assert.equal(expOut.consumed, true);
+    assert.match(toasts.at(-1).m, /Staged portrait expired/);
+    commitMapMode = 'ok';
+
+    // uploadPlayerPortrait error toast
+    failUpload = true;
+    await painter.uploadPlayerPortrait(fakePng, () => { updatedCount++; });
+    assert.equal(updatedCount, 0);
+    assert.equal(toasts.at(-1).m, 'Upload failed');
+    failUpload = false;
+
+    // uploadPlayerPortrait post-save old-URL delete (upload 1 -> upload 2 replaces 1 & deletes old URL)
+    await painter.uploadPlayerPortrait(fakePng, () => { updatedCount++; });
+    const firstPlayerUrl = store.getMeta().portraits?.player?.url;
+    assert.ok(firstPlayerUrl);
+    assert.equal(updatedCount, 1);
+
+    await painter.uploadPlayerPortrait(fakePng, () => { updatedCount++; });
+    const secondPlayerUrl = store.getMeta().portraits?.player?.url;
+    assert.notEqual(secondPlayerUrl, firstPlayerUrl);
+    assert.ok(deletedUrls.includes(firstPlayerUrl), 'replacing player portrait must delete prior player portrait URL');
+    assert.equal(updatedCount, 2);
+
+    // removePlayerPortrait: conflict does NOT delete image; normal remove deletes image and clears portraits
+    persistStoryMode = 'conflict';
+    const delCountBeforeConflict = deletedUrls.length;
+    await painter.removePlayerPortrait(() => { updatedCount++; });
+    assert.equal(deletedUrls.length, delCountBeforeConflict, 'conflicted removePlayerPortrait must not delete live image');
+    assert.equal(updatedCount, 3);
+    // Simulate 409 server reload restoring live player portrait before next remove attempt
+    store.getMeta().portraits = { player: { url: secondPlayerUrl } };
+
+    persistStoryMode = 'ok';
+    await painter.removePlayerPortrait(() => { updatedCount++; });
+    assert.equal(store.getMeta().portraits, undefined);
+    assert.ok(deletedUrls.includes(secondPlayerUrl), 'successful removePlayerPortrait must delete old image URL');
+    assert.equal(toasts.at(-1).m, 'Player portrait removed');
+    assert.equal(updatedCount, 4);
+
+    // removePlayerPortrait when no portrait exists is a clean no-op
+    await painter.removePlayerPortrait(() => { updatedCount++; });
+    assert.equal(updatedCount, 4);
+
+    // uploadPlayerPortrait stale-gen orphan delete when story switches mid-upload
+    switchDuringUpload = true;
+    await painter.uploadPlayerPortrait(fakePng, () => { updatedCount++; });
+    assert.equal(deletedUrls.at(-1), `user/images/Narrator/player-up-${uploadCalls}.png`, 'stale-gen player portrait upload must delete orphan');
+    assert.equal(store.getMeta().portraits, undefined, 'stale-gen upload must not write to newly opened story');
+
+    // Restore original story for openGuidedPaintModal interaction tests
+    store.beginSession({
+        avatar: 'Narrator.png',
+        file: 'Harbour',
+        character: { name: 'Narrator' },
+        book: 'Chat Book Harbour',
+        bookData: {
+            entries: {
+                0: {
+                    uid: 0, comment: 'Mira', key: ['Mira'], depart_type: 'character',
+                    depart_looks: 'brass goggles', depart_portrait: { url: 'user/images/Narrator/mira.jpg' },
+                },
+            },
+        },
+        lines: [
+            { chat_metadata: { depart: { playerName: 'Clara' } } },
+            {
+                is_user: false,
+                mes: 'Mira stands by the lantern.',
+                extra: {
+                    media: [{
+                        url: 'user/images/Narrator/p1.jpg',
+                        type: 'image',
+                        title: 'Mira by the lantern',
+                        depart: true,
+                        prompt: 'Candid 35mm film still, Mira by the lantern. [ref: Mira = user/images/Narrator/mira.jpg]',
+                        slot: 'standard',
+                        refs: true,
+                    }],
+                    media_index: 0,
+                },
+            },
+        ],
+    });
+
+    // 2. openGuidedPaintModal: Cmd+Enter submit, Ctrl+Enter submit, prompt-edit flipping edit -> new, rewriteWithAi flipping edit -> new
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    const m1 = modals.at(-1);
+    const m1Note = m1.body.querySelector('#guidedPaintNote');
+    m1Note.value = 'warmer sunset light';
+    const cmdEv = await m1Note.emit('keydown', { metaKey: true, key: 'Enter' });
+    assert.equal(cmdEv.defaultPrevented, true);
+    assert.equal(m1.isClosed(), true, 'Cmd+Enter must submit and close guided paint modal');
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(dispatched.at(-1).items[0].edit_mode, 'scene_tweak');
+
+    // Ctrl+Enter on promptEl submits
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    const m2 = modals.at(-1);
+    m2.body.querySelector('#guidedPaintNote').value = 'add falling rain';
+    const ctrlEv = await m2.body.querySelector('#guidedPaintPrompt').emit('keydown', { ctrlKey: true, key: 'Enter' });
+    assert.equal(ctrlEv.defaultPrevented, true);
+    assert.equal(m2.isClosed(), true, 'Ctrl+Enter on promptEl must submit guided paint modal');
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(dispatched.at(-1).items[0].edit_mode, 'scene_tweak');
+
+    // Prompt edit flips mode edit -> new and updates buttons + modeHint
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    const m3 = modals.at(-1);
+    const m3EditBtn = m3.body.querySelector('[data-guide-mode="edit"]');
+    const m3NewBtn = m3.body.querySelector('[data-guide-mode="new"]');
+    const m3Hint = m3.body.querySelector('#guidedPaintModeHint');
+    const m3Prompt = m3.body.querySelector('#guidedPaintPrompt');
+    assert.equal(m3EditBtn.getAttribute('aria-checked'), 'true');
+    m3Prompt.value = 'Wide oil painting of a misty harbour.';
+    await m3Prompt.emit('input');
+    assert.equal(m3EditBtn.getAttribute('aria-checked'), 'false');
+    assert.equal(m3NewBtn.getAttribute('aria-checked'), 'true');
+    assert.match(m3Hint.textContent, /fresh composition/);
+    m3.getButtons().find(b => b.label === 'Replace current').onClick(m3.close);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(dispatched.at(-1).items[0].edit_mode, undefined, 'edited prompt must dispatch new shot (not scene_tweak)');
+
+    // rewriteWithAi checkbox flips edit -> new; clicking Edit unchecks rewriteWithAi; re-checking flips back to new and calls runFaithfulHelper
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    const m4 = modals.at(-1);
+    const m4EditBtn = m4.body.querySelector('[data-guide-mode="edit"]');
+    const m4NewBtn = m4.body.querySelector('[data-guide-mode="new"]');
+    const m4Rewrite = m4.body.querySelector('#guidedPaintRewriteAi');
+    m4Rewrite.checked = true;
+    await m4Rewrite.emit('change');
+    assert.equal(m4NewBtn.getAttribute('aria-checked'), 'true');
+    assert.equal(m4EditBtn.getAttribute('aria-checked'), 'false');
+    await m4EditBtn.click();
+    assert.equal(m4Rewrite.checked, false, 'switching back to Edit mode must uncheck rewriteWithAi');
+    assert.equal(m4EditBtn.getAttribute('aria-checked'), 'true');
+    m4Rewrite.checked = true;
+    await m4Rewrite.emit('change');
+    m4.body.querySelector('#guidedPaintNote').value = 'make it softer';
+    m4.getButtons().find(b => b.label === 'Paint another (+)').onClick(m4.close);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(helperCalls, 1, 'rewriteWithAi submission must invoke runFaithfulHelper');
+    assert.equal(dispatched.at(-1).items[0].edit_mode, undefined);
+
+    // Legacy picture without saved prompt sets empty-prompt placeholder in openGuidedPaintModal
+    store.state.session.lines[1].extra.media[0].prompt = '';
+    await painter.paintPassage(0, { replaceIndex: null, sourceIndex: 0, guided: true });
+    const mNoPrompt = modals.at(-1);
+    assert.match(mNoPrompt.body.querySelector('#guidedPaintPrompt').placeholder, /No saved prompt/);
+    mNoPrompt.close();
+
+    // 3. portrait-studio.js PORTRAIT_FRAMINGS render check + mountExpressionBox coverage
+    openPortraitStudio({
+        openModal: (cfg) => {
+            const body = makeHtmlContainer('div');
+            const modalApi = { footerEl: makeHtmlContainer('div'), setTitle() {}, setButtons() {}, close() { cfg.onClose?.(); } };
+            cfg.onMount?.(body, modalApi);
+            modals.push({ cfg, body, close: modalApi.close });
+            return true;
+        },
+        painter,
+        store,
+        toast: (m, k) => toasts.push({ m, k }),
+        card: store.state.session.bookData.entries[0],
+        cardUid: 0,
+        bookName: '',
+        mode: 'tweak',
+        onUpdated: () => {},
+    });
+    const psHtml = modals.at(-1).body.innerHTML;
+    assert.match(psHtml, /<option value="chest-up" selected>Chest-up \(default\)<\/option>/);
+    assert.match(psHtml, /<option value="head-shoulders">Head &amp; shoulders<\/option>/);
+    assert.match(psHtml, /<option value="full-body">Full body<\/option>/);
+    modals.at(-1).close();
+
+    // Exercise mountExpressionBox tile click, lightbox re-click, keep, discard
+    const exprHost = makeHtmlContainer('div');
+    const exprCard = store.state.session.bookData.entries[0];
+    const exprModel = expressionSheetModel({
+        slots: STANDARD_EXPRESSION_PRESETS,
+        posePortraits: { ref_smiling: { url: 'user/images/Narrator/mira-smile.jpg' } },
+        staged: { ref_angry: { url: `api/relay/paint/staged/${hex32}.jpg`, label: 'Angry' } },
+    });
+    exprHost.innerHTML = String(renderExpressionBox({ card: exprCard, slots: STANDARD_EXPRESSION_PRESETS, model: exprModel, open: true }));
+    const exprState = { cardExprOpen: true, cardExprSel: 'ref_smiling' };
+    const lbOpened = [];
+    const discardedPoses = [];
+    mountExpressionBox(exprHost, {
+        store,
+        painter: {
+            getCardPosePortraits: () => ({ ref_smiling: { url: 'user/images/Narrator/mira-smile.jpg' } }),
+            getStagedPoses: () => ({ ref_angry: { url: `api/relay/paint/staged/${hex32}.jpg`, label: 'Angry' } }),
+            busyPoseKeys: () => [],
+            discardStagedPoses: (_b, _u, keys) => discardedPoses.push(...keys),
+            keepStagedPoses: async () => {},
+            paintMissingExpressions: async () => {},
+            removeCardPortrait: async () => {},
+            uploadCardPortrait: async () => {},
+        },
+        toast: () => {},
+        openModal: () => {},
+        state: exprState,
+        card: exprCard,
+        cardUid: 0,
+        bookName: '',
+        slots: STANDARD_EXPRESSION_PRESETS,
+        isTry: false,
+        readOnly: false,
+        blockedReason: '',
+        rerender: () => {},
+        openLightbox: (url) => lbOpened.push(url),
+    });
+    const boxEl = exprHost.querySelector('#cardExpressionsBox');
+    const sheetDiv = boxEl.querySelector('[data-expr-sheet]');
+    // Clicking already-selected filled tile opens lightbox
+    await sheetDiv.emit('click', { target: { closest: (s) => (s === '[data-expr-tile]' ? { dataset: { exprTile: 'ref_smiling' } } : null) } });
+    assert.deepEqual(lbOpened, ['user/images/Narrator/mira-smile.jpg']);
+    // Clicking another tile selects it
+    await sheetDiv.emit('click', { target: { closest: (s) => (s === '[data-expr-tile]' ? { dataset: { exprTile: 'ref_angry' } } : null) } });
+    assert.equal(exprState.cardExprSel, 'ref_angry');
+    // Clicking discard removes staged pose
+    await sheetDiv.emit('click', { target: { closest: (s) => (s === '[data-expr-act]' ? { dataset: { exprAct: 'discard' }, disabled: false } : null) } });
+    assert.deepEqual(discardedPoses, ['ref_angry']);
+
+    // 4. tools-cards.js clearCardEdit .dep-contact-tile.is-new img src-scrub check (via createTools AND fallback)
+    const scrubbedImgs = [];
+    const discardedCards = [];
+    let discardedVoiceCard = 0;
+    const fakeNewTileImg = { removeAttribute: (attr) => { if (attr === 'src') scrubbedImgs.push('scrubbed'); } };
+    let backBtnClick = null;
+    const toolsBody = {
+        innerHTML: '',
+        querySelector(sel) {
+            if (sel === '#btnCardBack') return { addEventListener: (ev, fn) => { if (ev === 'click') backBtnClick = fn; } };
+            if (sel === '#storyCardsList') return { innerHTML: '', querySelectorAll: () => [] };
+            return { addEventListener() {}, value: '', checked: false, querySelector: () => null, querySelectorAll: () => [] };
+        },
+        querySelectorAll(sel) {
+            if (sel === '.dep-contact-tile.is-new img') return [fakeNewTileImg];
+            return [];
+        },
+    };
+    const tools = createTools({
+        sheetEl: { hidden: true, querySelector: () => null },
+        tabsEl: { querySelectorAll: () => [] },
+        bodyEl: toolsBody,
+        store,
+        api: {},
+        toast: () => {},
+        openModal: () => {},
+        voices: { discardStagedForCard: () => { discardedVoiceCard++; }, mountCardEditor: () => {}, mountRecent: () => {} },
+        painter: {
+            getCardPortrait: (c) => c.depart_portrait || null,
+            getCardPosePortraits: () => ({}),
+            getStagedPoses: () => ({ ref_smiling: { url: `api/relay/paint/staged/${hex32}.jpg` } }),
+            busyPoseKeys: () => [],
+            getExpressionSlots: () => STANDARD_EXPRESSION_PRESETS,
+            portraitRefState: () => ({ offline: false, refsEnabled: true, offReason: '' }),
+            discardStagedForCard: (b, u) => discardedCards.push([b, u]),
+            renderPictureCardsSection: () => {},
+        },
+        continuity: null,
+        onSaveMeta: async () => ({}),
+        onSaveBook: async () => ({}),
+        onSaveSettings: async () => {},
+        onRefreshModels: async () => {},
+        onSwitchModel: async () => {},
+    });
+    tools.openCard(0);
+    scrubbedImgs.length = 0;
+    discardedCards.length = 0;
+    discardedVoiceCard = 0;
+    assert.equal(typeof backBtnClick, 'function');
+    backBtnClick();
+    assert.equal(scrubbedImgs.length, 1, 'clearCardEdit on Back must scrub src on .dep-contact-tile.is-new img');
+    assert.deepEqual(discardedCards, [['', 0]]);
+    assert.equal(discardedVoiceCard, 1);
+
+    // Standalone renderCardsTab fallback clearCardEdit (tools-cards.js:42-58) resets card state and discards staged media
+    let fallbackBackClick = null;
+    const fallbackState = {
+        cardFilter: '',
+        editingCardUid: 0,
+        editingCardBook: '',
+        editingDraft: { uid: 0, comment: 'Draft' },
+        draftNewEntry: { uid: 0 },
+        aiDraftState: { uid: 0 },
+        cardExprOpen: true,
+        cardExprSel: 'ref_smiling',
+        showScaleNote: true,
+    };
+    renderCardsTab({
+        bodyEl: {
+            innerHTML: '',
+            querySelector(sel) {
+                if (sel === '#btnCardBack') return { addEventListener: (ev, fn) => { if (ev === 'click') fallbackBackClick = fn; } };
+                if (sel === '#storyCardsList') return { innerHTML: '', querySelectorAll: () => [] };
+                return { addEventListener() {}, value: '', checked: false, querySelector: () => null, querySelectorAll: () => [] };
+            },
+            querySelectorAll: () => [],
+        },
+        store,
+        toast: () => {},
+        openModal: () => {},
+        voices: { discardStagedForCard: () => { discardedVoiceCard++; }, mountCardEditor: () => {}, mountRecent: () => {} },
+        painter: {
+            getCardPortrait: (c) => c.depart_portrait || null,
+            getCardPosePortraits: () => ({}),
+            getStagedPoses: () => ({}),
+            busyPoseKeys: () => [],
+            getExpressionSlots: () => STANDARD_EXPRESSION_PRESETS,
+            portraitRefState: () => ({ offline: false, refsEnabled: true, offReason: '' }),
+            discardStagedForCard: (b, u) => discardedCards.push([b, u]),
+            renderPictureCardsSection: () => {},
+        },
+        continuity: null,
+        onSaveBook: async () => ({}),
+        onSaveMeta: async () => ({}),
+        state: fallbackState,
+    });
+    fallbackBackClick();
+    assert.equal(fallbackState.editingCardUid, null);
+    assert.equal(fallbackState.editingDraft, null);
+    assert.equal(fallbackState.cardExprOpen, false);
+    assert.equal(fallbackState.showScaleNote, false);
+    assert.equal(discardedCards.length, 2);
+    assert.equal(discardedVoiceCard, 2);
+});
+
+test('Web Voice UI Gates: voiceUploadRequest error mapping, voice-studio-ui loadFailed/empty/summarizeRecipe, and voice-studio-modal generate/keep/library sanitization', async () => {
+    const { createVoicesController } = await import('../web/js/voices.js');
+    const { openVoiceStudioModal, openMyVoicesModal } = await import('../web/js/voice-studio-modal.js');
+
+    // Audible 3s Float32Array for voice-upload decoding
+    const sampleRate = 24000;
+    const pcmLen = sampleRate * 3;
+    const audibleMono = new Float32Array(pcmLen);
+    for (let i = 0; i < pcmLen; i++) audibleMono[i] = 0.35 * Math.sin((2 * Math.PI * 330 * i) / sampleRate);
+
+    class FakeDecodeAudioContext {
+        constructor() { this.state = 'running'; this.sampleRate = sampleRate; this.destination = {}; }
+        async resume() {}
+        async close() {}
+        async decodeAudioData() {
+            const copy = new Float32Array(audibleMono);
+            return { sampleRate, length: copy.length, numberOfChannels: 1, getChannelData: () => copy };
+        }
+        createBuffer() { return {}; }
+        createBufferSource() { return { connect() {}, disconnect() {}, start() {}, stop() {} }; }
+    }
+
+    const fakeDoc = {
+        hidden: false,
+        createElement: (tag) => makeHtmlContainer(tag),
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        getElementById: () => null,
+    };
+    const fakeWin = {
+        AudioContext: FakeDecodeAudioContext,
+        addEventListener() {},
+        removeEventListener() {},
+    };
+
+    await withMockGlobals({
+        document: fakeDoc,
+        window: fakeWin,
+        AudioContext: FakeDecodeAudioContext,
+    }, async () => {
+        const store = createStore({ storage: null });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'Harbour',
+            lines: [
+                { chat_metadata: { integrity: 'int-vu-1', depart: { title: 'Harbour' } } },
+                { is_user: false, mes: 'Waves roll beneath the pier.' },
+            ],
+        });
+
+        let settingsBehavior = 'fail';
+        let uploadBehavior = () => new Response(JSON.stringify({ ok: true, ticket: 'tk-up-1', wav: '', recipe: { source: 'upload' } }), { status: 200 });
+        const voiceRequests = [];
+        const voiceToasts = [];
+        const openedModals = [];
+        let confirmResult = true;
+
+        const openModalHarness = (cfg) => {
+            const body = makeHtmlContainer('div');
+            body.innerHTML = cfg.bodyHtml || '';
+            let closed = false;
+            let activeBtns = cfg.buttons || [];
+            const modalApi = {
+                setButtons(btns) { activeBtns = btns; },
+                close() { closed = true; cfg.onClose?.(); },
+            };
+            cfg.onMount?.(body, modalApi);
+            const rec = { cfg, body, getButtons: () => activeBtns, isClosed: () => closed, close: modalApi.close };
+            openedModals.push(rec);
+            return true;
+        };
+
+        const voices = createVoicesController({
+            store,
+            api: {
+                voicesRaw: async (payload) => {
+                    voiceRequests.push(payload);
+                    if (payload.action === 'settings') {
+                        if (settingsBehavior === 'fail') throw new TypeError('network down');
+                        if (settingsBehavior === 'empty-admin') {
+                            return new Response(JSON.stringify({ available: false, libraryCount: 2, engine: { kind: 'none' } }), { status: 200 });
+                        }
+                        if (settingsBehavior === 'empty-member') {
+                            return new Response(JSON.stringify({ available: false, libraryCount: 0, engine: { kind: 'none' } }), { status: 200 });
+                        }
+                        if (settingsBehavior === 'tts-speed') {
+                            return new Response(JSON.stringify({
+                                available: true,
+                                libraryCount: 1,
+                                turns: 12,
+                                autoVariety: true,
+                                engine: { kind: 'openai-tts', model: 'kokoro', voices: ['af_heart'], supportsBlend: true },
+                                narrator: { activePreset: 'classic-literary', isCustom: true, recipe: { ttsVoice: 'af_heart', speed: 1.15 } },
+                                playerVoice: { mode: 'inherit', source: 'story', hasDefault: true, hasStoryOverride: true, recipe: { source: 'upload' } },
+                            }), { status: 200 });
+                        }
+                        if (settingsBehavior === 'mlx-long-dir') {
+                            return new Response(JSON.stringify({
+                                available: true,
+                                libraryCount: 0,
+                                turns: 10,
+                                autoVariety: false,
+                                engine: { kind: 'mlx', voices: [], supportsBlend: false },
+                                narrator: { activePreset: 'classic-literary', isCustom: true, recipe: { directions: 'Warm gravelly harbor narrator voice with slow measured cadence and gentle coastal lilt' } },
+                                playerVoice: { mode: 'off', source: 'off', hasDefault: false, hasStoryOverride: false, recipe: { accent: 'british', age: 'adult', register: 'warm', tone: 'calm' } },
+                            }), { status: 200 });
+                        }
+                    }
+                    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+                },
+                uploadVoiceRaw: async (payload, sig) => uploadBehavior(payload, sig),
+                acquireWakeLock: () => {},
+                releaseWakeLock: () => {},
+            },
+            toast: (m, k) => voiceToasts.push({ m, k }),
+            openModal: openModalHarness,
+            confirmDialog: async () => confirmResult,
+            flush: async () => {},
+            persistBook: async () => {},
+        });
+
+        // 1. voice-studio-ui.js loadFailed & Retry guard
+        const host = makeHtmlContainer('div');
+        voices.mountSettings(host);
+        await new Promise(r => setTimeout(r, 20));
+        assert.match(host.children[0].children[1].innerHTML, /Unavailable/);
+        assert.match(host.children[0].children[1].innerHTML, /Could not load Read Aloud settings right now/);
+        const retryBtn = host.children[0].children[1].querySelector('#btnVsRetrySettings');
+        assert.ok(retryBtn, 'loadFailed state must render Retry button');
+
+        // 2. Empty / !available render guard (admin with libraryCount: 2 -> My Voices button + /help link)
+        settingsBehavior = 'empty-admin';
+        await retryBtn.click();
+        await new Promise(r => setTimeout(r, 20));
+        const inner = host.children[0].children[1];
+        assert.match(inner.innerHTML, /Not set up/);
+        assert.match(inner.innerHTML, /\/help\?step=voices#setup/);
+        assert.match(inner.innerHTML, /My Voices \(2\)/);
+
+        // Non-admin member sees member guidance without admin setup link
+        store.state.account = { isAdmin: false, handle: 'guest' };
+        settingsBehavior = 'empty-member';
+        voices.mountSettings(host);
+        await new Promise(r => setTimeout(r, 20));
+        const innerMember = host.children[0].children[1];
+        assert.match(innerMember.innerHTML, /Ask the host to finish setup/);
+        assert.equal(innerMember.innerHTML.includes('/help?step=voices#setup'), false);
+        assert.equal(innerMember.innerHTML.includes('btnVsMyVoices'), false);
+        store.state.account = { isAdmin: true, handle: 'admin' };
+
+        // 3. summarizeRecipe all 4 branches (ttsVoice + speed, source: 'upload', long directions >68 chars, trait join) + controls
+        settingsBehavior = 'tts-speed';
+        voices.mountSettings(host);
+        await new Promise(r => setTimeout(r, 20));
+        const innerTts = host.children[0].children[1];
+        assert.match(innerTts.innerHTML, /1\.15\u00d7/, 'summarizeRecipe must include non-1.0 speed');
+        assert.match(innerTts.innerHTML, /Uploaded custom clip/, 'summarizeRecipe must format upload source');
+        assert.match(innerTts.innerHTML, /Story override/);
+
+        // Click mode chip, reset narrator, reset player story override, toggle player off
+        await innerTts.querySelector('[data-va-mode="dialogue"]').click();
+        assert.equal(voices.autoMode(), 'dialogue');
+        await innerTts.querySelector('#btnPlayerResetStory').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'detach' && r.target?.kind === 'player'));
+
+        settingsBehavior = 'mlx-long-dir';
+        voices.mountSettings(host);
+        await new Promise(r => setTimeout(r, 20));
+        const innerMlx = host.children[0].children[1];
+        assert.match(innerMlx.innerHTML, /MLX \u00b7 Qwen3-TTS/);
+        assert.match(innerMlx.innerHTML, /Warm gravelly harbor narrator voice.*\u2026/, 'summarizeRecipe must truncate directions > 68 chars with ellipsis');
+        assert.match(innerMlx.innerHTML, /british \u00b7 adult \u00b7 warm \u00b7 calm/, 'summarizeRecipe must join accent/age/register/tone traits');
+        assert.match(innerMlx.innerHTML, /Off \(Silent protagonist\)/);
+
+        // Toggle Silent MC, switch custom narrator preset (confirm -> detach -> settings), silence turns, autoVariety & reset custom narrator
+        await innerMlx.querySelector('#btnPlayerToggleOff').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'settings' && r.playerMode === 'inherit'));
+        const turnsInp = host.children[0].children[1].querySelector('#vsSilenceTurns');
+        turnsInp.value = '15';
+        await turnsInp.emit('change');
+        const autoVarChk = host.children[0].children[1].querySelector('#vsAutoVariety');
+        autoVarChk.checked = true;
+        await autoVarChk.emit('change');
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'settings' && r.turns === 15));
+        assert.ok(voiceRequests.some(r => r.action === 'settings' && r.autoVariety === true));
+        await host.children[0].children[1].querySelector('[data-narr-preset="classic-literary"]').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'settings' && r.narratorPreset === 'classic-literary'));
+        await host.children[0].children[1].querySelector('#btnNarrPlay').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'listen' && r.target?.kind === 'narrator'));
+        await host.children[0].children[1].querySelector('#btnNarrReset').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(voiceRequests.some(r => r.action === 'detach' && r.target?.kind === 'narrator'));
+
+        // 4. voiceUploadRequest error mapping (voices.js:103-132) via #btnNarrUpload -> openVoiceUploadModal
+        await host.children[0].children[1].querySelector('#btnNarrUpload').click();
+        await new Promise(r => setTimeout(r, 25));
+        const uploadModal = openedModals.at(-1);
+        assert.ok(uploadModal, '#btnNarrUpload must open voice upload modal');
+
+        // Load fake WAV file into #vuFile
+        const fileInp = uploadModal.body.querySelector('#vuFile');
+        fileInp.files = [{ name: 'clip.wav', type: 'audio/wav', size: 128, arrayBuffer: async () => new ArrayBuffer(128) }];
+        await fileInp.emit('change');
+        await new Promise(r => setTimeout(r, 20));
+
+        const triggerUpload = async () => {
+            const btn = uploadModal.getButtons().find(b => b.primary);
+            assert.ok(btn && !btn.disabled, 'Upload & preview button must be enabled once clip is loaded');
+            await btn.onClick(uploadModal.close);
+        };
+
+        // 4a. Network error -> voice_network
+        uploadBehavior = async () => { throw new TypeError('Failed to fetch'); };
+        await triggerUpload();
+        assert.match(voiceToasts.at(-1).m, /connection dropped while fetching audio/i);
+
+        // 4b. HTTP 401 -> voice_session
+        uploadBehavior = async () => new Response(JSON.stringify({}), { status: 401 });
+        await triggerUpload();
+        assert.match(voiceToasts.at(-1).m, /fresh sign-in/i);
+
+        // 4c. HTTP 403 with server error code + detail -> preserves detail
+        uploadBehavior = async () => new Response(JSON.stringify({ error: 'voice_forbidden', detail: 'Try mode forbids uploads' }), { status: 403 });
+        await triggerUpload();
+        assert.equal(voiceToasts.at(-1).m, 'Try mode forbids uploads');
+
+        // 4d. HTTP 400 with server detail -> preserves detail
+        uploadBehavior = async () => new Response(JSON.stringify({ error: 'voice_upload_duration', detail: 'Clip must be 2 to 15s' }), { status: 400 });
+        await triggerUpload();
+        assert.equal(voiceToasts.at(-1).m, 'Clip must be 2 to 15s');
+
+        // 4e. HTTP 400 with empty body -> voice_upload_invalid fallback
+        uploadBehavior = async () => new Response(JSON.stringify({}), { status: 400 });
+        await triggerUpload();
+        assert.match(voiceToasts.at(-1).m, /valid WAV file under 1 MiB/i);
+
+        // 4f. HTTP 429 -> voice_rate_limit
+        uploadBehavior = async () => new Response(JSON.stringify({ error: 'voice_rate_limit' }), { status: 429 });
+        await triggerUpload();
+        assert.match(voiceToasts.at(-1).m, /Too many voice uploads/i);
+
+        // 4g. HTTP 200 -> succeeds and hands off to Voice Studio modal with staged clip
+        uploadBehavior = async (payload) => {
+            assert.equal(payload.avatar, 'Guide.png');
+            assert.equal(payload.file, 'Harbour');
+            assert.equal(payload.integrity, 'int-vu-1');
+            return new Response(JSON.stringify({ ok: true, ticket: 'tk-up-ok', wav: '', recipe: { source: 'upload' }, transcript: 'Lantern light.' }), { status: 200 });
+        };
+        const modalCountBeforeOk = openedModals.length;
+        await triggerUpload();
+        await new Promise(r => setTimeout(r, 25));
+        assert.equal(uploadModal.isClosed(), true);
+        assert.ok(openedModals.length > modalCountBeforeOk, 'successful upload must hand off to Voice Studio modal');
+        openedModals.at(-1).close();
+
+        // 5. voice-studio-modal.js: runGenerate (OpenAI 3-speed spread + MLX two-phase), keepSelected + normLibName sanitization & deduplication
+        const studioCalls = [];
+        const studioToasts = [];
+        const fakeAudio = {
+            start: () => new AbortController().signal,
+            stop() {},
+            isPlaying: () => false,
+            isCurrentSignal: () => true,
+            unlockGesture() {},
+            play: async () => {},
+        };
+        let libItems = [
+            { id: 'lib-1', name: 'Harbor Voice', recipe: { ttsVoice: 'af_heart' } },
+            { id: 'lib-2', name: 'Harbor Voice (2)', recipe: { accent: 'british', age: 'adult', register: 'warm', tone: 'calm' } },
+        ];
+        const voiceCallMock = async (req) => {
+            studioCalls.push(req);
+            if (req.action === 'preview') {
+                return { ticket: `tk-${studioCalls.length}`, wav: '', recipe: { ttsVoice: req.ttsVoice || '', speed: req.speed || 1 }, transcript: 'Hi.' };
+            }
+            if (req.action === 'revoice') {
+                return { ticket: `rv-${studioCalls.length}`, wav: '', recipe: { directions: 'blended' }, transcript: 'Hi.' };
+            }
+            if (req.action === 'library-list') {
+                return { items: structuredClone(libItems), maxItems: 24 };
+            }
+            if (req.action === 'library-rename') {
+                const targetItem = libItems.find(x => x.id === req.libraryId);
+                if (targetItem) targetItem.name = req.name;
+                return { ok: true };
+            }
+            if (req.action === 'library-delete') {
+                libItems = libItems.filter(x => x.id !== req.libraryId);
+                return { ok: true };
+            }
+            return { ok: true };
+        };
+
+        // 5a. OpenAI-TTS 3-speed generation + alsoSaveLibrary name sanitization & deduplication
+        let savedMeta = null;
+        openVoiceStudioModal({
+            openModal: openModalHarness,
+            audio: fakeAudio,
+            voiceCall: voiceCallMock,
+            uploadVoiceCall: async () => ({}),
+            toast: (m, k) => studioToasts.push({ m, k }),
+            target: { kind: 'narrator', scope: 'story' },
+            title: 'Tune voice \u2014 Narrator',
+            engine: { kind: 'openai-tts', voices: ['af_heart', 'am_adam'], supportsBlend: true, defaultVoice: 'af_heart' },
+            existingAttached: true,
+            onSaved: (info) => { savedMeta = info; },
+        });
+        const vsModal = openedModals.at(-1);
+        await vsModal.body.querySelector('[data-vs-count="3"]').click();
+        await vsModal.getButtons().find(b => b.primary).onClick(vsModal.close);
+        await new Promise(r => setTimeout(r, 25));
+
+        const previewSpeeds = studioCalls.filter(c => c.action === 'preview').map(c => c.speed);
+        assert.deepEqual(previewSpeeds, [1, 0.94, 1.06], 'OpenAI 3-take mode must generate base, -0.06, +0.06 speeds');
+        assert.match(vsModal.body.innerHTML, /A - 1\.00x/);
+
+        // Enable "Also save to My Voices", test empty name guard, then test control-char sanitization + duplicate suffix "(3)"
+        const alsoChk = vsModal.body.querySelector('#vsAlsoLib');
+        alsoChk.checked = true;
+        await alsoChk.emit('change');
+        const nameInp = vsModal.body.querySelector('#vsLibName');
+        nameInp.value = '   ';
+        await nameInp.emit('input');
+        await vsModal.getButtons().find(b => b.primary).onClick(vsModal.close);
+        assert.match(studioToasts.at(-1).m, /Give this voice a name for My Voices/);
+
+        // Control chars + tabs + extra spaces collapse to "Harbor Voice" -> deduplicates against existing (1) & (2) -> "Harbor Voice (3)"
+        nameInp.value = ' \x00Harbor\t\n   Voice\x7f ';
+        await nameInp.emit('input');
+        vsModal.getButtons().find(b => b.primary).onClick(vsModal.close);
+        await new Promise(r => setTimeout(r, 25));
+        const attachReq = studioCalls.find(c => c.action === 'attach');
+        assert.ok(attachReq, 'keepSelected must send attach request');
+        assert.equal(attachReq.alsoSaveLibrary?.name, 'Harbor Voice (3)');
+        assert.equal(attachReq.discardTickets.length, 2, 'must discard the 2 unchosen sibling takes');
+        assert.ok(savedMeta);
+
+        // 5b. MLX two-phase blend generation (preview phase:'design' + revoice) & temp card creation + 60-char name cap
+        studioCalls.length = 0;
+        let createdTempCard = 0;
+        openVoiceStudioModal({
+            openModal: openModalHarness,
+            audio: fakeAudio,
+            voiceCall: voiceCallMock,
+            uploadVoiceCall: async () => ({}),
+            toast: (m, k) => studioToasts.push({ m, k }),
+            target: { kind: 'temp', id: 'tmp-1' },
+            title: 'Tune voice \u2014 Pip',
+            engine: { kind: 'mlx', voices: [], supportsBlend: false },
+            blendSources: [{ id: 'src-1', label: 'Narrator', ref: { kind: 'narrator' } }],
+            initialMode: 'blend',
+            onCreateCardForTemp: async () => { createdTempCard++; return { book: 'Chat Book', uid: 9, name: 'Pip' }; },
+        });
+        const mlxModal = openedModals.at(-1);
+        mlxModal.getButtons().find(b => b.primary).onClick(mlxModal.close);
+        await new Promise(r => setTimeout(r, 25));
+        assert.equal(studioCalls.some(c => c.action === 'preview' && c.phase === 'design'), true);
+        assert.equal(studioCalls.some(c => c.action === 'revoice' && c.prosodySource === 'anchor'), true);
+
+        const mlxAlso = mlxModal.body.querySelector('#vsAlsoLib');
+        mlxAlso.checked = true;
+        await mlxAlso.emit('change');
+        const mlxName = mlxModal.body.querySelector('#vsLibName');
+        mlxName.value = '\x01' + 'LongVoiceName'.repeat(10);
+        await mlxName.emit('input');
+        mlxModal.getButtons().find(b => b.primary).onClick(mlxModal.close);
+        await new Promise(r => setTimeout(r, 25));
+        assert.equal(createdTempCard, 1);
+        const mlxAttach = studioCalls.find(c => c.action === 'attach');
+        assert.equal(mlxAttach.target.kind, 'card');
+        assert.equal(mlxAttach.sourceId, 'tmp-1');
+        assert.equal(mlxAttach.alsoSaveLibrary.name.length, 60, 'sanitized library name must cap at 60 chars');
+        assert.equal(/[\x00-\x1f\x7f]/.test(mlxAttach.alsoSaveLibrary.name), false);
+
+        // 5c. openMyVoicesModal: recipe summaries (ttsVoice + traits), rename sanitization + duplicate/empty guards, delete confirm, apply, and Try read-only
+        studioCalls.length = 0;
+        let appliedCount = 0;
+        openMyVoicesModal({
+            openModal: openModalHarness,
+            audio: fakeAudio,
+            voiceCall: voiceCallMock,
+            toast: (m, k) => studioToasts.push({ m, k }),
+            target: { kind: 'narrator', scope: 'story' },
+            targetLabel: 'Narrator',
+            isTry: false,
+            onApplied: () => { appliedCount++; },
+        });
+        await new Promise(r => setTimeout(r, 20));
+        const libModal = openedModals.at(-1);
+        assert.match(libModal.body.innerHTML, /Heart/);
+        assert.match(libModal.body.innerHTML, /british \u00b7 adult \u00b7 warm \u00b7 calm/);
+
+        // Play button calls library-listen
+        await libModal.body.querySelector('[data-lib-play="lib-1"]').click();
+        assert.ok(studioCalls.some(c => c.action === 'library-listen' && c.libraryId === 'lib-1'));
+
+        // Rename empty guard, duplicate case-insensitive guard, and control-char/60-char sanitization
+        await libModal.body.querySelector('[data-lib-rename="lib-1"]').click();
+        let renInp = libModal.body.querySelector('[data-lib-rename-input="lib-1"]');
+        renInp.value = '  \x00\t  ';
+        await renInp.emit('input');
+        await libModal.body.querySelector('[data-lib-rename-save="lib-1"]').click();
+        assert.match(studioToasts.at(-1).m, /Give this voice a name/);
+
+        renInp = libModal.body.querySelector('[data-lib-rename-input="lib-1"]');
+        renInp.value = '  harbor   voice (2) ';
+        await renInp.emit('input');
+        await libModal.body.querySelector('[data-lib-rename-save="lib-1"]').click();
+        assert.match(studioToasts.at(-1).m, /already exists/i);
+
+        renInp = libModal.body.querySelector('[data-lib-rename-input="lib-1"]');
+        renInp.value = ' \x07Captains\n\t  Voice  ' + 'Z'.repeat(80);
+        await renInp.emit('input');
+        await renInp.emit('keydown', { key: 'Enter' });
+        await new Promise(r => setTimeout(r, 20));
+        const renCall = studioCalls.find(c => c.action === 'library-rename');
+        assert.ok(renCall, 'Enter on rename input must commit sanitized rename');
+        assert.equal(renCall.name.length, 60);
+        assert.ok(renCall.name.startsWith('Captains Voice Z'));
+        assert.equal(/[\x00-\x1f\x7f]/.test(renCall.name), false);
+
+        // Delete confirm flow
+        await libModal.body.querySelector('[data-lib-del="lib-2"]').click();
+        await libModal.body.querySelector('[data-lib-del-cancel="1"]').click();
+        assert.equal(studioCalls.some(c => c.action === 'library-delete'), false);
+        await libModal.body.querySelector('[data-lib-del="lib-2"]').click();
+        await libModal.body.querySelector('[data-lib-del-confirm="lib-2"]').click();
+        await new Promise(r => setTimeout(r, 20));
+        assert.ok(studioCalls.some(c => c.action === 'library-delete' && c.libraryId === 'lib-2'));
+
+        // Apply voice
+        await libModal.body.querySelector('[data-lib-apply="lib-1"]').click();
+        await new Promise(r => setTimeout(r, 15));
+        assert.ok(studioCalls.some(c => c.action === 'library-load' && c.libraryId === 'lib-1'));
+        assert.equal(appliedCount, 1);
+        assert.equal(libModal.isClosed(), true);
+
+        // Try mode My Voices hides rename/delete and shows empty state when items=[]
+        libItems = [];
+        openMyVoicesModal({
+            openModal: openModalHarness,
+            audio: fakeAudio,
+            voiceCall: voiceCallMock,
+            toast: (m, k) => studioToasts.push({ m, k }),
+            isTry: true,
+        });
+        await new Promise(r => setTimeout(r, 20));
+        const tryLibModal = openedModals.at(-1);
+        assert.match(tryLibModal.body.innerHTML, /Read-only in a Try/);
+        assert.match(tryLibModal.body.innerHTML, /No saved voices yet/);
+        tryLibModal.close();
+    });
 });
 
     // Verify Guided + Tweak test ends cleanly (External Importers add-on UI tested in tests/importers_addon_test.mjs)

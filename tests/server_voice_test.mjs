@@ -3256,3 +3256,760 @@ test('speaker attribution: possessive action-beat lead-in, anaphoric role-epithe
         assert.equal(onGenCount, 1, 'Non-voice story completions must still fire onGeneration');
     }
 });
+
+// V8: listen-player pre-delete pin (flipped in Wave 1B)
+test('V8: listen-player pre-delete pin (legacy preset, playerMode off, user default, and story override)', async (t) => {
+    const { savePlayerDefault, deletePlayerDefault, saveLibraryEntry } = await import('../server/relay/voice/library.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-listen-player-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+    fs.writeFileSync(path.join(worldsDir, 'Chat Book LP.json'), JSON.stringify({ entries: {} }));
+    fs.writeFileSync(path.join(chatsDir, 'ListenPlayer.jsonl'), [
+        { chat_metadata: { integrity: 'int-lp-1', book: 'Chat Book LP', depart: { title: 'Listen Player' } } },
+        { is_user: false, mes: 'The quay is quiet.' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const req = (body) => ({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'ListenPlayer', tryId: '', integrity: 'int-lp-1', ...body },
+    });
+
+    const legacyWav = makePcmWav({ frames: 12000, fillByte: 0x11 });
+    const defWav = makePcmWav({ frames: 12000, fillByte: 0x22 });
+    const directWav = makePcmWav({ frames: 12000, fillByte: 0x33 });
+    const storyWav = makePcmWav({ frames: 12000, fillByte: 0x44 });
+    const legacyPlayer = {
+        id: 'Hero',
+        forPlayer: true,
+        seed: 77,
+        transcript: 'Legacy player.',
+        read: () => Buffer.from(legacyWav),
+    };
+
+    const mlxRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-lp',
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async () => Buffer.from(storyWav),
+            pause() {},
+            close() {},
+        },
+        catalog: () => [legacyPlayer],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => mlxRelay.close());
+
+    // 1. Legacy forPlayer catalog fallback
+    const resLegacy = await mlxRelay.dispatch(req({ action: 'listen-player' }));
+    assert.equal(Buffer.from(resLegacy.wav, 'base64').equals(legacyWav), true);
+
+    // 2. playerMode === 'off' rejects with voice_missing
+    await mlxRelay.dispatch(req({ action: 'settings', playerMode: 'off' }));
+    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
+    await mlxRelay.dispatch(req({ action: 'settings', playerMode: 'inherit' }));
+
+    // 3. User player default with WAV audio
+    const baseRecipe = newRecipe(voiceFields({ accent: 'neutral' }));
+    savePlayerDefault(dirs.root, { recipe: baseRecipe, transcript: 'Default sample.', audio: Buffer.from(defWav) });
+    const resDefWav = await mlxRelay.dispatch(req({ action: 'listen-player' }));
+    assert.equal(Buffer.from(resDefWav.wav, 'base64').equals(defWav), true);
+
+    // 4. User player default with audio: null -> directTts synthesizes, MLX throws voice_missing
+    const oaiRecipe = newRecipe({ ...voiceFields({ accent: 'neutral' }), source: 'openai', ttsVoice: 'nova', speed: 1.05 });
+    savePlayerDefault(dirs.root, { recipe: oaiRecipe, transcript: 'Direct default.', audio: null });
+    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
+
+    const directCalls = [];
+    const directRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-lp',
+        worker: {
+            directTts: true,
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => { directCalls.push(job); return Buffer.from(directWav); },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [legacyPlayer],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => directRelay.close());
+
+    const resDefDirect = await directRelay.dispatch(req({ action: 'listen-player' }));
+    assert.equal(Buffer.from(resDefDirect.wav, 'base64').equals(directWav), true);
+    assert.equal(directCalls.at(-1)?.voiceHint?.ttsVoice, 'nova');
+    deletePlayerDefault(dirs.root);
+
+    // 5. Story-level @player override with WAV audio
+    const prevStory = await mlxRelay.dispatch(req({
+        action: 'preview',
+        target: { kind: 'player', scope: 'story' },
+        directions: 'Warm tenor',
+    }));
+    await mlxRelay.dispatch(req({
+        action: 'attach',
+        target: { kind: 'player', scope: 'story' },
+        ticket: prevStory.ticket,
+    }));
+    const resStoryWav = await mlxRelay.dispatch(req({ action: 'listen-player' }));
+    assert.equal(Buffer.from(resStoryWav.wav, 'base64').equals(storyWav), true);
+
+    // 6. Story-level @player override with audio: null (via library-load of OpenAI-TTS entry)
+    const libEntry = saveLibraryEntry(dirs.root, {
+        name: 'OAI Player',
+        recipe: newRecipe({ ...voiceFields({ accent: 'neutral' }), source: 'openai', ttsVoice: 'onyx', speed: 0.95 }),
+        transcript: 'Direct story player.',
+        audio: null,
+    });
+    await mlxRelay.dispatch(req({
+        action: 'library-load',
+        libraryId: libEntry.id,
+        target: { kind: 'player', scope: 'story' },
+    }));
+    await assert.rejects(() => mlxRelay.dispatch(req({ action: 'listen-player' })), { code: 'voice_missing' });
+
+    const directStoryRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-lp',
+        worker: {
+            directTts: true,
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => { directCalls.push(job); return Buffer.from(directWav); },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [legacyPlayer],
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => directStoryRelay.close());
+    const resStoryDirect = await directStoryRelay.dispatch(req({ action: 'listen-player' }));
+    assert.equal(Buffer.from(resStoryDirect.wav, 'base64').equals(directWav), true);
+    assert.equal(directCalls.at(-1)?.voiceHint?.ttsVoice, 'onyx');
+});
+
+test('Voice Studio action listen across narrator, player, card, temp, standalone default, and resolveOpaqueSourceWav blend sources', async (t) => {
+    const { savePlayerDefault, deletePlayerDefault } = await import('../server/relay/voice/library.mjs');
+    const { silentRefWav } = await import('../server/relay/voice/presets.mjs');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-studio-listen-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const chatsDir = path.join(tmp, 'chats', 'Narrator');
+    const worldsDir = path.join(tmp, 'worlds');
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.mkdirSync(worldsDir, { recursive: true });
+
+    const elenaBook = {
+        entries: {
+            0: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'], content: 'Harbour navigator.' },
+            1: { uid: 1, comment: 'Bram', depart_type: 'character', key: ['Bram'], content: 'Lantern keeper.' },
+        },
+    };
+    fs.writeFileSync(path.join(worldsDir, 'StudioBook.json'), JSON.stringify(elenaBook));
+
+    const presetRules = normalizeWorldRules({
+        enabled: true,
+        name: 'Preset World',
+        narrator: { enabled: true, preset: 'NarrPreset' },
+        voicePresets: { allowDefaultPresets: true },
+    });
+    const customNarrRules = normalizeWorldRules({
+        enabled: true,
+        name: 'Custom Narrator World',
+        narrator: { enabled: true, pitch: 'low', seed: 4242 },
+    });
+
+    const storyAMes = 'Lantern light flickers. "Stand back," Mara called.';
+    fs.writeFileSync(path.join(chatsDir, 'StudioA.jsonl'), [
+        { chat_metadata: { integrity: 'int-st-a', book: 'StudioBook', depart: { title: 'StudioA', worldRules: presetRules } } },
+        { is_user: false, mes: storyAMes },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const storyBMes = 'Rain drums on the dock.';
+    fs.writeFileSync(path.join(chatsDir, 'StudioB.jsonl'), [
+        { chat_metadata: { integrity: 'int-st-b', book: 'StudioBook', depart: { title: 'StudioB', worldRules: customNarrRules } } },
+        { is_user: false, mes: storyBMes },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: worldsDir };
+    const reqA = (body) => ({ user: { directories: dirs }, body: { avatar: 'Narrator.png', file: 'StudioA', tryId: '', integrity: 'int-st-a', ...body } });
+    const reqB = (body) => ({ user: { directories: dirs }, body: { avatar: 'Narrator.png', file: 'StudioB', tryId: '', integrity: 'int-st-b', ...body } });
+    const reqStandalone = (body) => ({ user: { directories: dirs }, body });
+
+    const elenaAuditionWav = makePcmWav({ frames: 12000, fillByte: 0x12 });
+    const narrPresetWav = makePcmWav({ frames: 12000, fillByte: 0x13 });
+    const legacyPlayerWav = makePcmWav({ frames: 12000, fillByte: 0x14 });
+    const defPlayerWav = makePcmWav({ frames: 12000, fillByte: 0x15 });
+    const mlxWav = makePcmWav({ frames: 12000, fillByte: 0x24 });
+    const whisperWav = makePcmWav({ frames: 12000, fillByte: 0x25 });
+    const directWav = makePcmWav({ frames: 12000, fillByte: 0x36 });
+    const silentWav = silentRefWav();
+
+    const catalogPresets = [
+        {
+            id: 'ElenaPreset',
+            defaultFor: 'Elena',
+            forPlayer: false,
+            seed: 101,
+            transcript: 'Elena base.',
+            read: () => Buffer.from(mlxWav),
+            readAudition: () => Buffer.from(elenaAuditionWav),
+        },
+        {
+            id: 'NarrPreset',
+            defaultFor: '',
+            forPlayer: false,
+            seed: 202,
+            transcript: 'Narrator preset.',
+            read: () => Buffer.from(narrPresetWav),
+        },
+        {
+            id: 'LegacyPlayer',
+            defaultFor: '',
+            forPlayer: true,
+            seed: 303,
+            transcript: 'Legacy player.',
+            read: () => Buffer.from(legacyPlayerWav),
+        },
+    ];
+
+    let nextMlxWav = mlxWav;
+    const mlxJobs = [];
+    let includeLegacyPlayer = true;
+    const mlxRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-studio',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => {
+                mlxJobs.push({
+                    text: job.text,
+                    hasAnchor: Buffer.isBuffer(job.design_anchor),
+                    anchorByte: Buffer.isBuffer(job.design_anchor) ? job.design_anchor[44] : null,
+                });
+                return Buffer.from(nextMlxWav);
+            },
+            pause() {},
+            close() {},
+        },
+        catalog: () => (includeLegacyPlayer ? catalogPresets : catalogPresets.filter(p => !p.forPlayer)),
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => mlxRelay.close());
+
+    const directJobs = [];
+    const directRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-studio',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            directTts: true,
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => { directJobs.push(job); return Buffer.from(directWav); },
+            pause() {},
+            close() {},
+        },
+        catalog: () => catalogPresets,
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => directRelay.close());
+
+    // 1. Standalone default player info + listen (ticket, WAV default, directTts audio:null, MLX audio:null error)
+    const standInfo = await mlxRelay.dispatch(reqStandalone({ action: 'info', target: { kind: 'player', scope: 'default' } }));
+    assert.equal(standInfo.attached, false);
+    const standPrev = await mlxRelay.dispatch(reqStandalone({
+        action: 'preview',
+        target: { kind: 'player', scope: 'default' },
+        directions: 'Warm baritone',
+    }));
+    const standListenTicket = await mlxRelay.dispatch(reqStandalone({
+        action: 'listen',
+        target: { kind: 'player', scope: 'default' },
+        ticket: standPrev.ticket,
+    }));
+    assert.equal(Buffer.from(standListenTicket.wav, 'base64').equals(mlxWav), true);
+
+    const defRecipe = newRecipe(voiceFields({ accent: 'neutral' }));
+    savePlayerDefault(dirs.root, { recipe: defRecipe, transcript: 'My default.', audio: Buffer.from(defPlayerWav) });
+    const standListenDef = await mlxRelay.dispatch(reqStandalone({ action: 'listen', target: { kind: 'player', scope: 'default' } }));
+    assert.equal(Buffer.from(standListenDef.wav, 'base64').equals(defPlayerWav), true);
+
+    const oaiDefRecipe = newRecipe({ ...voiceFields({ accent: 'neutral' }), source: 'openai', ttsVoice: 'echo', speed: 1.0 });
+    savePlayerDefault(dirs.root, { recipe: oaiDefRecipe, transcript: 'Direct default.', audio: null });
+    const standListenDirect = await directRelay.dispatch(reqStandalone({ action: 'listen', target: { kind: 'player', scope: 'default' } }));
+    assert.equal(Buffer.from(standListenDirect.wav, 'base64').equals(directWav), true);
+    await assert.rejects(
+        () => mlxRelay.dispatch(reqStandalone({ action: 'listen', target: { kind: 'player', scope: 'default' } })),
+        { code: 'voice_missing' },
+    );
+    deletePlayerDefault(dirs.root);
+
+    // 2. Card mode: default preset audition, attached card WAV, delivery take slot, and silent-placeholder re-render (MLX & directTts)
+    const elenaInfo = await mlxRelay.dispatch(reqA({ action: 'info', card: { book: 'StudioBook', uid: 0, name: 'Elena' } }));
+    const elenaCard = elenaInfo.target;
+    const cardPresetListen = await mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'card', scope: 'story', card: elenaCard }, card: elenaCard }));
+    assert.equal(Buffer.from(cardPresetListen.wav, 'base64').equals(elenaAuditionWav), true, 'unattached card with default preset must return readAudition');
+
+    nextMlxWav = silentWav;
+    const bramInfo = await mlxRelay.dispatch(reqA({ action: 'info', card: { book: 'StudioBook', uid: 1, name: 'Bram' } }));
+    const bramCard = bramInfo.target;
+    const bramSilentPrev = await mlxRelay.dispatch(reqA({ action: 'preview', target: { kind: 'card', scope: 'story', card: bramCard }, card: bramCard, directions: 'Gruff baritone' }));
+    await mlxRelay.dispatch(reqA({ action: 'attach', target: { kind: 'card', scope: 'story', card: bramCard }, card: bramCard, ticket: bramSilentPrev.ticket }));
+    nextMlxWav = mlxWav;
+    const bramReRender = await mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'card', scope: 'story', card: bramCard }, card: bramCard }));
+    assert.equal(Buffer.from(bramReRender.wav, 'base64').equals(mlxWav), true, 'silent placeholder on MLX card must re-render via ctx.render');
+
+    const bramDirectListen = await directRelay.dispatch(reqA({ action: 'listen', target: { kind: 'card', scope: 'story', card: bramCard }, card: bramCard }));
+    assert.equal(Buffer.from(bramDirectListen.wav, 'base64').equals(directWav), true, 'silent placeholder on directTts card must re-render via renderDirectTts');
+
+    nextMlxWav = whisperWav;
+    const bramWhisperPrev = await mlxRelay.dispatch(reqA({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card: bramCard, slot: 'whisper' },
+        card: bramCard,
+        directions: 'Soft whisper',
+    }));
+    await mlxRelay.dispatch(reqA({
+        action: 'attach',
+        target: { kind: 'card', scope: 'story', card: bramCard, slot: 'whisper' },
+        card: bramCard,
+        ticket: bramWhisperPrev.ticket,
+    }));
+    nextMlxWav = mlxWav;
+    const bramSlotListen = await mlxRelay.dispatch(reqA({
+        action: 'listen',
+        target: { kind: 'card', scope: 'story', card: bramCard, slot: 'whisper' },
+        card: bramCard,
+    }));
+    assert.equal(Buffer.from(bramSlotListen.wav, 'base64').equals(whisperWav), true);
+    assert.equal(bramSlotListen.slot, 'whisper');
+
+    // Fresh relay reloads persisted card voice + whisper delivery take from .attached on disk
+    const reloadRelay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-studio',
+        tts: { storybookDir: path.join(tmp, 'no-storybook') },
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async () => Buffer.from(mlxWav),
+            pause() {},
+            close() {},
+        },
+        catalog: () => catalogPresets,
+        infer: async () => null,
+        cast: async () => null,
+    });
+    t.after(() => reloadRelay.close());
+    const reloadedSlotListen = await reloadRelay.dispatch(reqA({
+        action: 'listen',
+        target: { kind: 'card', scope: 'story', card: bramCard, slot: 'whisper' },
+        card: bramCard,
+    }));
+    assert.equal(Buffer.from(reloadedSlotListen.wav, 'base64').equals(whisperWav), true, 'reloaded relay must serve persisted delivery take');
+
+    // action: 'cancel' through voice relay for ticket, tickets[], and batchId (story player + standalone default)
+    const pCancel1 = await mlxRelay.dispatch(reqA({ action: 'preview', target: { kind: 'player', scope: 'story' }, directions: 'One', batchId: 'bcan1', keepSiblings: true }));
+    const pCancel2 = await mlxRelay.dispatch(reqA({ action: 'preview', target: { kind: 'player', scope: 'story' }, directions: 'Two', batchId: 'bcan2', keepSiblings: true }));
+    const pCancel3 = await mlxRelay.dispatch(reqA({ action: 'preview', target: { kind: 'player', scope: 'story' }, directions: 'Three', batchId: 'bcan3', keepSiblings: true }));
+    await mlxRelay.dispatch(reqA({ action: 'cancel', target: { kind: 'player', scope: 'story' }, ticket: pCancel1.ticket }));
+    await mlxRelay.dispatch(reqA({ action: 'cancel', target: { kind: 'player', scope: 'story' }, tickets: [pCancel2.ticket] }));
+    await mlxRelay.dispatch(reqA({ action: 'cancel', target: { kind: 'player', scope: 'story' }, batchId: 'bcan3' }));
+    for (const gone of [pCancel1.ticket, pCancel2.ticket, pCancel3.ticket]) {
+        await assert.rejects(() => mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'player', scope: 'story' }, ticket: gone })), /Voice expired/);
+    }
+    const sCancel1 = await mlxRelay.dispatch(reqStandalone({ action: 'preview', target: { kind: 'player', scope: 'default' }, directions: 'S1', batchId: 'sbcan1' }));
+    const sCancel2 = await mlxRelay.dispatch(reqStandalone({ action: 'preview', target: { kind: 'player', scope: 'default' }, directions: 'S2', batchId: 'sbcan2' }));
+    const sCancel3 = await mlxRelay.dispatch(reqStandalone({ action: 'preview', target: { kind: 'player', scope: 'default' }, directions: 'S3', batchId: 'sbcan3' }));
+    await mlxRelay.dispatch(reqStandalone({ action: 'cancel', target: { kind: 'player', scope: 'default' }, ticket: sCancel1.ticket }));
+    await mlxRelay.dispatch(reqStandalone({ action: 'cancel', target: { kind: 'player', scope: 'default' }, tickets: [sCancel2.ticket] }));
+    await mlxRelay.dispatch(reqStandalone({ action: 'cancel', target: { kind: 'player', scope: 'default' }, batchId: 'sbcan3' }));
+    for (const gone of [sCancel1.ticket, sCancel2.ticket, sCancel3.ticket]) {
+        await assert.rejects(() => mlxRelay.dispatch(reqStandalone({ action: 'listen', target: { kind: 'player', scope: 'default' }, ticket: gone })));
+    }
+
+    // 3. Narrator mode: unattached MLX, unattached directTts, and attached custom narrator
+    const narrMlxListen = await mlxRelay.dispatch(reqB({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(Buffer.from(narrMlxListen.wav, 'base64').equals(mlxWav), true);
+    const narrDirectListen = await directRelay.dispatch(reqB({ action: 'listen', target: { kind: 'narrator', scope: 'story' } }));
+    assert.equal(Buffer.from(narrDirectListen.wav, 'base64').equals(directWav), true);
+
+    // 4. Player mode (story scope): saved user default WAV, directTts user default audio:null, legacy preset, and missing error
+    savePlayerDefault(dirs.root, { recipe: defRecipe, transcript: 'Default player.', audio: Buffer.from(defPlayerWav) });
+    const playerDefListen = await mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'player', scope: 'story' } }));
+    assert.equal(Buffer.from(playerDefListen.wav, 'base64').equals(defPlayerWav), true);
+
+    savePlayerDefault(dirs.root, { recipe: oaiDefRecipe, transcript: 'Direct player.', audio: null });
+    const playerDirectListen = await directRelay.dispatch(reqA({ action: 'listen', target: { kind: 'player', scope: 'story' } }));
+    assert.equal(Buffer.from(playerDirectListen.wav, 'base64').equals(directWav), true);
+    deletePlayerDefault(dirs.root);
+
+    const playerLegacyListen = await mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'player', scope: 'story' } }));
+    assert.equal(Buffer.from(playerLegacyListen.wav, 'base64').equals(legacyPlayerWav), true);
+
+    includeLegacyPlayer = false;
+    await assert.rejects(
+        () => mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'player', scope: 'story' } })),
+        /No Player Voice configured/,
+    );
+    includeLegacyPlayer = true;
+
+    // 5. Temp mode: speak un-carded Mara, then action: 'listen' with target.kind === 'temp'
+    const plannedA = await mlxRelay.dispatch(reqA({ action: 'plan', mode: 'full', index: 0, expected: storyAMes }));
+    const maraIdx = plannedA.parts.findIndex(p => p.label === 'Mara');
+    assert.ok(maraIdx >= 0, 'Mara must appear in planned parts');
+    const maraId = plannedA.parts[maraIdx].speakerId;
+    await mlxRelay.dispatch(reqA({ action: 'speak', token: plannedA.token, part: maraIdx }));
+    const tempListen = await mlxRelay.dispatch(reqA({ action: 'listen', target: { kind: 'temp', id: maraId } }));
+    assert.equal(Buffer.from(tempListen.wav, 'base64').equals(mlxWav), true, 'temp target listen must return Mara resident WAV');
+
+    // 6. resolveOpaqueSourceWav coverage (studio.mjs:199-207, 216-220, 231-235):
+    //    (a) narrator with World Pack preset ('NarrPreset'), (b) narrator from narratorCache,
+    //    (c) legacy player preset, (d) temp speaker, (e) explicit preset id
+    const jobsBeforeBlend = mlxJobs.length;
+    await mlxRelay.dispatch(reqA({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card: elenaCard },
+        card: elenaCard,
+        directions: 'Warm voice',
+        blendFrom: { kind: 'narrator' },
+    }));
+    assert.equal(mlxJobs[jobsBeforeBlend].hasAnchor, true);
+    assert.equal(mlxJobs[jobsBeforeBlend].anchorByte, 0x13, 'narrator preset blend must resolve NarrPreset WAV');
+
+    // Populate ctx.narratorCache on StudioB via plan + speak on narrator part, then blend from narrator
+    const plannedB = await mlxRelay.dispatch(reqB({ action: 'plan', mode: 'full', index: 0, expected: storyBMes }));
+    await mlxRelay.dispatch(reqB({ action: 'speak', token: plannedB.token, part: 0 }));
+    const jobsBeforeCacheBlend = mlxJobs.length;
+    await mlxRelay.dispatch(reqB({
+        action: 'preview',
+        target: { kind: 'card', scope: 'story', card: elenaCard },
+        card: elenaCard,
+        directions: 'Warm cached blend',
+        blendFrom: { kind: 'narrator' },
+    }));
+    assert.equal(mlxJobs.length - jobsBeforeCacheBlend, 1, 'cached narrator must blend without re-synthesizing narrator');
+    assert.equal(mlxJobs[jobsBeforeCacheBlend].anchorByte, 0x24);
+
+    // Blend from legacy player preset, temp speaker, and explicit preset id
+    for (const [blendFrom, expectedByte] of [
+        [{ kind: 'player' }, 0x14],
+        [{ kind: 'temp', id: maraId }, 0x24],
+        [{ kind: 'preset', id: 'NarrPreset' }, 0x13],
+    ]) {
+        const idx = mlxJobs.length;
+        await mlxRelay.dispatch(reqA({
+            action: 'preview',
+            target: { kind: 'card', scope: 'story', card: elenaCard },
+            card: elenaCard,
+            directions: 'Blend check',
+            blendFrom,
+        }));
+        assert.equal(mlxJobs[idx].anchorByte, expectedByte, `blendFrom ${blendFrom.kind} must supply expected anchor WAV`);
+    }
+});
+
+test('Voice backend gates: StagedPool/cancelPreview discard + cross-user guard, withBreath WAV sizes, worker readBoundedBuffer overflow, and describeVoiceOption', async (t) => {
+    const { StagedPool, StoryVoices } = await import('../server/relay/voice/session.mjs');
+    const { withBreath, validateWav } = await import('../server/relay/voice/presets.mjs');
+    const { createSpeechWorker } = await import('../server/relay/voice/worker.mjs');
+    const { describeVoiceOption } = await import('../shared/lib/voice-traits.js');
+
+    // 1. StagedPool + StoryVoices.cancelPreview discard by ticket, tickets, batchId, and cross-user guard (session.mjs:730-740)
+    {
+        const pool = new StagedPool();
+        const mkBuf = (byte) => makePcmWav({ frames: 2400, fillByte: byte });
+        const svAlice = new StoryVoices({
+            stage: pool,
+            scope: { user: 'alice', ctxKey: 'story-shared', tryId: '' },
+            render: async () => mkBuf(0x11),
+        });
+        const svBob = new StoryVoices({
+            stage: pool,
+            scope: { user: 'bob', ctxKey: 'story-shared', tryId: '' },
+            render: async () => mkBuf(0x22),
+        });
+        t.after(() => { svAlice.close(); svBob.close(); pool.close(); });
+
+        const bufA1 = mkBuf(0x11);
+        const bufA2 = mkBuf(0x12);
+        const bufA3 = mkBuf(0x13);
+        const bufA4 = mkBuf(0x14);
+        const bufA5 = mkBuf(0x15);
+        const bufB1 = mkBuf(0x21);
+        const bufB2 = mkBuf(0x22);
+
+        const a1 = pool.put({ user: 'alice', ctxKey: 'story-shared', batchId: 'batch-1', audio: bufA1 });
+        const a2 = pool.put({ user: 'alice', ctxKey: 'story-shared', batchId: 'batch-1', audio: bufA2 });
+        const a3 = pool.put({ user: 'alice', ctxKey: 'story-shared', batchId: 'batch-2', audio: bufA3 });
+        const a4 = pool.put({ user: 'alice', ctxKey: 'story-shared', batchId: 'batch-3', audio: bufA4 });
+        const a5 = pool.put({ user: 'alice', ctxKey: 'story-shared', batchId: 'batch-3', audio: bufA5 });
+        const b1 = pool.put({ user: 'bob', ctxKey: 'story-shared', batchId: 'batch-1', audio: bufB1 });
+        const b2 = pool.put({ user: 'bob', ctxKey: 'story-shared', batchId: 'batch-3', audio: bufB2 });
+
+        // Cross-user guard: Alice cannot discard Bob's single ticket or tickets list
+        svAlice.cancelPreview(b1.ticket);
+        assert.ok(pool.get(b1.ticket, { user: 'bob' }), 'cross-user single ticket cancel must not discard Bob entry');
+        svAlice.cancelPreview('', { tickets: [b1.ticket, b2.ticket] });
+        assert.ok(pool.get(b1.ticket, { user: 'bob' }) && pool.get(b2.ticket, { user: 'bob' }), 'cross-user tickets[] cancel must not discard Bob entries');
+
+        // Discard by batchId zeroes Alice's batch-1 entries only, preserving Bob's batch-1 entry
+        svAlice.cancelPreview('', { batchId: 'batch-1' });
+        assert.equal(pool.get(a1.ticket, { user: 'alice' }), null);
+        assert.equal(pool.get(a2.ticket, { user: 'alice' }), null);
+        assert.equal(bufA1.every(b => b === 0), true, 'batchId discard must zero-fill evicted audio');
+        assert.equal(bufA2.every(b => b === 0), true);
+        assert.ok(pool.get(b1.ticket, { user: 'bob' }), 'batchId discard must not cross user boundary');
+        assert.equal(bufB1[44], 0x21);
+
+        // Discard by single ticket
+        svAlice.cancelPreview(a3.ticket);
+        assert.equal(pool.get(a3.ticket, { user: 'alice' }), null);
+        assert.equal(bufA3.every(b => b === 0), true, 'single ticket discard must zero-fill audio');
+
+        // Discard by tickets array (mixed with Bob's ticket to re-verify cross-user guard)
+        svAlice.cancelPreview('', { tickets: [a4.ticket, a5.ticket, b2.ticket] });
+        assert.equal(pool.get(a4.ticket, { user: 'alice' }), null);
+        assert.equal(pool.get(a5.ticket, { user: 'alice' }), null);
+        assert.equal(bufA4.every(b => b === 0), true, 'tickets[] discard must zero-fill audio');
+        assert.equal(bufA5.every(b => b === 0), true);
+        assert.ok(pool.get(b2.ticket, { user: 'bob' }), 'tickets[] discard must ignore other users tickets');
+        assert.equal(bufB2[44], 0x22);
+
+        // Bounded StagedPool eviction (per-context, standalone-per-user, per-user, global, and TTL reap)
+        const bounded = new StagedPool({
+            maxPerContext: 1,
+            maxStandalonePerUser: 1,
+            maxPerUser: 2,
+            maxGlobal: 2,
+            idleTtlMs: 1000,
+        });
+        t.after(() => bounded.close());
+        const evCtx1 = mkBuf(0x31);
+        const evCtx2 = mkBuf(0x32);
+        const evStand1 = mkBuf(0x33);
+        const evStand2 = mkBuf(0x34);
+        const evUser3 = mkBuf(0x35);
+        const evGlob = mkBuf(0x36);
+        bounded.put({ user: 'alice', ctxKey: 'c1', audio: evCtx1 });
+        bounded.put({ user: 'alice', ctxKey: 'c1', audio: evCtx2 });
+        assert.equal(evCtx1.every(b => b === 0), true, 'maxPerContext must evict and zero oldest context entry');
+        bounded.put({ user: 'alice', ctxKey: '', audio: evStand1 });
+        bounded.put({ user: 'alice', ctxKey: '', audio: evStand2 });
+        assert.equal(evStand1.every(b => b === 0), true, 'maxStandalonePerUser must evict and zero oldest standalone entry');
+        bounded.put({ user: 'alice', ctxKey: 'c2', audio: evUser3 });
+        assert.equal(evCtx2.every(b => b === 0), true, 'maxPerUser must evict and zero oldest user entry');
+        bounded.put({ user: 'bob', ctxKey: 'c3', audio: evGlob });
+        assert.equal(evStand2.every(b => b === 0), true, 'maxGlobal must evict and zero oldest global entry');
+        assert.equal(bounded.size(), 2);
+        bounded.reap(Date.now() + 2000);
+        assert.equal(bounded.size(), 0, 'TTL reap must evict expired entries');
+        assert.equal(evUser3.every(b => b === 0) && evGlob.every(b => b === 0), true);
+    }
+
+    // 2. withBreath WAV header, RIFF/data sizes, zero-fill hygiene, and error fallback (presets.mjs:194-206)
+    {
+        const plainWav = makePcmWav({ frames: 12000, fillByte: 0x22 });
+        assert.equal(withBreath(plainWav, null), plainWav, 'withBreath without readBreath returns wav unchanged');
+
+        const breathWav = makePcmWav({ frames: 4800, fillByte: 0x11 });
+        const joined = withBreath(plainWav, { readBreath: () => breathWav });
+        assert.doesNotThrow(() => validateWav(joined, 4 * 1024 * 1024));
+        assert.equal(joined.length, 44 + 4800 * 2 + 12000 * 2);
+        assert.equal(joined.toString('ascii', 0, 4), 'RIFF');
+        assert.equal(joined.toString('ascii', 8, 16), 'WAVEfmt ');
+        assert.equal(joined.toString('ascii', 36, 40), 'data');
+        assert.equal(joined.readUInt32LE(4), joined.length - 8, 'RIFF chunk size must equal joined.length - 8');
+        assert.equal(joined.readUInt32LE(40), joined.length - 44, 'data chunk size must equal joined.length - 44');
+        assert.equal(joined[44], 0x11);
+        assert.equal(joined[44 + 9600 - 1], 0x11);
+        assert.equal(joined[44 + 9600], 0x22);
+        assert.equal(joined[joined.length - 1], 0x22);
+        assert.equal(plainWav.every(b => b === 0), true, 'withBreath must zero-fill consumed input wav');
+        assert.equal(breathWav.every(b => b === 0), true, 'withBreath must zero-fill breath buffer in finally');
+
+        // Error fallback: oversized breath (> 48044) returns original wav intact; invalid wav still zeroes breath
+        const intactWav = makePcmWav({ frames: 6000, fillByte: 0x44 });
+        const tooLongBreath = makePcmWav({ frames: 30000, fillByte: 0x55 });
+        const fallback1 = withBreath(intactWav, { readBreath: () => tooLongBreath });
+        assert.equal(fallback1, intactWav);
+        assert.equal(intactWav[44], 0x44, 'failed withBreath must not zero original wav');
+
+        const badWav = Buffer.from('not-a-wav');
+        const validBreath2 = makePcmWav({ frames: 4800, fillByte: 0x66 });
+        const fallback2 = withBreath(badWav, { readBreath: () => validBreath2 });
+        assert.equal(fallback2, badWav);
+        assert.equal(validBreath2.every(b => b === 0), true, 'valid breath must still be zeroed when wav validation fails');
+    }
+
+    // 3. worker.mjs readBoundedBuffer overflow & fallback paths (worker.mjs:206-239, E1)
+    {
+        let mode = 'cl-overflow';
+        let bodyCancelCalls = 0;
+        let readerCancelCalls = 0;
+        let readerReleaseCalls = 0;
+        let lastStreamChunk = null;
+        let lastAb = null;
+
+        const fetchImpl = async (url) => {
+            if (String(url).endsWith('/v1/audio/voices')) {
+                if (mode === 'ab-voices-ok') {
+                    const ab = Buffer.from(JSON.stringify({ voices: ['af_heart'] }), 'utf8');
+                    return { ok: true, headers: new Headers(), body: null, arrayBuffer: async () => ab };
+                }
+                if (mode === 'ab-voices-overflow') {
+                    lastAb = new Uint8Array(256 * 1024 + 32).fill(0x41).buffer;
+                    return { ok: true, headers: new Headers(), body: null, arrayBuffer: async () => lastAb };
+                }
+                return { ok: true, headers: new Headers(), body: null, arrayBuffer: async () => Buffer.from('{"voices":[]}') };
+            }
+            if (mode === 'cl-overflow') {
+                return {
+                    ok: true,
+                    headers: new Headers({ 'content-length': String(16 * 1024 * 1024 + 1) }),
+                    body: { cancel: async () => { bodyCancelCalls++; } },
+                };
+            }
+            if (mode === 'stream-overflow') {
+                let reads = 0;
+                const chunk1 = new Uint8Array(9 * 1024 * 1024).fill(0x55);
+                lastStreamChunk = chunk1;
+                return {
+                    ok: true,
+                    headers: new Headers(),
+                    body: {
+                        getReader() {
+                            return {
+                                async read() {
+                                    reads++;
+                                    if (reads === 1) return { done: false, value: chunk1 };
+                                    if (reads === 2) return { done: false, value: new Uint8Array(8 * 1024 * 1024).fill(0x66) };
+                                    return { done: true, value: undefined };
+                                },
+                                async cancel() { readerCancelCalls++; },
+                                releaseLock() { readerReleaseCalls++; },
+                            };
+                        },
+                    },
+                };
+            }
+            if (mode === 'stream-error') {
+                let reads = 0;
+                const chunk1 = new Uint8Array(1024).fill(0x77);
+                lastStreamChunk = chunk1;
+                return {
+                    ok: true,
+                    headers: new Headers(),
+                    body: {
+                        getReader() {
+                            return {
+                                async read() {
+                                    reads++;
+                                    if (reads === 1) return { done: false, value: chunk1 };
+                                    throw new Error('simulated stream reset');
+                                },
+                                async cancel() { readerCancelCalls++; },
+                                releaseLock() { readerReleaseCalls++; },
+                            };
+                        },
+                    },
+                };
+            }
+            throw new Error(`Unexpected mode: ${mode}`);
+        };
+
+        const oaiWorker = createSpeechWorker(() => false, {
+            backend: 'openai-tts',
+            endpoint: 'http://127.0.0.1:8880',
+            model: 'kokoro',
+            fetchImpl,
+        });
+        t.after(() => oaiWorker.close());
+
+        // 3a. Content-Length pre-reject cancels body and throws worker_audio
+        mode = 'cl-overflow';
+        await assert.rejects(() => oaiWorker.render({ text: 'Hello.' }), { code: 'worker_audio' });
+        assert.equal(bodyCancelCalls, 1);
+
+        // 3b. Chunked stream overflow (> 16 MiB) cancels reader, releases lock, zeroes buffered chunks
+        mode = 'stream-overflow';
+        readerCancelCalls = 0;
+        readerReleaseCalls = 0;
+        await assert.rejects(() => oaiWorker.render({ text: 'Hello.' }), { code: 'worker_audio' });
+        assert.ok(readerCancelCalls >= 1, 'streaming overflow must cancel reader');
+        assert.equal(readerReleaseCalls, 1, 'streaming overflow must release reader lock');
+        assert.equal(lastStreamChunk[0], 0, 'buffered chunk must be zero-filled on overflow');
+
+        // 3c. Mid-stream read error cancels reader, zeroes prior chunk, throws worker_audio
+        mode = 'stream-error';
+        readerCancelCalls = 0;
+        await assert.rejects(() => oaiWorker.render({ text: 'Hello.' }), { code: 'worker_audio' });
+        assert.ok(readerCancelCalls >= 1, 'mid-stream read error must cancel reader');
+        assert.equal(lastStreamChunk[0], 0, 'buffered chunk must be zero-filled on mid-stream error');
+
+        // 3d. Non-streaming res.arrayBuffer() fallback (valid list & > 256 KiB overflow zero-fill)
+        mode = 'ab-voices-ok';
+        assert.deepEqual(await oaiWorker.listVoices({ refresh: true }), ['af_heart']);
+        mode = 'ab-voices-overflow';
+        assert.deepEqual(await oaiWorker.listVoices({ refresh: true }), ['af_heart'], 'overflowed voice list must fall back to cached catalog');
+        assert.equal(new Uint8Array(lastAb).every(b => b === 0), true, 'arrayBuffer overflow must zero-fill oversized buffer');
+    }
+
+    // 4. describeVoiceOption unit test (shared/lib/voice-traits.js:265-278)
+    {
+        assert.deepEqual(describeVoiceOption(''), { label: 'Default voice', tone: '' });
+        assert.deepEqual(describeVoiceOption(null), { label: 'Default voice', tone: '' });
+        assert.deepEqual(describeVoiceOption('   '), { label: 'Default voice', tone: '' });
+
+        const heart = describeVoiceOption('af_heart');
+        assert.match(heart.label, /^Heart /);
+        assert.ok(heart.tone.length > 0);
+        const onyx = describeVoiceOption('onyx');
+        assert.match(onyx.label, /^Onyx /);
+
+        // Prototype keys must not match VOICE_CATALOG
+        assert.deepEqual(describeVoiceOption('toString'), { label: 'toString', tone: 'Custom server voice.' });
+
+        // Unlisted Kokoro prefix formats human-readable group + tone
+        assert.deepEqual(describeVoiceOption('jf_sakura'), {
+            label: 'Sakura \u2014 Japanese female (jf_sakura)',
+            tone: 'Japanese female voice.',
+        });
+        assert.deepEqual(describeVoiceOption('BM_arthur'), {
+            label: 'Arthur \u2014 British male (BM_arthur)',
+            tone: 'British male voice.',
+        });
+
+        // Unknown 2-letter prefix falls through to custom server voice
+        assert.deepEqual(describeVoiceOption('xx_custom'), {
+            label: 'xx_custom',
+            tone: 'Custom server voice.',
+        });
+
+        // Blended and plain custom voice IDs
+        assert.deepEqual(describeVoiceOption('af_heart+bf_emma(0.5)'), {
+            label: 'Blend: af_heart+bf_emma(0.5)',
+            tone: 'Custom blended server voice.',
+        });
+        assert.deepEqual(describeVoiceOption('studio-custom-1'), {
+            label: 'studio-custom-1',
+            tone: 'Custom server voice.',
+        });
+    }
+});

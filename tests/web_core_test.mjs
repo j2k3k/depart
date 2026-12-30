@@ -4936,3 +4936,1583 @@ test('Boot performance & Gate resilience: gzip compression on JS/JSON, Gate 96 i
         assert.match(cssSrc, /\.dep-app\[data-ready="1"\]\s+\.dep-boot-loading/);
     }
 });
+
+test('W0-E Shared client helpers: library.js base64 chunks, extras.js copyText/clipboard paths, and guide.js copy/gate/lightbox', async () => {
+    const { createLibrary } = await import('../web/js/library.js');
+    const { RECONNECT_URL } = await import('../shared/lib/account-session.js');
+
+    // 1. library.js:16-23 base64 conversion path (0B, 0x00..0xFF high bytes, >32 KiB multi-chunk)
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'Base64Story',
+            lines: [{ chat_metadata: { depart: { title: 'Base64' } } }],
+        });
+        const uploaded = [];
+        const toasts = [];
+        let fileInputFile = null;
+        const nodesById = new Map();
+        const getOrMake = (id, tag = 'div') => {
+            if (!nodesById.has(id)) {
+                const el = makeMockEl(tag);
+                el.id = id;
+                el.isConnected = true;
+                if (id === 'impCharFile') {
+                    Object.defineProperty(el, 'files', { get: () => (fileInputFile ? [fileInputFile] : []) });
+                }
+                if (id === 'impStoryChar') el.options = [];
+                nodesById.set(id, el);
+            }
+            return nodesById.get(id);
+        };
+        const bodyEl = makeMockEl('div');
+        bodyEl.querySelector = (sel) => {
+            if (sel === '#impStoryFile') return getOrMake('impStoryFile', 'input');
+            if (sel === '#impCharFile') return getOrMake('impCharFile', 'input');
+            if (sel === '#impBookFile') return getOrMake('impBookFile', 'input');
+            if (sel === '#impStoryChar') return getOrMake('impStoryChar', 'select');
+            if (sel === '#btnImpBack') return getOrMake('btnImpBack', 'button');
+            if (sel === '#btnDoImpStory') return getOrMake('btnDoImpStory', 'button');
+            if (sel === '#btnDoImpBook') return getOrMake('btnDoImpBook', 'button');
+            if (sel === '#btnDoImpChar') return getOrMake('btnDoImpChar', 'button');
+            if (sel === '#libSearchInput') return getOrMake('libSearchInput', 'input');
+            if (sel === '#libResults') return getOrMake('libResults', 'div');
+            return null;
+        };
+        const sheetEl = makeMockEl('section');
+        sheetEl.hidden = true;
+        const titleEl = makeMockEl('h2');
+        const lib = createLibrary({
+            sheetEl,
+            titleEl,
+            bodyEl,
+            store,
+            api: {
+                async listStories() { return { characters: [{ avatar: 'Narrator.png', name: 'Narrator' }], stories: [], tries: [] }; },
+                async importCharacter(payload) {
+                    uploaded.push(payload);
+                    return { name: payload.file_name };
+                },
+            },
+            toast: (m, k) => toasts.push({ m, k }),
+        });
+
+        const zeroBytes = new Uint8Array(0);
+        const allBytes = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) allBytes[i] = i;
+        const multiChunk = new Uint8Array(36000);
+        for (let i = 0; i < multiChunk.length; i++) multiChunk[i] = (i * 31 + 17) & 0xff;
+
+        const cases = [
+            { name: 'empty.png', bytes: zeroBytes, label: '0B payload' },
+            { name: 'highbytes.png', bytes: allBytes, label: '0x00..0xFF payload' },
+            { name: 'large.png', bytes: multiChunk, label: '>32 KiB multi-chunk payload' },
+        ];
+
+        await withMockGlobals({ document: { activeElement: null } }, async () => {
+            for (const c of cases) {
+                nodesById.delete('btnDoImpChar');
+                await lib.open('import');
+                fileInputFile = {
+                    name: c.name,
+                    arrayBuffer: async () => c.bytes.buffer.slice(c.bytes.byteOffset, c.bytes.byteOffset + c.bytes.byteLength),
+                };
+                getOrMake('btnDoImpChar', 'button').click();
+                await new Promise((r) => setTimeout(r, 10));
+            }
+        });
+
+        assert.equal(uploaded.length, 3, 'All three character card binary uploads must complete');
+        for (let i = 0; i < cases.length; i++) {
+            const expected = Buffer.from(cases[i].bytes).toString('base64');
+            assert.equal(uploaded[i].pngBase64, expected, `Base64 mismatch for ${cases[i].label}`);
+        }
+        assert.equal(toasts.filter((t) => t.k === 'ok').length, 3);
+    }
+
+    // 2. extras.js: clipboard copyText path (Clipboard API success, execCommand fallback, isAppLocked abort)
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'ShareStory',
+            lines: [
+                { chat_metadata: { depart: { title: 'Harbor Tale' } } },
+                { is_user: false, mes: 'The fog rolls across the pier.' },
+            ],
+        });
+        const gateCoverEl = { hidden: true };
+        const appEl = { inert: false };
+        let shareSelected = 0;
+        const shareTa = { select: () => { shareSelected++; } };
+        const execCalls = [];
+        const createdTextareas = [];
+        const doc = {
+            hidden: false,
+            body: {
+                appendChild(el) { createdTextareas.push(el); },
+                classList: { contains: () => false },
+            },
+            documentElement: { style: { getPropertyValue: () => '' } },
+            getElementById: (id) => {
+                if (id === 'gateCover') return gateCoverEl;
+                if (id === 'app') return appEl;
+                if (id === 'sharePreview') return shareTa;
+                return null;
+            },
+            createElement: (tag) => ({
+                tagName: String(tag).toUpperCase(),
+                value: '',
+                style: {},
+                setAttribute() {},
+                select() {},
+                remove() {},
+            }),
+            execCommand: (cmd) => {
+                execCalls.push(cmd);
+                return true;
+            },
+        };
+        let clipMode = 'ok';
+        const clipWrites = [];
+        const toasts = [];
+        let lastModal = null;
+
+        await withMockGlobals({
+            document: doc,
+            window: {
+                innerWidth: 1024,
+                innerHeight: 768,
+                visualViewport: null,
+                matchMedia: () => ({ matches: false }),
+            },
+            navigator: {
+                clipboard: {
+                    async writeText(text) {
+                        clipWrites.push(text);
+                        if (clipMode === 'reject') throw new Error('clipboard denied');
+                        if (clipMode === 'lock-on-ok') {
+                            gateCoverEl.hidden = false;
+                            return;
+                        }
+                        if (clipMode === 'lock-on-reject') {
+                            gateCoverEl.hidden = false;
+                            throw new Error('clipboard denied');
+                        }
+                    },
+                },
+            },
+        }, async () => {
+            const extras = createExtrasController({
+                store,
+                api: {
+                    relayHealth: async () => ({ ok: true, version: '0.1.11', backend: 'koboldcpp' }),
+                    paintPing: async () => ({ available: false, problems: [] }),
+                    checkGate: async () => ({ locked: false, passkeys: 0 }),
+                },
+                toast: (m, k) => toasts.push({ m, k }),
+                openModal: (cfg) => { lastModal = cfg; },
+                closeModal: () => {},
+            });
+
+            // 2a. isAppLocked() prevents openShareModal from opening at all
+            gateCoverEl.hidden = false;
+            extras.openShareModal();
+            assert.equal(lastModal, null, 'openShareModal must abort when isAppLocked() is true');
+            gateCoverEl.hidden = true;
+
+            // 2b. Open Share modal and locate Copy text button
+            extras.openShareModal();
+            assert.ok(lastModal, 'openShareModal must open modal when unlocked');
+            const copyBtn = lastModal.buttons.find((b) => b.label === 'Copy text');
+            assert.ok(copyBtn, 'Share modal must provide Copy text button');
+
+            // 2c. Clipboard API success
+            clipMode = 'ok';
+            await copyBtn.onClick();
+            assert.equal(clipWrites.length, 1);
+            assert.match(clipWrites[0], /The fog rolls across the pier\./);
+            assert.equal(toasts.at(-1)?.k, 'ok', 'Clipboard API success must show ok toast');
+
+            // 2d. Clipboard API failure -> execCommand('copy') fallback
+            clipMode = 'reject';
+            toasts.length = 0;
+            execCalls.length = 0;
+            await copyBtn.onClick();
+            assert.deepEqual(execCalls, ['copy'], 'Fallback must invoke document.execCommand("copy")');
+            assert.ok(shareSelected > 0 || createdTextareas.length > 0, 'Fallback must select a textarea');
+            assert.equal(toasts.at(-1)?.k, 'ok', 'execCommand fallback must show ok toast');
+
+            // 2e. isAppLocked() during await aborts fallback & suppresses toast
+            clipMode = 'lock-on-reject';
+            toasts.length = 0;
+            execCalls.length = 0;
+            await copyBtn.onClick();
+            assert.equal(execCalls.length, 0, 'Locked state must abort execCommand fallback');
+            assert.equal(toasts.length, 0, 'Locked state must suppress copy toast on reject');
+            gateCoverEl.hidden = true;
+
+            clipMode = 'lock-on-ok';
+            toasts.length = 0;
+            await copyBtn.onClick();
+            assert.equal(toasts.length, 0, 'Locked state must suppress copy toast on resolve');
+            gateCoverEl.hidden = true;
+
+            // 2f. Debug modal Copy report button exercises second clipboard site
+            lastModal = null;
+            toasts.length = 0;
+            clipMode = 'ok';
+            await extras.openDebugModal();
+            assert.ok(lastModal && lastModal.title.includes('Diagnostics'));
+            const copyReportBtn = lastModal.buttons.find((b) => b.label === 'Copy report');
+            await copyReportBtn.onClick();
+            assert.equal(toasts.at(-1)?.k, 'ok');
+            extras.destroy();
+        });
+    }
+
+    // 3. guide.js: headless unit tests for wrapCodeCopy/initCopyButtons, syncGateAndVersion, and initLightbox
+    {
+        const makeGuideNode = (tag, { id = '', className = '', attrs = {}, dataset = {}, textContent = '' } = {}) => {
+            const kids = [];
+            const listeners = new Map();
+            const attrMap = new Map(Object.entries(attrs));
+            const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
+            const node = {
+                nodeType: 1,
+                tagName: String(tag).toUpperCase(),
+                id,
+                children: kids,
+                dataset: { ...dataset },
+                hidden: false,
+                inert: false,
+                open: false,
+                value: '',
+                src: '',
+                currentSrc: '',
+                alt: '',
+                type: '',
+                isConnected: true,
+                parentNode: null,
+                get parentElement() { return node.parentNode; },
+                style: {
+                    overflow: '',
+                    position: '',
+                    opacity: '',
+                    backgroundColor: '',
+                    vars: new Map(),
+                    setProperty(k, v) { this.vars.set(k, v); },
+                    getPropertyValue(k) { return this.vars.get(k) || ''; },
+                },
+                get className() { return [...classes].join(' '); },
+                set className(v) {
+                    classes.clear();
+                    for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+                },
+                classList: {
+                    add: (...cs) => cs.forEach((c) => classes.add(c)),
+                    remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                    toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                    contains: (c) => classes.has(c),
+                },
+                _text: textContent,
+                get textContent() {
+                    if (kids.length === 0) return node._text;
+                    return node._text + kids.map((k) => k.textContent || '').join('');
+                },
+                set textContent(v) {
+                    kids.length = 0;
+                    node._text = String(v ?? '');
+                },
+                get previousElementSibling() {
+                    if (!node.parentNode) return null;
+                    const idx = node.parentNode.children.indexOf(node);
+                    return idx > 0 ? node.parentNode.children[idx - 1] : null;
+                },
+                setAttribute(k, v) { attrMap.set(k, String(v)); },
+                getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+                insertBefore(child, ref) {
+                    if (child.parentNode) child.remove();
+                    const at = ref ? kids.indexOf(ref) : -1;
+                    if (at >= 0) kids.splice(at, 0, child);
+                    else kids.push(child);
+                    child.parentNode = node;
+                    return child;
+                },
+                appendChild(child) { return node.insertBefore(child, null); },
+                remove() {
+                    if (!node.parentNode) return;
+                    const i = node.parentNode.children.indexOf(node);
+                    if (i >= 0) node.parentNode.children.splice(i, 1);
+                    node.parentNode = null;
+                },
+                replaceChild(next, prev) {
+                    const i = kids.indexOf(prev);
+                    if (i >= 0) {
+                        kids.splice(i, 1, next);
+                        prev.parentNode = null;
+                        next.parentNode = node;
+                    }
+                    return prev;
+                },
+                normalize() {},
+                getBoundingClientRect: () => ({ top: 0, bottom: 48, height: 48 }),
+                scrollIntoView() {},
+                focus() { activeEl = node; focusLog.push(node.id || node.className || node.tagName); },
+                blur() { if (activeEl === node) activeEl = null; },
+                select() { selectedNodes.push(node); },
+                addEventListener(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+                removeEventListener(ev, fn) {
+                    const list = listeners.get(ev);
+                    if (!list) return;
+                    const i = list.indexOf(fn);
+                    if (i >= 0) list.splice(i, 1);
+                },
+                dispatch(ev, payload = {}) {
+                    const event = { target: node, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...payload };
+                    for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+                    return event;
+                },
+                matches(sel) {
+                    const s = sel.trim();
+                    if (s === 'pre' || s === 'h2' || s === 'img' || s === 'figcaption' || s === 'figure' || s === 'button') return node.tagName === s.toUpperCase();
+                    if (s === 'mark.dep-guide-hl') return node.tagName === 'MARK' && classes.has('dep-guide-hl');
+                    if (s === 'tbody tr') return node.tagName === 'TR';
+                    if (s === '[data-guide-cat]') return Object.hasOwn(node.dataset, 'guideCat');
+                    if (s === 'meta[name="theme-color"]') return node.tagName === 'META' && attrMap.get('name') === 'theme-color';
+                    if (s.startsWith('.')) return classes.has(s.slice(1));
+                    if (s.startsWith('#')) return node.id === s.slice(1);
+                    return false;
+                },
+                closest(sel) {
+                    let cur = node;
+                    while (cur) {
+                        if (cur.matches?.(sel)) return cur;
+                        cur = cur.parentNode;
+                    }
+                    return null;
+                },
+                querySelectorAll(selector) {
+                    const parts = String(selector).split(',').map((s) => s.trim()).filter(Boolean);
+                    const out = [];
+                    const walk = (n) => {
+                        for (const c of n.children || []) {
+                            if (parts.some((p) => c.matches?.(p))) out.push(c);
+                            walk(c);
+                        }
+                    };
+                    walk(node);
+                    return out;
+                },
+                querySelector(selector) { return node.querySelectorAll(selector)[0] || null; },
+            };
+            return node;
+        };
+
+        let activeEl = null;
+        const focusLog = [];
+        const selectedNodes = [];
+        const docRoot = makeGuideNode('div', { id: 'docRoot' });
+        const themeMeta = makeGuideNode('meta', { attrs: { name: 'theme-color', content: '' } });
+        const shell = makeGuideNode('div', { className: 'dep-docs-shell' });
+        const toolbar = makeGuideNode('div', { className: 'dep-guide-toolbar' });
+        const badgeVer = makeGuideNode('span', { id: 'guideVersion', textContent: 'v0.0.0' });
+        const footVer = makeGuideNode('span', { id: 'aboutFooterVer', textContent: 'v0.0.0' });
+        const searchEl = makeGuideNode('input', { id: 'guideSearch' });
+        const clearBtn = makeGuideNode('button', { id: 'guideSearchClear' });
+        const hintEl = makeGuideNode('span', { id: 'guideSearchHint' });
+        const catsEl = makeGuideNode('div', { id: 'guideCategories' });
+        const catAll = makeGuideNode('button', { dataset: { guideCat: 'all' } });
+        const catVoice = makeGuideNode('button', { dataset: { guideCat: 'voice' } });
+        catsEl.appendChild(catAll);
+        catsEl.appendChild(catVoice);
+        const countEl = makeGuideNode('span', { id: 'guideCount' });
+        const emptyEl = makeGuideNode('div', { id: 'guideEmpty' });
+        emptyEl.hidden = true;
+        const resetEmptyBtn = makeGuideNode('button', { id: 'guideResetEmpty' });
+        const contentEl = makeGuideNode('main', { id: 'guideContent' });
+
+        // Chapter 1: contains an unwrapped <pre>, an already-wrapped <pre>, a blank <pre>, and a figure button
+        const ch1 = makeGuideNode('section', { id: 'ch-start', className: 'dep-guide-chapter', dataset: { cat: 'play', keywords: 'start commands' } });
+        const ch1H2 = makeGuideNode('h2', { textContent: 'Getting Started' });
+        const preCmd = makeGuideNode('pre', { textContent: '  npm run dev  ' });
+        const existingWrap = makeGuideNode('div', { className: 'dep-code-wrap' });
+        const preAlreadyWrapped = makeGuideNode('pre', { textContent: 'already wrapped' });
+        existingWrap.appendChild(preAlreadyWrapped);
+        const preBlank = makeGuideNode('pre', { textContent: '   ' });
+        const figure = makeGuideNode('figure');
+        const figBtn = makeGuideNode('button', { id: 'figBtn1', className: 'dep-guide-figure-btn' });
+        const figImg = makeGuideNode('img');
+        figImg.src = '/assets/guide/composer.png';
+        figImg.alt = 'Composer bar';
+        figBtn.appendChild(figImg);
+        const figCap = makeGuideNode('figcaption', { textContent: 'Sentence tokens composer bar' });
+        figure.appendChild(figBtn);
+        figure.appendChild(figCap);
+        ch1.appendChild(ch1H2);
+        ch1.appendChild(preCmd);
+        ch1.appendChild(existingWrap);
+        ch1.appendChild(preBlank);
+        ch1.appendChild(figure);
+
+        // Chapter 2: voice category for filter coverage
+        const ch2 = makeGuideNode('section', { id: 'ch-voice', className: 'dep-guide-chapter', dataset: { cat: 'voice', keywords: 'read aloud' } });
+        ch2.appendChild(makeGuideNode('h2', { textContent: 'Read Aloud' }));
+        contentEl.appendChild(ch1);
+        contentEl.appendChild(ch2);
+
+        const lb = makeGuideNode('div', { id: 'guideLightbox' });
+        lb.hidden = true;
+        const lbStage = makeGuideNode('div', { id: 'guideLbStage' });
+        const lbImg = makeGuideNode('img', { id: 'guideLbImg' });
+        const lbCap = makeGuideNode('p', { id: 'guideLbCap' });
+        const lbClose = makeGuideNode('button', { id: 'guideLbClose' });
+        lbStage.appendChild(lbImg);
+        lb.appendChild(lbStage);
+        lb.appendChild(lbCap);
+        lb.appendChild(lbClose);
+
+        const body = makeGuideNode('body');
+        shell.appendChild(toolbar);
+        shell.appendChild(badgeVer);
+        shell.appendChild(footVer);
+        shell.appendChild(searchEl);
+        shell.appendChild(clearBtn);
+        shell.appendChild(hintEl);
+        shell.appendChild(catsEl);
+        shell.appendChild(countEl);
+        shell.appendChild(emptyEl);
+        shell.appendChild(resetEmptyBtn);
+        shell.appendChild(contentEl);
+        docRoot.appendChild(themeMeta);
+        docRoot.appendChild(shell);
+        docRoot.appendChild(lb);
+        docRoot.appendChild(body);
+
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const addL = (m, ev, fn) => { (m.get(ev) || m.set(ev, []).get(ev)).push(fn); };
+        const fireL = (m, ev, payload = {}) => {
+            const e = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...payload };
+            for (const fn of [...(m.get(ev) || [])]) fn(e);
+            return e;
+        };
+        const execCmdCalls = [];
+        const timers = [];
+        let nextTimer = 1;
+        const fakeSetTimeout = (fn, ms) => {
+            const id = nextTimer++;
+            timers.push({ id, ms, fn, cleared: false });
+            return id;
+        };
+        const fakeClearTimeout = (id) => {
+            const t = timers.find((x) => x.id === id);
+            if (t) t.cleared = true;
+        };
+        const bcInstances = [];
+        class FakeBroadcastChannel {
+            constructor(name) { this.name = name; this.onmessage = null; bcInstances.push(this); }
+            postMessage() {}
+            close() {}
+            addEventListener(ev, fn) { if (ev === 'message') this.onmessage = fn; }
+            removeEventListener() {}
+        }
+
+        const localStore = makeMemoryStorage([
+            ['depart_theme', 'dark'],
+            ['depart_gate_account', JSON.stringify({ handle: 'alice' })],
+        ]);
+        const replacedUrls = [];
+        const pingQueue = [
+            { status: 200, ok: true, body: { version: '0.1.11', account: { handle: 'alice' }, user: { handle: 'alice' } } },
+            { status: 401, ok: false, body: {} },
+            { status: 403, ok: false, body: {} },
+            { status: 200, ok: true, body: { version: '0.1.11', account: { handle: 'bob' }, user: { handle: 'bob' } } },
+        ];
+        let pingCalls = 0;
+        let clipShouldFail = false;
+        const guideClipWrites = [];
+
+        const mockDoc = {
+            hidden: false,
+            body,
+            documentElement: { dataset: {}, style: { backgroundColor: '', setProperty() {}, getPropertyValue: () => '' } },
+            get activeElement() { return activeEl; },
+            getElementById: (id) => docRoot.querySelector(`#${id}`),
+            querySelector: (sel) => docRoot.querySelector(sel),
+            querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+            createElement: (tag) => makeGuideNode(tag),
+            createTextNode: (t) => ({ nodeType: 3, nodeValue: String(t ?? ''), textContent: String(t ?? ''), parentNode: null }),
+            createDocumentFragment: () => makeGuideNode('fragment'),
+            createTreeWalker: () => ({ nextNode: () => null }),
+            execCommand: (cmd) => { execCmdCalls.push(cmd); return true; },
+            addEventListener: (ev, fn) => addL(docListeners, ev, fn),
+            removeEventListener() {},
+        };
+        const mockWin = {
+            addEventListener: (ev, fn) => addL(winListeners, ev, fn),
+            removeEventListener() {},
+            matchMedia: () => ({ matches: false, addEventListener() {} }),
+        };
+
+        await withMockGlobals({
+            document: mockDoc,
+            window: mockWin,
+            localStorage: localStore,
+            location: { search: '', hash: '', replace: (u) => replacedUrls.push(u) },
+            BroadcastChannel: FakeBroadcastChannel,
+            setTimeout: fakeSetTimeout,
+            clearTimeout: fakeClearTimeout,
+            navigator: {
+                clipboard: {
+                    async writeText(text) {
+                        guideClipWrites.push(text);
+                        if (clipShouldFail) throw new Error('denied');
+                    },
+                },
+            },
+            fetch: async (url) => {
+                assert.equal(url, '/api/ping');
+                pingCalls++;
+                const next = pingQueue.shift() || { status: 200, ok: true, body: {} };
+                return { status: next.status, ok: next.ok, json: async () => next.body };
+            },
+        }, async () => {
+            const flushTicks = async () => {
+                for (let i = 0; i < 8; i++) await Promise.resolve();
+            };
+            await import('../web/js/guide.js?w0e_boot=1');
+            await flushTicks();
+
+            // 3a. syncGateAndVersion: hydrates version badges on initial /api/ping
+            assert.equal(pingCalls, 1);
+            assert.equal(badgeVer.textContent, 'v0.1.11', 'syncGateAndVersion must populate #guideVersion');
+            assert.equal(footVer.textContent, 'v0.1.11', 'syncGateAndVersion must populate #aboutFooterVer');
+            assert.equal(mockDoc.documentElement.dataset.theme, 'dark', 'bootGuidePage must apply saved theme');
+
+            // 3b. syncGateAndVersion: visibilitychange & pageshow lifecycle + 401/403/account-switch redirect
+            mockDoc.hidden = true;
+            fireL(docListeners, 'visibilitychange');
+            assert.equal(pingCalls, 1, 'Hidden visibilitychange must not ping /api/ping');
+            mockDoc.hidden = false;
+            fireL(docListeners, 'visibilitychange');
+            await flushTicks();
+            assert.equal(pingCalls, 2);
+            assert.equal(replacedUrls.at(-1), RECONNECT_URL, '401 on visibilitychange must redirect to RECONNECT_URL');
+
+            fireL(winListeners, 'pageshow', { persisted: false });
+            assert.equal(pingCalls, 2, 'Non-persisted pageshow must not ping /api/ping');
+            fireL(winListeners, 'pageshow', { persisted: true });
+            await flushTicks();
+            assert.equal(pingCalls, 3);
+            assert.equal(replacedUrls.at(-1), RECONNECT_URL, '403 on persisted pageshow must redirect to RECONNECT_URL');
+
+            // Account mismatch redirect (supplies both account.handle and user.handle so both HEAD & Lane B work)
+            fireL(docListeners, 'visibilitychange');
+            await flushTicks();
+            assert.equal(pingCalls, 4);
+            assert.equal(replacedUrls.length, 3, 'Account handle mismatch must redirect to RECONNECT_URL');
+
+            // 3c. wrapCodeCopy / initCopyButtons: wraps unwrapped <pre>, skips already-wrapped, copies via Clipboard & fallback
+            assert.equal(preCmd.parentNode.classList.contains('dep-code-wrap'), true, 'Unwrapped <pre> must be wrapped in .dep-code-wrap');
+            assert.equal(existingWrap.querySelectorAll('.dep-code-copy').length, 0, 'Already-wrapped <pre> must not get duplicate copy button');
+            const copyBtn = preCmd.parentNode.querySelector('.dep-code-copy');
+            assert.ok(copyBtn && copyBtn.textContent === 'Copy');
+
+            // Clipboard API success + 1600ms label restore
+            clipShouldFail = false;
+            copyBtn.dispatch('click');
+            await flushTicks();
+            assert.equal(guideClipWrites.at(-1), 'npm run dev', 'Copy button must trim command text');
+            assert.equal(copyBtn.textContent, 'Copied');
+            const restoreTimer = timers.find((t) => t.ms === 1600 && !t.cleared);
+            assert.ok(restoreTimer, 'Copy success must schedule 1600ms label reset');
+            restoreTimer.fn();
+            assert.equal(copyBtn.textContent, 'Copy', 'Timer must restore Copy button label');
+
+            // Clipboard API rejection -> execCommand fallback
+            clipShouldFail = true;
+            execCmdCalls.length = 0;
+            copyBtn.dispatch('click');
+            await flushTicks();
+            assert.deepEqual(execCmdCalls, ['copy'], 'guide.js copyText fallback must call execCommand("copy")');
+            assert.equal(copyBtn.textContent, 'Copied');
+
+            // Blank <pre> does nothing
+            const blankBtn = preBlank.parentNode.querySelector('.dep-code-copy');
+            const writesBeforeBlank = guideClipWrites.length;
+            blankBtn.dispatch('click');
+            await flushTicks();
+            assert.equal(guideClipWrites.length, writesBeforeBlank, 'Blank <pre> must not invoke clipboard');
+
+            // 3d. initLightbox: open from figure button, caption/inert/overflow/focus, Tab trap, close via btn/stage/Escape
+            figBtn.dispatch('click');
+            assert.equal(lb.hidden, false, 'Clicking figure button must open #guideLightbox');
+            assert.equal(lbImg.src, '/assets/guide/composer.png');
+            assert.equal(lbImg.alt, 'Composer bar');
+            assert.equal(lbCap.textContent, 'Sentence tokens composer bar');
+            assert.equal(shell.inert, true, 'Opening lightbox must mark .dep-docs-shell inert');
+            assert.equal(body.style.overflow, 'hidden');
+            assert.equal(activeEl, lbClose, 'Opening lightbox must focus #guideLbClose');
+
+            // Tab traps focus on #guideLbClose
+            activeEl = null;
+            const tabEv = lb.dispatch('keydown', { key: 'Tab' });
+            assert.equal(tabEv.defaultPrevented, true, 'Tab inside lightbox must preventDefault');
+            assert.equal(activeEl, lbClose, 'Tab trap must keep focus on #guideLbClose');
+
+            // Close via close button restores shell.inert, overflow, gif placeholder, and trigger focus
+            lbClose.dispatch('click');
+            assert.equal(lb.hidden, true);
+            assert.equal(shell.inert, false);
+            assert.equal(body.style.overflow, '');
+            assert.match(lbImg.src, /^data:image\/gif;base64,/);
+            assert.equal(activeEl, figBtn, 'Closing lightbox must return focus to trigger button');
+
+            // Close via stage backdrop click
+            figBtn.dispatch('click');
+            assert.equal(lb.hidden, false);
+            lbStage.dispatch('click', { target: lbStage });
+            assert.equal(lb.hidden, true, 'Clicking lightbox stage backdrop must close lightbox');
+
+            // Close via Escape key
+            figBtn.dispatch('click');
+            assert.equal(lb.hidden, false);
+            const escEv = fireL(docListeners, 'keydown', { key: 'Escape' });
+            assert.equal(escEv.defaultPrevented, true);
+            assert.equal(lb.hidden, true, 'Escape must close open lightbox');
+
+            // 3e. Category filter + search reset sanity
+            catsEl.dispatch('click', { target: catVoice });
+            assert.equal(ch1.hidden, true, 'Voice category filter must hide play chapter');
+            assert.equal(ch2.hidden, false, 'Voice category filter must keep voice chapter visible');
+            catsEl.dispatch('click', { target: catAll });
+            assert.equal(ch1.hidden, false);
+        });
+    }
+});
+
+test('W0-E Turn Runner, Composer See Cast & Render: 410 silent rebuild, See Cast controls, and multi-image media nav', async () => {
+    const { createComposer } = await import('../web/js/composer.js');
+    const { createRenderer } = await import('../web/js/render.js');
+
+    // 1. turn-runner.js: client 1x silent rebuild on 410 prompt_expired + queued/thinking progress + background recovery
+    {
+        const makeTwoChunkSse = (c1, c2) => {
+            const enc = new TextEncoder();
+            return new Response(new ReadableStream({
+                start(controller) {
+                    controller.enqueue(enc.encode(c1));
+                    controller.enqueue(enc.encode(c2));
+                    controller.close();
+                },
+            }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        };
+
+        // 1a. 410 prompt_expired -> 1x silent state restore + refreshModels() + 202 queued + thinking + prose delivery
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Narrator.png',
+            file: 'RouteSwitchStory',
+            stamp: 'st-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'RouteSwitch', windowPin: 3, promptSummary: 'old summary' } } },
+                { is_user: false, mes: 'The harbor bell tolls.' },
+                { is_user: true, mes: '> You step onto the quay.' },
+            ],
+        });
+        store.state.session.coldOpen = true;
+        store.state.session.cardPosition = { turn: 1 };
+        store.state.session.windowStats = { old: 1 };
+
+        const buildArgs = [];
+        const startIds = [];
+        const boundTurns = [];
+        const progressLabels = [];
+        let listModelsCalls = 0;
+        const turnAnnouncerEl = { textContent: '' };
+        const sseChunk1 = 'data: {"choices":[{"text":"<think>weighing the tide"}]}\n\n';
+        const sseChunk2 = 'data: {"choices":[{"text":"</think>Salt mist curls around your boots."}]}\n\ndata: [DONE]\n\n';
+        const totalBytes = new TextEncoder().encode(sseChunk1 + sseChunk2).length;
+
+        const trOpts = makeTurnRunnerOptions({
+            store,
+            persistCurrentStory: async () => ({ stamp: 'st-2' }),
+            voices: {
+                mode: 'off',
+                stop() {},
+                bindTurn: (id) => boundTurns.push(id),
+                autoMode: () => 'off',
+                onTurnReceived() {},
+                currentOwner: () => null,
+                onStorySaved() {},
+            },
+            api: {
+                acquireWakeLock() {},
+                releaseWakeLock() {},
+                async buildPrompt(payload) {
+                    buildArgs.push({
+                        coldStory: payload.coldStory,
+                        previousCardPosition: payload.previousCardPosition,
+                        windowStats: payload.windowStats,
+                        windowPin: store.getMeta().windowPin,
+                        promptSummary: store.getMeta().promptSummary,
+                    });
+                    return {
+                        params: { prompt: `P${buildArgs.length}` },
+                        promptToken: `tok-${buildArgs.length}`,
+                        cardPosition: { turn: 99 },
+                        windowStats: { updated: buildArgs.length },
+                        steady: { updatedPin: 9, updatedPromptSummary: 'new summary' },
+                    };
+                },
+                async listModels() {
+                    listModelsCalls++;
+                    return {
+                        models: [{ id: 'remote-model', active: true }],
+                        current: 'remote-model',
+                        backend: 'none',
+                        nCtx: 32768,
+                        routing: { apiEnabled: true, storyRoute: 'api', providerLabel: 'OpenRouter' },
+                    };
+                },
+                async startTurn(payload) {
+                    startIds.push(payload.id);
+                    if (startIds.length === 1) {
+                        return new Response(JSON.stringify({ error: 'Prompt expired', code: 'prompt_expired' }), {
+                            status: 410,
+                            headers: { 'Content-Type': 'application/json' },
+                        });
+                    }
+                    return new Response(JSON.stringify({ id: 'srv-410-q1', state: 'queued', bytes: 0 }), {
+                        status: 202,
+                        headers: { 'Content-Type': 'application/json', 'X-Relay-Job': 'srv-410-q1' },
+                    });
+                },
+                async statusTurn(id) {
+                    assert.equal(id, 'srv-410-q1');
+                    return { state: 'done', bytes: totalBytes };
+                },
+                async streamTurn() { return makeTwoChunkSse(sseChunk1, sseChunk2); },
+                async ackTurn() {},
+                async abortTurn() {},
+            },
+        });
+        const labelProxy = {
+            _val: '',
+            get textContent() { return this._val; },
+            set textContent(v) { this._val = String(v); progressLabels.push(this._val); },
+        };
+        trOpts.readProgressLabelEl = labelProxy;
+        trOpts.turnAnnouncerEl = turnAnnouncerEl;
+
+        const runner = createTurnRunner(trOpts);
+        await runner.runGeneration({ type: 'normal' });
+
+        assert.equal(buildArgs.length, 2, '410 prompt_expired must rebuild prompt exactly once');
+        assert.equal(buildArgs[1].coldStory, true, 'Rebuild must restore coldOpen before second buildPrompt');
+        assert.deepEqual(buildArgs[1].previousCardPosition, { turn: 1 }, 'Rebuild must restore cardPosition');
+        assert.deepEqual(buildArgs[1].windowStats, { old: 1 }, 'Rebuild must restore windowStats');
+        assert.equal(buildArgs[1].windowPin, 3, 'Rebuild must restore meta.windowPin');
+        assert.equal(buildArgs[1].promptSummary, 'old summary', 'Rebuild must restore meta.promptSummary');
+        assert.equal(listModelsCalls, 1, '410 rebuild must refreshModels()');
+        assert.equal(startIds.length, 2);
+        assert.notEqual(startIds[0], startIds[1], '410 rebuild must allocate a fresh turn job id');
+        assert.ok(boundTurns.includes('srv-410-q1'), 'onJobId must rebind voices to server job id');
+        assert.match(turnAnnouncerEl.textContent, /Waiting for OpenRouter\./, 'onQueued must announce remote provider wait');
+        assert.ok(progressLabels.some((l) => l.startsWith('Thinking')), 'inThought token must show Thinking progress');
+        assert.equal(store.getMessages().at(-1).mes, 'Salt mist curls around your boots.');
+
+        // 1b. Two consecutive 410 prompt_expired responses stop after 1 silent rebuild (no infinite loop)
+        let double410Builds = 0;
+        const doubleToasts = [];
+        const runnerDouble = createTurnRunner(makeTurnRunnerOptions({
+            store,
+            toast: (m, k) => doubleToasts.push({ m, k }),
+            persistCurrentStory: async () => ({ stamp: 'st-3' }),
+            api: {
+                acquireWakeLock() {},
+                releaseWakeLock() {},
+                async buildPrompt() { double410Builds++; return { params: { prompt: 'P' } }; },
+                async listModels() { return { models: [], backend: 'koboldcpp', nCtx: 8192 }; },
+                async startTurn() {
+                    return new Response(JSON.stringify({ error: 'Prompt expired', code: 'prompt_expired' }), {
+                        status: 410,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                },
+                async ackTurn() {},
+                async abortTurn() {},
+            },
+        }));
+        const countBefore = store.getMessages().length;
+        await runnerDouble.runGeneration({ type: 'normal' });
+        assert.equal(double410Builds, 2, 'Consecutive 410s must cap silent rebuild at 1 retry');
+        assert.equal(store.getMessages().length, countBefore, 'Exhausted 410 must roll back placeholder');
+        assert.ok(doubleToasts.some((t) => t.k === 'error'), 'Exhausted 410 must surface error toast');
+
+        // 1c. 410 silent rebuild followed by background-switch interruption + checkPendingOnWake transient retry
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const gateCoverEl = { hidden: true };
+        const appEl = { inert: false };
+        const fire = (map, ev) => { for (const fn of [...(map.get(ev) || [])]) fn({ type: ev }); };
+        const envDoc = {
+            hidden: false,
+            getElementById: (id) => (id === 'gateCover' ? gateCoverEl : (id === 'app' ? appEl : null)),
+            addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+        };
+        const envWin = {
+            addEventListener: (ev, fn) => (winListeners.get(ev) || winListeners.set(ev, []).get(ev)).push(fn),
+            removeEventListener() {},
+        };
+        const wakeSse = new TextEncoder().encode('data: {"choices":[{"text":"Recovered after 410 and background wake."}]}\n\ndata: [DONE]\n\n');
+        let bgStartCalls = 0;
+        let bgPendingCalls = 0;
+        await withMockGlobals({ document: envDoc, window: envWin, sessionStorage: makeMemoryStorage() }, async () => {
+            const bgRunner = createTurnRunner(makeTurnRunnerOptions({
+                store,
+                persistCurrentStory: async () => ({ stamp: 'st-4' }),
+                api: {
+                    acquireWakeLock() {},
+                    releaseWakeLock() {},
+                    async buildPrompt() { return { params: { prompt: 'P' } }; },
+                    async listModels() { return { models: [], backend: 'koboldcpp', nCtx: 8192 }; },
+                    async startTurn() {
+                        bgStartCalls++;
+                        if (bgStartCalls === 1) {
+                            return new Response(JSON.stringify({ error: 'Prompt expired', code: 'prompt_expired' }), {
+                                status: 410,
+                                headers: { 'Content-Type': 'application/json' },
+                            });
+                        }
+                        envDoc.hidden = true;
+                        gateCoverEl.hidden = false;
+                        appEl.inert = true;
+                        fire(docListeners, 'visibilitychange');
+                        throw new TypeError('Load failed');
+                    },
+                    async pendingTurn() {
+                        bgPendingCalls++;
+                        if (bgPendingCalls === 1) throw new TypeError('Transient wake error');
+                        return { id: 'wake-after-410', state: 'done', type: 'normal', bytes: wakeSse.length };
+                    },
+                    async statusTurn(jid) {
+                        if (jid === 'wake-after-410') return { state: 'done', bytes: wakeSse.length };
+                        return { state: 'missing', bytes: 0 };
+                    },
+                    async streamTurn() { return makeSseResponse(wakeSse); },
+                    async ackTurn() {},
+                    async abortTurn() {},
+                },
+            }));
+            const p = bgRunner.runGeneration({ type: 'normal' });
+            await new Promise((r) => setTimeout(r, 25));
+            envDoc.hidden = false;
+            gateCoverEl.hidden = true;
+            appEl.inert = false;
+            fire(docListeners, 'visibilitychange');
+            fire(winListeners, 'depart-foreground-ready');
+            await p;
+        });
+        assert.equal(bgStartCalls, 2);
+        assert.equal(bgPendingCalls, 2, 'checkPendingOnWake must retry once after transient pendingTurn error');
+        assert.equal(store.getMessages().at(-1).mes, 'Recovered after 410 and background wake.');
+    }
+
+    // 2. composer.js: headless See Cast tests (250ms debounce, mood override, leave-out toggle, NSFW status, one-shot reset)
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'CastStory',
+            lines: [
+                { chat_metadata: { depart: { title: 'Cast' } } },
+                { is_user: false, mes: 'Mara, Dobby, and Theo stand by the lantern.' },
+            ],
+        });
+        const els = { ...makeComposerEls(), btnSeeCast: makeMockEl('button') };
+        const submitted = [];
+        const previewCalls = [];
+        let persistCount = 0;
+        let includeMara = true;
+
+        const timers = [];
+        let nextTid = 1;
+        const fakeSetTimeout = (fn, ms) => {
+            const id = nextTid++;
+            timers.push({ id, ms, fn, cleared: false });
+            return id;
+        };
+        const fakeClearTimeout = (id) => {
+            const t = timers.find((x) => x.id === id);
+            if (t) t.cleared = true;
+        };
+        const clickStripBtn = (dataset) => {
+            els.stripBody.dispatch('click', {
+                target: { closest: (sel) => (sel === 'button' ? { dataset } : null) },
+            });
+        };
+
+        await withMockGlobals({
+            document: { activeElement: null, addEventListener() {}, removeEventListener() {} },
+            setTimeout: fakeSetTimeout,
+            clearTimeout: fakeClearTimeout,
+        }, () => {
+            const comp = createComposer({
+                els,
+                store,
+                onPersistSettings: () => { persistCount++; },
+                onSubmit: (payload) => submitted.push(payload),
+                onPreviewSeeShot: ({ seeText, mature, overrides }) => {
+                    previewCalls.push({ seeText, mature, excluded: [...overrides.excluded], moods: { ...overrides.moods } });
+                    const cast = [];
+                    if (includeMara) {
+                        cast.push({
+                            key: 'c:mara',
+                            name: 'Mara',
+                            avatarUrl: '/user/images/Guide/mara.png',
+                            refUsed: !mature,
+                            autoPoseKey: 'happy',
+                            excluded: overrides.excluded.has('c:mara'),
+                        });
+                    }
+                    cast.push(
+                        {
+                            key: 'c:dobby',
+                            name: 'Dobby',
+                            avatarUrl: '',
+                            refUsed: !mature,
+                            loraRule: { hasRef: true },
+                            autoPoseKey: 'scared',
+                            excluded: overrides.excluded.has('c:dobby'),
+                        },
+                        {
+                            key: 'c:theo',
+                            name: 'Theo',
+                            avatarUrl: '',
+                            refUsed: false,
+                            reason: 'cap',
+                            excluded: overrides.excluded.has('c:theo'),
+                        },
+                    );
+                    return {
+                        available: true,
+                        refCount: mature ? 0 : 2,
+                        refCaps: { offReason: mature ? 'nsfw' : '', maxRefs: mature ? 0 : 2 },
+                        slots: [
+                            { key: 'happy', label: 'Happy / smiling' },
+                            { key: 'scared', label: 'Scared / startled' },
+                        ],
+                        cast,
+                    };
+                },
+            });
+
+            comp.open(true);
+            store.updateSetting('mode', 'see');
+            comp.render();
+
+            assert.equal(els.btnSeeCast.hidden, false, 'See Cast token must show when cast preview has members');
+            assert.match(els.btnSeeCast.innerHTML, /Cast 3/);
+            assert.match(els.btnSeeCast.innerHTML, /\/user\/images\/Guide\/mara\.png/);
+
+            // 2a. Open Cast strip and inspect auto mood, LoRA, and cap tooltip
+            els.btnSeeCast.click();
+            assert.equal(els.composerStrip.dataset.strip, 'cast');
+            assert.match(els.stripBody.innerHTML, /Mara/);
+            assert.match(els.stripBody.innerHTML, /Happy/);
+            assert.match(els.stripBody.innerHTML, /Dobby/);
+            assert.match(els.stripBody.innerHTML, /Scared .* LoRA/);
+            assert.match(els.stripBody.innerHTML, /Only 2 portrait references fit in one picture/);
+
+            // 2b. Mood override sub-strip + back navigation + Neutral + Auto + explicit mood
+            clickStripBtn({ castKey: 'c:mara' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast-mood');
+            assert.equal(els.btnStripBack.getAttribute('aria-label'), 'Back to Cast');
+            assert.match(els.stripBody.innerHTML, /Auto \(Happy\)/);
+            assert.match(els.stripBody.innerHTML, /Leave out/);
+
+            els.btnStripBack.click();
+            assert.equal(els.composerStrip.dataset.strip, 'cast', 'Strip back from cast-mood must return to cast');
+
+            els.btnStripBack.click();
+            assert.equal(els.composerStrip.hidden, true, 'Strip back from cast must close strip to footer');
+            els.btnSeeCast.click();
+            assert.equal(els.composerStrip.dataset.strip, 'cast');
+
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ stripAct: 'cast-back' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast');
+
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: 'neutral' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast');
+            assert.match(els.stripBody.innerHTML, /Neutral/);
+            assert.equal(els.btnSeeCast.classList.contains('is-on'), true);
+
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: '' });
+            assert.equal(els.btnSeeCast.classList.contains('is-on'), false, 'Selecting Auto must clear mood override');
+
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: 'scared' });
+            assert.equal(els.btnSeeCast.classList.contains('is-on'), true);
+            assert.match(els.stripBody.innerHTML, /data-strip-act="cast-reset"/);
+
+            // Disappearing activeCastKey in cast-mood falls back to cast cleanly
+            clickStripBtn({ castKey: 'c:mara' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast-mood');
+            includeMara = false;
+            comp.render();
+            assert.equal(els.composerStrip.dataset.strip, 'cast', 'Missing activeCastKey must fall back to cast strip');
+            includeMara = true;
+            comp.render();
+
+            // 2c. Leave-out toggle, immediate re-include, and Reset
+            clickStripBtn({ castKey: 'c:dobby' });
+            clickStripBtn({ stripAct: 'cast-leave-out' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast');
+            assert.match(els.btnSeeCast.innerHTML, /Cast 2/, 'Leaving out 1 member must decrement Cast count');
+            assert.match(els.stripBody.innerHTML, /<s>Dobby<\/s>/);
+            assert.match(els.stripBody.innerHTML, /Tap to include Dobby again/);
+
+            clickStripBtn({ castKey: 'c:dobby' });
+            assert.equal(els.composerStrip.dataset.strip, 'cast', 'Tapping excluded member must re-include without opening mood sub-strip');
+            assert.match(els.btnSeeCast.innerHTML, /Cast 3/);
+
+            clickStripBtn({ castKey: 'c:dobby' });
+            clickStripBtn({ stripAct: 'cast-leave-out' });
+            clickStripBtn({ stripAct: 'cast-reset' });
+            assert.equal(els.btnSeeCast.classList.contains('is-on'), false, 'Reset must clear both mood and leave-out overrides');
+            assert.match(els.btnSeeCast.innerHTML, /Cast 3/);
+
+            // 2d. NSFW toggle renders Portraits off with NSFW on status
+            els.btnSeeNsfw.click();
+            assert.equal(persistCount, 1);
+            assert.equal(els.btnSeeNsfw.textContent, 'NSFW: On');
+            assert.equal(els.btnSeeNsfw.getAttribute('aria-pressed'), 'true');
+            assert.match(els.stripBody.innerHTML, /Portraits off with NSFW on/);
+            assert.match(els.stripBody.innerHTML, /text only/);
+            els.btnSeeNsfw.click();
+            assert.equal(els.btnSeeNsfw.textContent, 'NSFW: Off');
+
+            // 2e. 250ms debounce on typing in See mode
+            els.btnSeeCast.click(); // close strip
+            assert.equal(els.composerStrip.hidden, true);
+            const callsBeforeTyping = previewCalls.length;
+            timers.length = 0;
+
+            els.input.value = 'rain';
+            els.input.dispatch('input');
+            const first250 = timers.find((t) => t.ms === 250 && !t.cleared);
+            assert.ok(first250, 'Typing in See mode must schedule 250ms debounce timer');
+            assert.equal(previewCalls.length, callsBeforeTyping, 'Preview must not recompute synchronously on input');
+
+            // Rapid second keystroke cancels first 250ms timer
+            els.input.value = 'rain on the lantern';
+            els.input.dispatch('input');
+            assert.equal(first250.cleared, true, 'Rapid typing must cancel previous 250ms debounce timer');
+            const second250 = timers.filter((t) => t.ms === 250 && !t.cleared).at(-1);
+            assert.ok(second250);
+
+            // Intermediate render while debounce is active reuses cached preview
+            comp.render();
+            assert.equal(previewCalls.length, callsBeforeTyping, 'Render during pending debounce must reuse cached preview');
+
+            // Firing 250ms debounce recomputes with latest input
+            second250.fn();
+            assert.equal(previewCalls.length, callsBeforeTyping + 1);
+            assert.equal(previewCalls.at(-1).seeText, 'rain on the lantern');
+
+            // 2f. One-shot reset on submit, on mode switch, and on session switch
+            els.btnSeeCast.click();
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: 'scared' });
+            clickStripBtn({ castKey: 'c:dobby' });
+            clickStripBtn({ stripAct: 'cast-leave-out' });
+            els.btnSend.click();
+            assert.equal(submitted.length, 1);
+            assert.equal(submitted[0].mode, 'see');
+            assert.deepEqual([...submitted[0].seeOverrides.excluded], ['c:dobby']);
+            assert.deepEqual(submitted[0].seeOverrides.moods, { 'c:mara': 'scared' });
+
+            // Re-open in See mode -> one-shot overrides were cleared on submit
+            comp.open(true);
+            store.updateSetting('mode', 'see');
+            comp.render();
+            assert.deepEqual(previewCalls.at(-1).excluded, [], 'Submit must reset excluded overrides');
+            assert.deepEqual(previewCalls.at(-1).moods, {}, 'Submit must reset mood overrides');
+
+            // Leaving See mode resets overrides
+            els.btnSeeCast.click();
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: 'scared' });
+            store.updateSetting('mode', 'do');
+            comp.render();
+            store.updateSetting('mode', 'see');
+            comp.render();
+            assert.deepEqual(previewCalls.at(-1).moods, {}, 'Switching away from See mode must reset overrides');
+
+            // Session change resets overrides
+            els.btnSeeCast.click();
+            clickStripBtn({ castKey: 'c:mara' });
+            clickStripBtn({ castMood: 'scared' });
+            store.beginSession({ avatar: 'Guide.png', file: 'OtherStory', lines: [{ chat_metadata: {} }, { is_user: false, mes: 'New.' }] });
+            comp.open(true);
+            store.updateSetting('mode', 'see');
+            comp.render();
+            assert.deepEqual(previewCalls.at(-1).moods, {}, 'Session switch must reset See overrides');
+        });
+    }
+
+    // 3. render.js: multi-image .dep-media-nav render, in-place index switch, swipe switcher, and media clicks
+    {
+        const makeMediaTreeNode = (tag) => {
+            const kids = [];
+            const listeners = new Map();
+            const classes = new Set();
+            const attrs = new Map();
+            const node = {
+                tagName: String(tag).toUpperCase(),
+                children: kids,
+                dataset: {},
+                className: '',
+                innerHTML: '',
+                textContent: '',
+                hidden: false,
+                parentNode: null,
+                style: { minHeight: '', opacity: '' },
+                _imgEl: null,
+                _navEl: null,
+                get lastElementChild() { return kids.at(-1) || null; },
+                classList: {
+                    add: (...c) => c.forEach((x) => classes.add(x)),
+                    remove: (...c) => c.forEach((x) => classes.delete(x)),
+                    toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                    contains: (c) => classes.has(c),
+                },
+                setAttribute: (k, v) => attrs.set(k, String(v)),
+                getAttribute: (k) => attrs.get(k) ?? null,
+                insertBefore(child, ref) {
+                    const prev = kids.indexOf(child);
+                    if (prev >= 0) kids.splice(prev, 1);
+                    const at = ref ? kids.indexOf(ref) : -1;
+                    if (at >= 0) kids.splice(at, 0, child);
+                    else kids.push(child);
+                    child.parentNode = node;
+                    return child;
+                },
+                appendChild(child) { return node.insertBefore(child, null); },
+                remove() {
+                    if (!node.parentNode) return;
+                    const idx = node.parentNode.children.indexOf(node);
+                    if (idx >= 0) node.parentNode.children.splice(idx, 1);
+                    node.parentNode = null;
+                },
+                addEventListener: (ev, fn) => { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+                dispatch(ev, payload = {}) {
+                    for (const fn of listeners.get(ev) || []) fn({ target: node, preventDefault() {}, stopPropagation() {}, ...payload });
+                },
+                querySelector(sel) {
+                    if (sel === '.dep-media-img' && node.className === 'dep-media-box') {
+                        if (!node._imgEl) {
+                            node._imgEl = {
+                                src: '',
+                                alt: '',
+                                dataset: {},
+                                style: { minHeight: '', opacity: '' },
+                                complete: false,
+                                naturalWidth: 0,
+                                onload: null,
+                                onerror: null,
+                                getBoundingClientRect: () => ({ height: 240 }),
+                            };
+                        }
+                        return node._imgEl;
+                    }
+                    if (sel === '.dep-media-nav' && node.className === 'dep-media-box') {
+                        if (!node._navEl) node._navEl = { innerHTML: '' };
+                        return node._navEl;
+                    }
+                    const artMatch = /^article\.dep-passage\[data-index="(\d+)"\]$/.exec(sel);
+                    if (artMatch) {
+                        return kids.find((c) => c.tagName === 'ARTICLE' && c.dataset.index === artMatch[1]) || null;
+                    }
+                    return null;
+                },
+                closest: () => null,
+            };
+            return node;
+        };
+
+        const listEl = makeMediaTreeNode('div');
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'GalleryStory',
+            lines: [
+                { chat_metadata: { depart: { title: 'Gallery' } } },
+                {
+                    is_user: false,
+                    mes: 'Three sketches of the harbor.',
+                    swipes: ['First version.', 'Three sketches of the harbor.'],
+                    swipe_id: 1,
+                    swipe_info: [{ extra: {} }, { extra: { retry_note: 'more mist' } }],
+                    extra: {
+                        media: [
+                            { url: '/user/images/Guide/pic1.png', title: 'Lantern glow' },
+                            { url: '/user/images/Guide/pic2.png', title: 'Harbor fog' },
+                            { url: '/user/images/Guide/pic3.png', title: 'Stone pier' },
+                        ],
+                        media_index: 0,
+                    },
+                },
+            ],
+        });
+
+        const flips = [];
+        const lightboxes = [];
+        const paints = [];
+        const deletes = [];
+        const swipes = [];
+        let compares = 0;
+
+        await withMockGlobals({
+            document: {
+                hidden: false,
+                createElement: (tag) => makeMediaTreeNode(tag),
+                getElementById: () => null,
+            },
+            window: { addEventListener() {}, removeEventListener() {} },
+        }, () => {
+            const renderer = createRenderer({
+                listEl,
+                scrollEl: null,
+                emptyEl: { hidden: false, closest: () => null },
+                latestBtn: null,
+                store,
+                onFlipImage: (idx, delta) => flips.push({ idx, delta }),
+                onOpenLightbox: (list, idx) => lightboxes.push({ len: list.length, idx }),
+                onPaintPassage: (idx, opts) => paints.push({ idx, opts }),
+                onDeleteImage: (idx, mediaIdx) => deletes.push({ idx, mediaIdx }),
+                onSwipe: (idx, nextSid) => swipes.push({ idx, nextSid }),
+                onCompareVersions: () => { compares++; },
+            });
+
+            renderer.render();
+            const art = listEl.children.find((c) => c.tagName === 'ARTICLE');
+            assert.ok(art && art._mediaEl, 'Multi-image passage must mount .dep-media-box');
+            assert.ok(art._verEl, 'Multi-swipe last narrator passage must mount .dep-ver-row');
+            assert.match(art._verEl.innerHTML, /Version 2 of 2/);
+            assert.match(art._verEl.innerHTML, /Note: more mist/);
+            assert.match(art._mediaEl.innerHTML, /data-img-act="prev"/);
+            assert.match(art._mediaEl.innerHTML, /1 \/ 3/);
+            assert.match(art._mediaEl.innerHTML, /data-img-act="next"/);
+            const firstBoxRef = art._mediaEl;
+
+            const clickInArt = (selMatch) => {
+                listEl.dispatch('click', {
+                    target: {
+                        closest: (sel) => {
+                            if (sel === 'article.dep-passage') return art;
+                            if (sel === selMatch.sel) return selMatch.val;
+                            return null;
+                        },
+                    },
+                });
+            };
+
+            // Delegated next/prev/lightbox/add/guide/repaint/delete + swipe/compare clicks
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'next' } } });
+            assert.deepEqual(flips.at(-1), { idx: 0, delta: 1 });
+
+            // Flip index 0 -> 1 and re-render: .dep-media-box stays identical, img swaps in place with settle, nav shows 2 / 3
+            const msg = store.state.session.lines[1];
+            msg.extra.media_index = 1;
+            renderer.renderPassage(0);
+            assert.equal(art._mediaEl, firstBoxRef, 'Index switch must reuse mounted .dep-media-box in place');
+            const imgNode = art._mediaEl.querySelector('.dep-media-img');
+            const navNode = art._mediaEl.querySelector('.dep-media-nav');
+            assert.equal(imgNode.src, '/user/images/Guide/pic2.png');
+            assert.equal(imgNode.alt, 'Harbor fog');
+            assert.equal(imgNode.style.minHeight, '240px', 'In-place image flip must lock previous height while loading');
+            assert.equal(imgNode.style.opacity, '0.72');
+            imgNode.onload();
+            assert.equal(imgNode.style.minHeight, '', 'onload settle must release minHeight');
+            assert.equal(imgNode.style.opacity, '', 'onload settle must restore opacity');
+            assert.match(navNode.innerHTML, /2 \/ 3/);
+            assert.match(navNode.innerHTML, /data-img-act="prev"/);
+            assert.match(navNode.innerHTML, /data-img-act="next"/);
+
+            // Lightbox, prev, add, guide, repaint, delete, swipe, compare dispatch checks
+            clickInArt({ sel: '.dep-media-img', val: {} });
+            assert.deepEqual(lightboxes.at(-1), { len: 3, idx: 1 });
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'prev' } } });
+            assert.deepEqual(flips.at(-1), { idx: 0, delta: -1 });
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'add' } } });
+            assert.deepEqual(paints.at(-1), { idx: 0, opts: { replaceIndex: null, sourceIndex: 1 } });
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'guide' } } });
+            assert.deepEqual(paints.at(-1), { idx: 0, opts: { replaceIndex: null, sourceIndex: 1, guided: true } });
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'repaint' } } });
+            assert.deepEqual(paints.at(-1), { idx: 0, opts: { replaceIndex: 1 } });
+            clickInArt({ sel: '[data-img-act]', val: { dataset: { imgAct: 'delete' } } });
+            assert.deepEqual(deletes.at(-1), { idx: 0, mediaIdx: 1 });
+            clickInArt({ sel: '[data-swipe]', val: { dataset: { swipe: '-1' } } });
+            assert.deepEqual(swipes.at(-1), { idx: 0, nextSid: 0 });
+            clickInArt({ sel: '[data-act="compare"]', val: {} });
+            assert.equal(compares, 1);
+
+            // Reduce to single image -> nav switches cleanly to static "Picture" label
+            msg.extra.media = [msg.extra.media[0]];
+            msg.extra.media_index = 0;
+            renderer.renderPassage(0);
+            assert.equal(art._mediaEl, firstBoxRef);
+            assert.match(navNode.innerHTML, /Picture/);
+            assert.doesNotMatch(navNode.innerHTML, /data-img-act="prev"/);
+
+            // Remove last image -> .dep-media-box unmounts cleanly
+            msg.extra.media = [];
+            renderer.renderPassage(0);
+            assert.equal(art._mediaEl, null);
+        });
+    }
+});
+
+test('W0-E CSS invariants & finder.js isAppLocked() smoke test', async () => {
+    const { readingList, openFinder } = await import('../web/js/finder.js');
+
+    // 1. Static CSS invariants (valid on HEAD f9a5e45 AND after Wave 1B removes duplicate/shadowed lines)
+    {
+        const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+        const cssSrc = fs.readFileSync(path.join(root, 'web/style.css'), 'utf8');
+
+        // 1a. .dep-sheet base padding-bottom + .dep-app.kb-open .dep-sheet override after .dep-sheet
+        const sheetRule = /^\.dep-sheet\s*\{([^}]*)\}/m.exec(cssSrc);
+        assert.ok(sheetRule, '.dep-sheet rule must exist');
+        assert.match(sheetRule[1], /padding-bottom:\s*env\(safe-area-inset-bottom,\s*0px\)/, '.dep-sheet must preserve safe-area bottom inset');
+        const kbSheetMatches = [...cssSrc.matchAll(/\.dep-app\.kb-open\s+\.dep-sheet\s*\{([^}]*)\}/g)];
+        assert.ok(kbSheetMatches.length >= 1, '.dep-app.kb-open .dep-sheet rule must exist');
+        for (const m of kbSheetMatches) {
+            assert.match(m[1], /padding-bottom:\s*0\s*;/, 'Every .dep-app.kb-open .dep-sheet rule must zero bottom padding');
+        }
+        assert.ok(
+            kbSheetMatches.some((m) => m.index > sheetRule.index),
+            'At least one .dep-app.kb-open .dep-sheet rule must appear after .dep-sheet in cascade order',
+        );
+
+        // 1b. .dep-composer & .dep-popover-menu receive --dep-card-inset-shadow across all 5 themes
+        assert.match(
+            cssSrc,
+            /:root\s+:is\(\.dep-card,\s*\.dep-composer,\s*\.dep-popover-menu\)\s*\{[^}]*box-shadow:\s*var\(--dep-card-inset-shadow\)\s*;/,
+            ':root :is(.dep-card, .dep-composer, .dep-popover-menu) must apply var(--dep-card-inset-shadow)',
+        );
+        const insetShadowDefs = [...cssSrc.matchAll(/--dep-card-inset-shadow\s*:/g)];
+        assert.equal(insetShadowDefs.length, 5, 'All 5 themes must define --dep-card-inset-shadow');
+        // No higher-or-equal specificity rule (:root ...) may override box-shadow on .dep-composer or .dep-popover-menu away from --dep-card-inset-shadow
+        const highSpecShadowOverrides = [...cssSrc.matchAll(/:root[^{]*(?:\.dep-composer|\.dep-popover-menu)[^{]*\{([^}]*)\}/g)];
+        for (const m of highSpecShadowOverrides) {
+            if (/box-shadow\s*:/.test(m[1])) {
+                assert.match(m[1], /var\(--dep-card-inset-shadow\)/, 'High-specificity composer/popover rule must keep --dep-card-inset-shadow');
+            }
+        }
+    }
+
+    // 2. finder.js: readingList + openFinder isAppLocked() smoke test
+    {
+        const rows = readingList([
+            { is_user: false, mes: 'The brass lantern hums softly.' },
+            { is_user: true, mes: '[Direction: hide this direction]' },
+            { is_user: true, mes: '> You lift the brass key.' },
+        ]);
+        assert.equal(rows.length, 2, 'readingList must exclude directions and keep story/player passages');
+
+        const makeFinderEl = (tag) => {
+            const kids = [];
+            const listeners = new Map();
+            const classes = new Set();
+            const attrs = new Map();
+            const el = {
+                tagName: String(tag).toUpperCase(),
+                id: '',
+                className: '',
+                type: '',
+                value: '',
+                maxLength: 100,
+                hidden: false,
+                disabled: false,
+                inert: false,
+                isConnected: false,
+                scrollTop: 0,
+                clientHeight: 400,
+                dataset: {},
+                style: { height: '', top: '' },
+                children: kids,
+                parentNode: null,
+                _text: '',
+                _html: '',
+                get textContent() { return el._text; },
+                set textContent(v) { el._text = String(v ?? ''); },
+                get innerHTML() { return el._html; },
+                set innerHTML(v) { el._html = String(v ?? ''); },
+                classList: {
+                    add: (...cs) => cs.forEach((c) => classes.add(c)),
+                    remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                    toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                    contains: (c) => classes.has(c),
+                },
+                setAttribute: (k, v) => attrs.set(k, String(v)),
+                getAttribute: (k) => attrs.get(k) ?? null,
+                append(...items) {
+                    for (const item of items) {
+                        if (item && item._isFrag) {
+                            for (const c of item.children) {
+                                c.parentNode = el;
+                                kids.push(c);
+                            }
+                            item.children.length = 0;
+                        } else if (item && typeof item === 'object') {
+                            item.parentNode = el;
+                            kids.push(item);
+                        }
+                    }
+                },
+                replaceChildren(...items) {
+                    kids.length = 0;
+                    el.append(...items);
+                },
+                remove() { el.isConnected = false; },
+                focus() {},
+                getBoundingClientRect: () => ({ top: 0, bottom: 20 }),
+                getClientRects: () => [{ width: 20, height: 20 }],
+                contains: (target) => target === el || kids.includes(target),
+                addEventListener: (ev, fn) => (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn),
+                removeEventListener() {},
+                click() { el.dispatch('click', { target: el }); },
+                dispatch(ev, payload = {}) {
+                    const event = { target: el, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, ...payload };
+                    for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+                    return event;
+                },
+                querySelector: () => null,
+                querySelectorAll: () => [],
+                closest: (sel) => (sel === 'button' && el.tagName === 'BUTTON' ? el : null),
+            };
+            return el;
+        };
+
+        const gateCoverEl = { hidden: true };
+        const appEl = makeFinderEl('div');
+        appEl.id = 'app';
+        appEl.isConnected = true;
+        const winKeyListeners = [];
+        let mountedPanel = null;
+        let closeCalls = 0;
+
+        const fieldEl = makeFinderEl('input');
+        const listEl = makeFinderEl('div');
+        const detailEl = makeFinderEl('article');
+        detailEl.hidden = true;
+        const orderEl = makeFinderEl('button');
+        const clearEl = makeFinderEl('button');
+        const backEl = makeFinderEl('button');
+        backEl.hidden = true;
+        const catchupEl = makeFinderEl('button');
+        const prevEl = makeFinderEl('button');
+        const nextEl = makeFinderEl('button');
+        const closeBtnEl = makeFinderEl('button');
+        const statusEl = makeFinderEl('span');
+        const h2El = makeFinderEl('h2');
+        const controlsEl = makeFinderEl('div');
+        const stepEl = makeFinderEl('div');
+        stepEl.hidden = true;
+        const scopeAllEl = makeFinderEl('button');
+        scopeAllEl.dataset.scope = 'all';
+
+        const panelSelectors = {
+            input: fieldEl,
+            '.dep-find-scroll': listEl,
+            article: detailEl,
+            '.dep-find-order': orderEl,
+            '.dep-find-clear': clearEl,
+            '.dep-find-back': backEl,
+            '.dep-find-catchup': catchupEl,
+            '.dep-find-prev': prevEl,
+            '.dep-find-next': nextEl,
+            '.dep-find-close': closeBtnEl,
+            '[role="status"]': statusEl,
+            h2: h2El,
+            '.dep-find-controls': controlsEl,
+            '.dep-find-step': stepEl,
+        };
+
+        const bodyEl = makeFinderEl('body');
+        appEl.append = (panel) => {
+            mountedPanel = panel;
+            panel.isConnected = true;
+        };
+
+        const mockDoc = {
+            hidden: false,
+            activeElement: null,
+            body: bodyEl,
+            documentElement: { style: { getPropertyValue: () => '' } },
+            getElementById: (id) => (id === 'gateCover' ? gateCoverEl : (id === 'app' ? appEl : null)),
+            createDocumentFragment: () => ({ _isFrag: true, children: [], append(...items) { this.children.push(...items); } }),
+            createElement: (tag) => {
+                const el = makeFinderEl(tag);
+                if (tag === 'section') {
+                    el.querySelector = (sel) => panelSelectors[sel] || null;
+                    el.querySelectorAll = (sel) => (sel === '[data-scope]' ? [scopeAllEl] : []);
+                    closeBtnEl.click = () => el.dispatch('click', { target: closeBtnEl });
+                }
+                return el;
+            },
+        };
+        const mockWin = {
+            innerHeight: 800,
+            visualViewport: null,
+            addEventListener: (ev, fn) => { if (ev === 'keydown') winKeyListeners.push(fn); },
+            removeEventListener: (ev, fn) => {
+                if (ev !== 'keydown') return;
+                const i = winKeyListeners.indexOf(fn);
+                if (i >= 0) winKeyListeners.splice(i, 1);
+            },
+        };
+
+        await withMockGlobals({ document: mockDoc, window: mockWin }, () => {
+            const closeFinder = openFinder(rows, () => true, () => { closeCalls++; });
+            assert.ok(mountedPanel && mountedPanel.isConnected, 'openFinder must mount #dep_finder');
+            const firstRowBtn = listEl.children[0];
+            assert.ok(firstRowBtn && firstRowBtn.dataset.passage !== undefined);
+
+            // Unlocked: clicking passage opens detail view, back returns to list
+            mountedPanel.dispatch('click', { target: firstRowBtn });
+            assert.equal(detailEl.hidden, false, 'Unlocked click must open passage detail');
+            mountedPanel.dispatch('click', { target: backEl });
+            assert.equal(detailEl.hidden, true, 'Clicking back must return to results list');
+
+            // Locked via #gateCover: isAppLocked() blocks click & Escape
+            gateCoverEl.hidden = false;
+            mountedPanel.dispatch('click', { target: firstRowBtn });
+            assert.equal(detailEl.hidden, true, 'isAppLocked() (#gateCover visible) must block finder clicks');
+            for (const fn of [...winKeyListeners]) fn({ key: 'Escape', target: mountedPanel, preventDefault() {}, stopImmediatePropagation() {} });
+            assert.equal(closeCalls, 0, 'isAppLocked() (#gateCover visible) must block Escape close');
+            gateCoverEl.hidden = true;
+
+            // Locked via #app.inert: isAppLocked() blocks Escape
+            appEl.inert = true;
+            for (const fn of [...winKeyListeners]) fn({ key: 'Escape', target: mountedPanel, preventDefault() {}, stopImmediatePropagation() {} });
+            assert.equal(closeCalls, 0, 'isAppLocked() (#app.inert) must block Escape close');
+            appEl.inert = false;
+
+            // Unlocked again: Escape closes finder cleanly
+            for (const fn of [...winKeyListeners]) fn({ key: 'Escape', target: mountedPanel, preventDefault() {}, stopImmediatePropagation() {} });
+            assert.equal(closeCalls, 1, 'Unlocked Escape must close finder');
+            assert.equal(winKeyListeners.length, 0, 'Closing finder must remove window keydown listener');
+            closeFinder();
+        });
+    }
+});

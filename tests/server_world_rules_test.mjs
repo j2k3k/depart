@@ -2079,3 +2079,298 @@ print('PY_OK')
     assert.equal(pyCheck.status, 0, `painter.py parity check failed: ${pyCheck.stderr || pyCheck.stdout}`);
     assert.match(pyCheck.stdout, /PY_OK/);
 });
+
+test('Python painter.py unit gates: prepare_item 3-ref tweak/scene_tweak, addon_first + ref_only species-drop + plain_plural, and _WarmModelCache/loaded_model fallback_spec', async (t) => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const painterPy = path.join(rootDir, 'server', 'relay', 'painter.py');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-painter-py-gates-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // Minimal valid 1x1 PNG for ref_images and on-disk ref files
+    const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+    );
+    const miraRef = path.join(tmp, 'mira.png');
+    const speciesRef = path.join(tmp, 'puffle.png');
+    const miraLora = path.join(tmp, 'mira.safetensors');
+    const noRefLora = path.join(tmp, 'bram.safetensors');
+    fs.writeFileSync(miraRef, tinyPng);
+    fs.writeFileSync(speciesRef, tinyPng);
+    fs.writeFileSync(miraLora, Buffer.from('fake-lora-mira'));
+    fs.writeFileSync(noRefLora, Buffer.from('fake-lora-bram'));
+
+    const pyRes = spawnSync('python3', ['-c', `
+import importlib.util, os, sys, types, weakref
+
+# Provide lightweight PIL + mlx shims if unavailable so tests run without GPU/weights
+try:
+    import PIL.Image  # noqa: F401
+except ImportError:
+    pil_mod = types.ModuleType('PIL')
+    img_mod = types.ModuleType('PIL.Image')
+    class _FakeImage:
+        def __init__(self, data): self.data = data
+        def load(self): pass
+    img_mod.open = lambda bio: _FakeImage(bio.read())
+    pil_mod.Image = img_mod
+    sys.modules['PIL'] = pil_mod
+    sys.modules['PIL.Image'] = img_mod
+
+mlx_clears = 0
+fake_mlx = types.ModuleType('mlx')
+fake_mx = types.ModuleType('mlx.core')
+def _clear_cache():
+    global mlx_clears
+    mlx_clears += 1
+fake_mx.clear_cache = _clear_cache
+fake_mlx.core = fake_mx
+sys.modules['mlx'] = fake_mlx
+sys.modules['mlx.core'] = fake_mx
+
+spec = importlib.util.spec_from_file_location('painter_unit', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+mira_ref, species_ref, mira_lora, noref_lora, png_b64 = sys.argv[2:7]
+prof = mod.compile_painter_profile({})
+
+# (a) prepare_item preserves up to 3 refs on tweak and scene_tweak, respects lower max_refs, and caps pose/derive to 1
+ref_map_4 = {
+    'user/images/r1.png': png_b64,
+    'user/images/r2.png': png_b64,
+    'user/images/r3.png': png_b64,
+    'user/images/r4.png': png_b64,
+}
+tweak_raw = {
+    'id': 'tweak-3',
+    'prompt': 'Give Mira gold spectacles like Bram [ref: Mira = user/images/r1.png] [ref: Pipkin = user/images/r2.png] [ref: Bram = user/images/r3.png] [ref: Rook = user/images/r4.png]',
+    'refs': True,
+    'edit_mode': 'tweak',
+    'ref_images': ref_map_4,
+}
+prep_tweak = mod.prepare_item(tweak_raw, [], True, prof, max_refs=6)
+assert [r['name'] for r in prep_tweak['_refs']] == ['Mira', 'Pipkin', 'Bram'], prep_tweak['_refs']
+assert prep_tweak['_loras'] == ()
+assert prep_tweak['_pose_id'] is None and prep_tweak['_skip_pose_edit'] is True
+prep_tweak_cap2 = mod.prepare_item(tweak_raw, [], True, prof, max_refs=2)
+assert [r['name'] for r in prep_tweak_cap2['_refs']] == ['Mira', 'Pipkin']
+prep_tweak_noedit = mod.prepare_item(tweak_raw, [], False, prof, max_refs=6)
+assert prep_tweak_noedit['_refs'] == []
+
+scene_raw = {
+    'id': 'scene-tweak-3',
+    'prompt': 'Warm firelight on Mira and Bram [ref: Scene = user/images/r1.png] [ref: Mira = user/images/r2.png] [ref: Bram = user/images/r3.png] [ref: Rook = user/images/r4.png]',
+    'refs': True,
+    'edit_mode': 'scene_tweak',
+    'ref_images': ref_map_4,
+}
+prep_scene = mod.prepare_item(scene_raw, [], True, prof, max_refs=6)
+assert [r['name'] for r in prep_scene['_refs']] == ['Scene', 'Mira', 'Bram'], prep_scene['_refs']
+assert prep_scene['_loras'] == () and prep_scene['_skip_pose_edit'] is True
+prep_scene_cap2 = mod.prepare_item(scene_raw, [], True, prof, max_refs=2)
+assert [r['name'] for r in prep_scene_cap2['_refs']] == ['Scene', 'Mira']
+
+for single_mode in ('pose', 'derive'):
+    prep_single = mod.prepare_item(dict(tweak_raw, edit_mode=single_mode), [], True, prof, max_refs=6)
+    assert [r['name'] for r in prep_single['_refs']] == ['Mira'], f'{single_mode} must cap at 1 ref'
+
+# (b) addon_first protection + fallback, ref_only species-drop, and plain_plural substitution
+rules = [
+    {
+        'name': 'Mira',
+        'trigger': 'mira_tok',
+        'path': mira_lora,
+        'ref': mira_ref,
+        'addon_first': True,
+        'scale': 1.0,
+        'scene_scale': 0.7,
+    },
+    {
+        'name': 'Bram',
+        'trigger': 'bram_tok',
+        'path': noref_lora,
+        'addon_first': True,
+        'scale': 1.0,
+        'scene_scale': 0.7,
+    },
+    {
+        'trigger': 'puffle',
+        'ref': species_ref,
+        'ref_only': True,
+        'who': 'the puffles',
+        'plain': 'tiny golden fox-sprite',
+        'plain_plural': 'tiny golden fox-sprites',
+    },
+    {
+        'trigger': 'wisp',
+        'ref_only': True,
+        'plain': 'glowing orb',
+    },
+]
+
+# b1. Solo addon_first character stays protected on LoRA, injects trigger, and drops non-LoRA image_model
+prep_addon_solo = mod.prepare_item({
+    'id': 'addon-solo',
+    'prompt': 'Mira stands on the pier at dusk.',
+    'refs': True,
+    'image_model': {'kind': 'flux-schnell', 'path': '/fake/flux'},
+}, rules, True, prof)
+assert prep_addon_solo['_refs'] == []
+assert prep_addon_solo['refs'] is False
+assert 'image_model' not in prep_addon_solo, 'protected addon_first must drop non-LoRA image_model'
+assert prep_addon_solo['_loras'] == ((mira_lora, 1.0),)
+assert 'mira_tok, Mira' in prep_addon_solo['_paint']
+
+# b2. addon_first character WITH another tagged person + valid ref switches to ref-backed mode
+prep_addon_pair = mod.prepare_item({
+    'id': 'addon-pair',
+    'prompt': 'Mira greets Nora on the pier [ref: Nora = user/images/r1.png]',
+    'refs': True,
+    'ref_images': {'user/images/r1.png': png_b64},
+}, rules, True, prof)
+assert [r.get('name') for r in prep_addon_pair['_refs']] == ['Mira', 'Nora']
+assert prep_addon_pair['_loras'] == ()
+
+# b3. addon_first character WITHOUT valid ref stays protected on LoRA (with gentle scene_scale when another person is tagged)
+prep_addon_noref = mod.prepare_item({
+    'id': 'addon-noref',
+    'prompt': 'Bram greets Nora on the pier [ref: Nora = user/images/r1.png]',
+    'refs': True,
+    'ref_images': {'user/images/r1.png': png_b64},
+}, rules, True, prof)
+assert prep_addon_noref['_refs'] == []
+assert prep_addon_noref['_loras'] == ((noref_lora, 0.7),)
+
+# b4. ref_only species-drop: named member portrait matching species drops generic species ref
+prep_drop = mod.prepare_item({
+    'id': 'species-drop',
+    'prompt': 'Pip, a golden puffle, chases another puffle across the rug. [ref: Pip = user/images/r1.png]',
+    'refs': True,
+    'ref_images': {'user/images/r1.png': png_b64},
+}, rules, True, prof)
+assert len(prep_drop['_refs']) == 1 and prep_drop['_refs'][0]['name'] == 'Pip', prep_drop['_refs']
+prompt_drop = mod.klein_prompt(prep_drop['prompt'], prep_drop['_refs'], rules, prof, ref_tag_style='angle')
+assert 'Pip and the other puffles look like the puffle in <image1>' in prompt_drop, prompt_drop
+
+# b5. ref_only species KEPT when no named member portrait matches that species
+prep_keep_sp = mod.prepare_item({
+    'id': 'species-keep',
+    'prompt': 'Nora watches a puffle on the rug. [ref: Nora = user/images/r1.png]',
+    'refs': True,
+    'ref_images': {'user/images/r1.png': png_b64},
+}, rules, True, prof)
+assert len(prep_keep_sp['_refs']) == 2
+assert prep_keep_sp['_refs'][0]['name'] == 'Nora' and prep_keep_sp['_refs'][1].get('ref_only') is True
+
+# b6. plain_plural & default plain+'s' substitution in both no-ref prepare_item and unpictured klein_prompt
+prep_plural = mod.prepare_item({
+    'id': 'plain-plural',
+    'prompt': 'Two puffles chase one puffle beside three wisps and a wisp.',
+    'refs': False,
+}, rules, True, prof)
+assert 'Two tiny golden fox-sprites chase one tiny golden fox-sprite beside three glowing orbs and a glowing orb.' in prep_plural['_paint'], prep_plural['_paint']
+
+prompt_plural = mod.klein_prompt(
+    'Nora watches two puffles and one puffle beside two wisps. [ref: Nora = user/images/r1.png]',
+    [{'name': 'Nora', 'person': True}],
+    rules,
+    prof,
+    ref_tag_style='angle',
+)
+assert 'two tiny golden fox-sprites and one tiny golden fox-sprite beside two glowing orbs' in prompt_plural, prompt_plural
+
+# (c) _WarmModelCache.acquire and loaded_model fallback_spec handling (mocked load_custom_model, zero GPU/weights)
+class _FakeModel:
+    def __init__(self, label):
+        self.label = label
+        self.calls = []
+    def generate_image(self, **kwargs):
+        self.calls.append(kwargs)
+        return {'model': self.label, 'kwargs': kwargs}
+
+load_log = []
+fail_kinds = set()
+orig_loader = mod.load_custom_model
+def _mock_load(spec_arg, loras_arg=()):
+    kind = spec_arg.get('kind')
+    load_log.append((kind, spec_arg.get('path'), tuple(loras_arg)))
+    if kind in fail_kinds:
+        raise RuntimeError(f'load failed for {kind}')
+    return _FakeModel(kind)
+
+mod.load_custom_model = _mock_load
+try:
+    primary_spec = {'kind': 'qwen-image-2.1-turbo', 'path': None, 'quantize': 8}
+    fallback_spec = {'kind': 'z-image-turbo', 'path': '/fake/zimage', 'quantize': None}
+    other_spec = {'kind': 'flux-schnell', 'path': '/fake/flux', 'quantize': 4}
+
+    # c1. _WarmModelCache miss -> hit -> fallback_spec swap -> warm hit on fallback -> release
+    cache = mod._WarmModelCache()
+    h1, reused1 = cache.acquire(other_spec, (), fallback_spec=None)
+    assert reused1 is False and h1.spec == other_spec
+    m1_ref = weakref.ref(h1._model)
+    h1_again, reused2 = cache.acquire(other_spec, (), fallback_spec=None)
+    assert reused2 is True and h1_again is h1 and len(load_log) == 1
+
+    fail_kinds.add('qwen-image-2.1-turbo')
+    clears_before = mlx_clears
+    h_fb, reused_fb = cache.acquire(primary_spec, ((mira_lora, 1.0),), fallback_spec=fallback_spec)
+    assert reused_fb is False
+    assert h_fb.spec == fallback_spec
+    assert mlx_clears > clears_before, 'switching models must release previous Metal cache'
+    assert m1_ref() is None, 'previous model handle must drop strong reference'
+    assert load_log[-2] == ('qwen-image-2.1-turbo', None, ((mira_lora, 1.0),))
+    assert load_log[-1] == ('z-image-turbo', '/fake/zimage', ()), 'fallback_spec must load with empty loras'
+
+    # Subsequent acquire for fallback_spec hits warm cache (reused=True)
+    h_fb_hit, reused_fb_hit = cache.acquire(fallback_spec, (), fallback_spec=None)
+    assert reused_fb_hit is True and h_fb_hit is h_fb
+    fb_ref = weakref.ref(h_fb._model)
+
+    # Primary failure with fallback_spec=None raises cleanly and leaves cache empty
+    raised = False
+    try:
+        cache.acquire(primary_spec, (), fallback_spec=None)
+    except RuntimeError as exc:
+        raised = 'qwen-image-2.1-turbo' in str(exc)
+    assert raised is True and cache._handle is None
+    assert fb_ref() is None, 'evicted fallback model must be released before failing primary load'
+
+    # c2. loaded_model context manager with fallback_spec and Metal release on exit
+    clears_before_ctx = mlx_clears
+    ctx_ref = None
+    with mod.loaded_model(primary_spec, ((mira_lora, 1.0),), fallback_spec=fallback_spec) as handle:
+        assert handle.spec == fallback_spec
+        ctx_ref = weakref.ref(handle._model)
+        out = handle.generate_image(prompt='test')
+        assert out['model'] == 'z-image-turbo'
+    assert mlx_clears > clears_before_ctx, 'loaded_model exit must clear Metal cache'
+    assert ctx_ref() is None, 'loaded_model exit must drop strong model reference'
+    unloaded_err = False
+    try:
+        handle.generate_image(prompt='after')
+    except RuntimeError:
+        unloaded_err = True
+    assert unloaded_err is True
+
+    # c3. loaded_model without fallback_spec propagates load failure
+    no_fb_raised = False
+    try:
+        with mod.loaded_model(primary_spec, (), fallback_spec=None):
+            pass
+    except RuntimeError:
+        no_fb_raised = True
+    assert no_fb_raised is True
+finally:
+    mod.load_custom_model = orig_loader
+
+print('PAINTER_UNIT_OK')
+`, painterPy, miraRef, speciesRef, miraLora, noRefLora, tinyPng.toString('base64')], { encoding: 'utf8' });
+
+    assert.equal(pyRes.status, 0, `painter.py unit gate failed: ${pyRes.stderr || pyRes.stdout}`);
+    assert.match(pyRes.stdout, /PAINTER_UNIT_OK/);
+});

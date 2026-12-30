@@ -5,9 +5,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
 import { Readable } from 'node:stream';
 import {
     classifyIpAddress,
+    createPinnedRemoteTransport,
     normalizePrivateHosts,
     parsePrivateHostEntry,
     parseRemoteApiBaseUrl,
@@ -700,4 +703,736 @@ test('pentest regressions (remote-url & remote-api): trailing-dot/IDNA/CIDRs, UT
 
     await oaiEngine.close();
     await antEngine.close();
+});
+
+test('remote-url C1: makePinnedLookup & createPinnedRemoteTransport pin socket IP, block DNS rebind/mismatch, and abort 302 redirects fail-closed', async (t) => {
+    // Cover parseRemoteApiBaseUrl and resolveAndValidateEndpoint edge cases
+    assert.equal(parseRemoteApiBaseUrl('').code, 'invalid_url');
+    assert.equal(parseRemoteApiBaseUrl('ftp://api.example.com/v1').code, 'https_required');
+    assert.equal(parseRemoteApiBaseUrl('https://bad host/v1').code, 'invalid_url');
+    assert.equal(parseRemoteApiBaseUrl('http://1.1.1.1/v1').code, 'https_required');
+    assert.equal(parseRemoteApiBaseUrl('http://1.1.1.1:8080/v1', { privateHosts: ['1.1.1.1:8080'] }).code, 'https_required');
+    assert.equal(parseRemoteApiBaseUrl('https://169.254.169.254/v1').code, 'remote_blocked');
+    assert.equal(parseRemoteApiBaseUrl('https://192.168.1.50/v1').code, 'private_host_not_allowed');
+    const bareHttpsPriv = parseRemoteApiBaseUrl('https://gpu.example.ts.net/v1', { privateHosts: ['gpu.example.ts.net'] });
+    assert.equal(bareHttpsPriv.ok, true);
+    assert.equal(bareHttpsPriv.isPrivateEndpoint, true);
+    assert.equal(bareHttpsPriv.allowHttpPrivate, false);
+
+    assert.equal((await resolveAndValidateEndpoint(null)).code, 'invalid_url');
+    const ipLitParsed = parseRemoteApiBaseUrl('http://192.168.1.50:11434/v1', { privateHosts: ['192.168.1.50:11434'] });
+    const ipLitResolved = await resolveAndValidateEndpoint(ipLitParsed);
+    assert.equal(ipLitResolved.ok, true);
+    assert.deepEqual(ipLitResolved.records, [{ address: '192.168.1.50', family: 4 }]);
+    const pubParsed = parseRemoteApiBaseUrl('https://api.example.com/v1');
+    assert.equal((await resolveAndValidateEndpoint(pubParsed, { lookupImpl: async () => { throw new Error('ENOTFOUND'); } })).code, 'remote_unreachable');
+    assert.equal((await resolveAndValidateEndpoint(pubParsed, { lookupImpl: async () => [] })).code, 'remote_unreachable');
+    const singleObjResolved = await resolveAndValidateEndpoint(pubParsed, { lookupImpl: async () => ({ address: '1.1.1.1', family: 4 }) });
+    assert.equal(singleObjResolved.ok, true);
+    assert.deepEqual(singleObjResolved.records, [{ address: '1.1.1.1', family: 4 }]);
+
+    // Real local loopback HTTP server for pinned transport tests
+    let redirectTargetHits = 0;
+    const heldResponses = new Set();
+    const server = http.createServer((req, res) => {
+        if (req.url === '/v1/ok') {
+            const payload = JSON.stringify({
+                ok: true,
+                url: req.url,
+                host: req.headers.host || '',
+                auth: req.headers.authorization || '',
+            });
+            res.writeHead(200, {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+                Connection: 'keep-alive',
+            });
+            res.end(payload);
+            return;
+        }
+        if (req.url === '/v1/echo') {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                const payload = JSON.stringify({ method: req.method, body });
+                res.writeHead(200, {
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(payload),
+                    Connection: 'keep-alive',
+                });
+                res.end(payload);
+            });
+            return;
+        }
+        if (req.url === '/v1/redirect') {
+            const portNow = server.address().port;
+            res.writeHead(302, { Location: `http://example.test:${portNow}/v1/secret-target` });
+            res.end('redirecting');
+            return;
+        }
+        if (req.url === '/v1/secret-target') {
+            redirectTargetHits++;
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('SECRET');
+            return;
+        }
+        if (req.url === '/v1/slow-headers') {
+            heldResponses.add(res);
+            res.on('close', () => heldResponses.delete(res));
+            return;
+        }
+        if (req.url === '/v1/slow-body') {
+            heldResponses.add(res);
+            res.on('close', () => heldResponses.delete(res));
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.write('chunk-1');
+            return;
+        }
+        if (req.url === '/v1/reset') {
+            req.socket.destroy();
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    t.after(async () => {
+        for (const r of heldResponses) {
+            try { r.destroy(); } catch { /* ignore */ }
+        }
+        heldResponses.clear();
+        server.closeAllConnections?.();
+        await new Promise(resolve => server.close(() => resolve()));
+    });
+
+    // Bridge example.test sockets to the local loopback server while invoking the real pinnedLookup
+    const origCreateConnection = http.Agent.prototype.createConnection;
+    const origRemoteAddrDesc = Object.getOwnPropertyDescriptor(net.Socket.prototype, 'remoteAddress');
+    const pinnedConnectRecords = [];
+    let capturedPinnedLookup = null;
+    let createConnectionCalls = 0;
+    let overrideRemoteAddress = null;
+
+    http.Agent.prototype.createConnection = function patchedCreateConnection(...args) {
+        const opts = args[0];
+        if (!opts || opts.hostname !== 'example.test') {
+            return origCreateConnection.apply(this, args);
+        }
+        createConnectionCalls++;
+        const realPinnedLookup = opts.lookup;
+        capturedPinnedLookup = realPinnedLookup;
+        let socketPinnedIp = '';
+        const wrappedOpts = {
+            ...opts,
+            lookup(hostname, lopts, lcb) {
+                let cb = lcb;
+                let lookupOpts = lopts;
+                if (typeof lopts === 'function') {
+                    cb = lopts;
+                    lookupOpts = {};
+                }
+                realPinnedLookup(hostname, lookupOpts, (err, addrOrList, family) => {
+                    if (err) return cb(err);
+                    pinnedConnectRecords.push({
+                        hostname,
+                        all: Boolean(lookupOpts?.all),
+                        addrOrList,
+                        family,
+                    });
+                    socketPinnedIp = Array.isArray(addrOrList)
+                        ? String(addrOrList[0]?.address || '')
+                        : String(addrOrList || '');
+                    if (lookupOpts?.all) {
+                        cb(null, [{ address: '127.0.0.1', family: 4 }]);
+                    } else {
+                        cb(null, '127.0.0.1', 4);
+                    }
+                });
+            },
+        };
+        const sock = origCreateConnection.call(this, wrappedOpts, ...args.slice(1));
+        const forcedAddr = overrideRemoteAddress;
+        Object.defineProperty(sock, 'remoteAddress', {
+            configurable: true,
+            get() {
+                const real = origRemoteAddrDesc?.get ? origRemoteAddrDesc.get.call(this) : undefined;
+                if (!real) return undefined;
+                return forcedAddr ?? socketPinnedIp;
+            },
+        });
+        return sock;
+    };
+    t.after(() => {
+        http.Agent.prototype.createConnection = origCreateConnection;
+    });
+
+    const readNodeStream = (stream) => new Promise((resolve, reject) => {
+        const bufs = [];
+        stream.on('data', c => bufs.push(c));
+        stream.once('end', () => resolve(Buffer.concat(bufs).toString('utf8')));
+        stream.once('error', reject);
+    });
+
+    const parsed = parseRemoteApiBaseUrl(`http://example.test:${port}/v1`, { privateHosts: [`example.test:${port}`] });
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.isPrivateEndpoint, true);
+    assert.equal(parsed.allowHttpPrivate, true);
+
+    let currentRecords = [{ address: '192.168.1.50', family: 4 }];
+    let lookupCalls = 0;
+    const transport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: async () => {
+            lookupCalls++;
+            return currentRecords;
+        },
+    });
+    t.after(() => transport.destroy());
+
+    // (a) Pinned IP returned by lookupImpl is actually used on socket connect
+    const opened1 = await transport.openRequest({
+        subPath: '/ok',
+        method: 'GET',
+        headers: { Authorization: 'Bearer sk-pin-test' },
+    });
+    assert.equal(opened1.status, 200);
+    const body1 = JSON.parse(await readNodeStream(opened1.res));
+    assert.equal(body1.ok, true);
+    assert.equal(body1.url, '/v1/ok');
+    assert.equal(body1.auth, 'Bearer sk-pin-test');
+    assert.equal(lookupCalls, 1, 'lookupImpl called once; socket connect uses makePinnedLookup');
+    assert.equal(createConnectionCalls, 1);
+    assert.equal(pinnedConnectRecords.length, 1);
+    if (pinnedConnectRecords[0].all) {
+        assert.deepEqual(pinnedConnectRecords[0].addrOrList, [{ address: '192.168.1.50', family: 4 }]);
+    } else {
+        assert.equal(pinnedConnectRecords[0].addrOrList, '192.168.1.50');
+        assert.equal(pinnedConnectRecords[0].family, 4);
+    }
+
+    // Directly exercise every branch of makePinnedLookup (2-arg, single, all, family filter, ENOTFOUND)
+    assert.equal(typeof capturedPinnedLookup, 'function');
+    const pinTwoArg = await new Promise((resolve, reject) => {
+        capturedPinnedLookup('example.test', (err, addr, fam) => (err ? reject(err) : resolve({ addr, fam })));
+    });
+    assert.deepEqual(pinTwoArg, { addr: '192.168.1.50', fam: 4 });
+    const pinV4Single = await new Promise((resolve, reject) => {
+        capturedPinnedLookup('example.test', { family: 4 }, (err, addr, fam) => (err ? reject(err) : resolve({ addr, fam })));
+    });
+    assert.deepEqual(pinV4Single, { addr: '192.168.1.50', fam: 4 });
+    const pinAll = await new Promise((resolve, reject) => {
+        capturedPinnedLookup('example.test', { all: true }, (err, list) => (err ? reject(err) : resolve(list)));
+    });
+    assert.deepEqual(pinAll, [{ address: '192.168.1.50', family: 4 }]);
+    await assert.rejects(
+        () => new Promise((resolve, reject) => {
+            capturedPinnedLookup('example.test', { family: 6 }, (err, addr) => (err ? reject(err) : resolve(addr)));
+        }),
+        (err) => err?.code === 'ENOTFOUND',
+    );
+
+    // POST body + keep-alive socket reuse on same IP
+    const openedPost = await transport.openRequest({
+        subPath: 'echo',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: Buffer.from('{"hello":"world"}', 'utf8'),
+    });
+    assert.equal(openedPost.status, 200);
+    const bodyPost = JSON.parse(await readNodeStream(openedPost.res));
+    assert.equal(bodyPost.method, 'POST');
+    assert.equal(bodyPost.body, '{"hello":"world"}');
+    assert.equal(createConnectionCalls, 1, 'reused keep-alive socket when IP remained pinned');
+
+    // (b1) DNS-rebind on keep-alive reuse to a different private IP is rejected by verifySocketIp
+    currentRecords = [{ address: '10.20.30.40', family: 4 }];
+    await assert.rejects(
+        () => transport.openRequest({ subPath: '/ok', method: 'GET' }),
+        (err) => err?.code === 'remote_blocked' && /Blocked remote socket address/i.test(err.message),
+    );
+
+    // (b2) DNS-rebind second lookup to loopback/IMDS is rejected fail-closed before socket connect
+    let rebindCalls = 0;
+    const rebindTransport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: async () => {
+            rebindCalls++;
+            return rebindCalls === 1
+                ? [{ address: '192.168.1.50', family: 4 }]
+                : [{ address: '127.0.0.1', family: 4 }];
+        },
+    });
+    t.after(() => rebindTransport.destroy());
+    const rebindFirst = await rebindTransport.openRequest({ subPath: '/ok', method: 'GET' });
+    assert.equal(rebindFirst.status, 200);
+    await readNodeStream(rebindFirst.res);
+    assert.equal(rebindCalls, 1, 'first connect never triggers second DNS lookup');
+    const connectsBeforeRebind = createConnectionCalls;
+    await assert.rejects(
+        () => rebindTransport.openRequest({ subPath: '/ok', method: 'GET' }),
+        (err) => err?.code === 'remote_blocked',
+    );
+    assert.equal(rebindCalls, 2);
+    assert.equal(createConnectionCalls, connectsBeforeRebind, 'blocked rebind must not open a socket');
+
+    // (b3) Mismatched / blocked socket.remoteAddress on fresh connect is rejected fail-closed
+    for (const rogueIp of ['127.0.0.1', '10.99.99.99']) {
+        overrideRemoteAddress = rogueIp;
+        const mismatchTransport = createPinnedRemoteTransport({
+            parsed,
+            lookupImpl: async () => [{ address: '192.168.1.50', family: 4 }],
+        });
+        try {
+            await assert.rejects(
+                () => mismatchTransport.openRequest({ subPath: '/ok', method: 'GET' }),
+                (err) => err?.code === 'remote_blocked',
+            );
+        } finally {
+            overrideRemoteAddress = null;
+            mismatchTransport.destroy();
+        }
+    }
+
+    // (b4) IPv6 ULA & IPv4-mapped IPv6 canonicalIpKey + family=6 pinned lookup
+    const v6Transport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: async () => [
+            { address: '::ffff:192.168.1.50', family: 6 },
+            { address: 'fd7a:115c:a1e0::42', family: 6 },
+        ],
+    });
+    t.after(() => v6Transport.destroy());
+    const v6Res = await v6Transport.openRequest({ subPath: '/ok', method: 'GET' });
+    assert.equal(v6Res.status, 200);
+    await readNodeStream(v6Res.res);
+    const pinV6All = await new Promise((resolve, reject) => {
+        capturedPinnedLookup('example.test', { family: 6, all: true }, (err, list) => (err ? reject(err) : resolve(list)));
+    });
+    assert.equal(pinV6All.length, 2);
+
+    // (c) 302 redirect response from upstream is aborted fail-closed and never followed
+    const redirectTransport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: async () => [{ address: '192.168.1.50', family: 4 }],
+    });
+    t.after(() => redirectTransport.destroy());
+    await assert.rejects(
+        () => redirectTransport.openRequest({
+            subPath: '/redirect',
+            method: 'GET',
+            headers: { Authorization: 'Bearer sk-never-forward' },
+        }),
+        (err) => err?.code === 'remote_blocked' && err?.status === 502 && /redirect/i.test(err.message),
+    );
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(redirectTargetHits, 0, '302 redirect Location must never be requested');
+
+    // (d) Timeouts, abort propagation, reset errors, and destroy fail-closed guards
+    const slowDnsTransport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: () => new Promise(() => {}),
+    });
+    t.after(() => slowDnsTransport.destroy());
+    await assert.rejects(
+        () => slowDnsTransport.openRequest({ subPath: '/ok', connectTimeoutMs: 25 }),
+        (err) => err?.code === 'remote_timeout',
+    );
+    const dnsAbortCtl = new AbortController();
+    const dnsAbortPromise = slowDnsTransport.openRequest({ subPath: '/ok', connectTimeoutMs: 5000, signal: dnsAbortCtl.signal });
+    setTimeout(() => dnsAbortCtl.abort(), 15);
+    await assert.rejects(() => dnsAbortPromise, (err) => err?.code === 'ABORT_ERR');
+
+    let resolvePendingDns = null;
+    const destroyMidDnsTransport = createPinnedRemoteTransport({
+        parsed,
+        lookupImpl: () => new Promise(resolve => { resolvePendingDns = resolve; }),
+    });
+    const destroyMidDnsPromise = destroyMidDnsTransport.openRequest({ subPath: '/ok', connectTimeoutMs: 5000 });
+    await new Promise(r => setTimeout(r, 10));
+    destroyMidDnsTransport.destroy();
+    resolvePendingDns([{ address: '192.168.1.50', family: 4 }]);
+    await assert.rejects(() => destroyMidDnsPromise, (err) => err?.code === 'ABORT_ERR');
+    await assert.rejects(() => destroyMidDnsTransport.openRequest({ subPath: '/ok' }), (err) => err?.code === 'ABORT_ERR');
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+        () => redirectTransport.openRequest({ subPath: '/ok', signal: preAborted.signal }),
+        (err) => err?.code === 'ABORT_ERR',
+    );
+
+    // Header idle timeout and mid-request abort while waiting for response headers
+    await assert.rejects(
+        () => redirectTransport.openRequest({ subPath: '/slow-headers', connectTimeoutMs: 1000, idleTimeoutMs: 35 }),
+        (err) => err?.code === 'remote_timeout',
+    );
+    const hdrAbortCtl = new AbortController();
+    const hdrAbortPromise = redirectTransport.openRequest({ subPath: '/slow-headers', connectTimeoutMs: 1000, idleTimeoutMs: 5000, signal: hdrAbortCtl.signal });
+    setTimeout(() => hdrAbortCtl.abort(), 20);
+    await assert.rejects(() => hdrAbortPromise, (err) => err?.code === 'ABORT_ERR');
+
+    // Post-connect stream idle timeout and post-connect abort propagation
+    const slowBodyIdle = await redirectTransport.openRequest({ subPath: '/slow-body', connectTimeoutMs: 1000, idleTimeoutMs: 40 });
+    await assert.rejects(() => readNodeStream(slowBodyIdle.res), (err) => err?.code === 'remote_timeout');
+
+    const bodyAbortCtl = new AbortController();
+    const slowBodyAbort = await redirectTransport.openRequest({ subPath: '/slow-body', connectTimeoutMs: 1000, idleTimeoutMs: 5000, signal: bodyAbortCtl.signal });
+    const bodyAbortRead = readNodeStream(slowBodyAbort.res);
+    setTimeout(() => bodyAbortCtl.abort(), 20);
+    await assert.rejects(() => bodyAbortRead, (err) => err?.code === 'ABORT_ERR');
+
+    // Early response error capture via _departTakeError
+    const earlyErrRes = await redirectTransport.openRequest({ subPath: '/slow-body', connectTimeoutMs: 1000, idleTimeoutMs: 5000 });
+    const synthErr = new Error('early boom');
+    earlyErrRes.res.emit('error', synthErr);
+    assert.equal(earlyErrRes.res._departTakeError(), synthErr);
+    assert.equal(earlyErrRes.res._departTakeError(), null);
+    earlyErrRes.res.destroy();
+
+    // Upstream socket reset (non-abort req error path)
+    await assert.rejects(
+        () => redirectTransport.openRequest({ subPath: '/reset', connectTimeoutMs: 1000, idleTimeoutMs: 1000 }),
+        (err) => err && err.code !== 'ABORT_ERR',
+    );
+
+    // HTTPS transport creation and destroy guard
+    const httpsTransport = createPinnedRemoteTransport({ parsed: pubParsed, lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }] });
+    httpsTransport.destroy();
+    await assert.rejects(() => httpsTransport.openRequest({ subPath: '/models' }), (err) => err?.code === 'ABORT_ERR');
+});
+
+test('remote-api: mapRemoteUpstreamError 500/418 redaction & listModels abort, 5xx/401 mapping, overflow, and evictUser isolation', async () => {
+    const secret = 'sk-secret-value-7777';
+
+    // 1. mapRemoteUpstreamError HTTP 500 and 418 -> 502 remote_error across admin / member / Try
+    const err500AdminDetail = mapRemoteUpstreamError({
+        status: 500,
+        rawBody: JSON.stringify({ error: { message: `Upstream crash for ${secret}` } }),
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: true,
+        isTry: false,
+    });
+    assert.equal(err500AdminDetail.status, 502);
+    assert.equal(err500AdminDetail.code, 'remote_error');
+    assert.ok(err500AdminDetail.error.includes('Upstream crash for [redacted]'));
+    assert.ok(!err500AdminDetail.error.includes(secret));
+
+    const err500AdminEmpty = mapRemoteUpstreamError({
+        status: 500,
+        rawBody: '',
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: true,
+        isTry: false,
+    });
+    assert.equal(err500AdminEmpty.status, 502);
+    assert.equal(err500AdminEmpty.code, 'remote_error');
+    assert.equal(err500AdminEmpty.error, 'api.openai.com returned an error (500).');
+
+    const err500Member = mapRemoteUpstreamError({
+        status: 500,
+        rawBody: '{"error":{"message":"internal sql stack"}}',
+        apiKey: secret,
+        providerLabel: '192.168.1.50:11434',
+        isPrivateEndpoint: true,
+        isAdmin: false,
+        isTry: false,
+    });
+    assert.equal(err500Member.status, 502);
+    assert.equal(err500Member.code, 'remote_error');
+    assert.equal(err500Member.error, 'Remote story API returned an error.');
+
+    const err500Try = mapRemoteUpstreamError({
+        status: 500,
+        rawBody: '{"error":{"message":"internal detail"}}',
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: true,
+        isTry: true,
+    });
+    assert.equal(err500Try.status, 502);
+    assert.equal(err500Try.code, 'remote_error');
+    assert.equal(err500Try.error, 'Story model unavailable.');
+
+    const err418AdminDetail = mapRemoteUpstreamError({
+        status: 418,
+        rawBody: `teapot refused ${secret}`,
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: true,
+        isTry: false,
+    });
+    assert.equal(err418AdminDetail.status, 502);
+    assert.equal(err418AdminDetail.code, 'remote_error');
+    assert.ok(err418AdminDetail.error.includes('teapot refused [redacted]'));
+    assert.ok(!err418AdminDetail.error.includes(secret));
+
+    const err418AdminEmpty = mapRemoteUpstreamError({
+        status: 418,
+        rawBody: '',
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: true,
+        isTry: false,
+    });
+    assert.equal(err418AdminEmpty.status, 502);
+    assert.equal(err418AdminEmpty.code, 'remote_error');
+    assert.equal(err418AdminEmpty.error, 'api.openai.com returned an error (418).');
+
+    const err418Member = mapRemoteUpstreamError({
+        status: 418,
+        rawBody: '{"error":"teapot"}',
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: false,
+        isTry: false,
+    });
+    assert.equal(err418Member.status, 502);
+    assert.equal(err418Member.code, 'remote_error');
+    assert.equal(err418Member.error, 'Remote story API returned an error.');
+
+    const err418Try = mapRemoteUpstreamError({
+        status: 418,
+        rawBody: '{"error":"teapot"}',
+        apiKey: secret,
+        providerLabel: 'api.openai.com',
+        isAdmin: false,
+        isTry: true,
+    });
+    assert.equal(err418Try.status, 502);
+    assert.equal(err418Try.code, 'remote_error');
+    assert.equal(err418Try.error, 'Story model unavailable.');
+
+    // Additional mapRemoteUpstreamError branches (402, 404, private_host_not_allowed, unreachable)
+    assert.equal(mapRemoteUpstreamError({ status: 402, isAdmin: true }).code, 'remote_credits');
+    assert.equal(mapRemoteUpstreamError({ status: 402, isAdmin: false }).error, 'Story API is temporarily unavailable on the host.');
+    assert.equal(mapRemoteUpstreamError({ status: 402, isTry: true }).error, 'Story model unavailable.');
+    assert.equal(mapRemoteUpstreamError({ status: 404, model: 'missing-m', isAdmin: true }).code, 'remote_model_not_found');
+    assert.equal(mapRemoteUpstreamError({ status: 404, isAdmin: false }).error, 'Configured story model is unavailable on the host.');
+    assert.equal(mapRemoteUpstreamError({ status: 404, isTry: true }).error, 'Story model unavailable.');
+    const privErr = mapRemoteUpstreamError({
+        err: Object.assign(new Error('private host blocked'), { code: 'private_host_not_allowed', suggestedHostPort: 'lan.test:8000' }),
+        isAdmin: true,
+    });
+    assert.equal(privErr.status, 502);
+    assert.equal(privErr.code, 'private_host_not_allowed');
+    assert.equal(privErr.suggestedHostPort, 'lan.test:8000');
+    assert.equal(
+        mapRemoteUpstreamError({ err: Object.assign(new Error('blocked'), { code: 'remote_blocked' }), isAdmin: false }).error,
+        'Remote API endpoint is blocked by host policy.',
+    );
+    assert.equal(
+        mapRemoteUpstreamError({ err: Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }), isAdmin: true }).code,
+        'remote_unreachable',
+    );
+    assert.equal(
+        mapRemoteUpstreamError({ err: Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }), isAdmin: false }).error,
+        'Remote story API is currently unreachable.',
+    );
+
+    // 2. listModels error mapping (5xx / 401), overflow, invalid JSON, abort, and evictUser mid-listModels
+    let listMode = '500';
+    let releasePendingList = null;
+    const makeEngine = () => createRemoteEngine({
+        enabled: true,
+        provider: 'openai',
+        protocol: 'openai-chat',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: secret,
+        model: 'gpt-4.1',
+    }, {
+        transportFactory: () => ({
+            async openRequest(opts) {
+                if (opts.signal?.aborted) {
+                    const ae = new Error('Request aborted');
+                    ae.name = 'AbortError';
+                    ae.code = 'ABORT_ERR';
+                    throw ae;
+                }
+                if (listMode === '500') {
+                    return {
+                        status: 500,
+                        headers: {},
+                        res: makeMockStream([JSON.stringify({ error: { message: `Server fault ${secret}` } })]),
+                    };
+                }
+                if (listMode === '503') {
+                    return {
+                        status: 503,
+                        headers: {},
+                        res: makeMockStream(['']),
+                    };
+                }
+                if (listMode === '401') {
+                    return {
+                        status: 401,
+                        headers: {},
+                        res: makeMockStream([JSON.stringify({ error: { message: `Bad key ${secret}` } })]),
+                    };
+                }
+                if (listMode === 'oversize') {
+                    const bigChunk = 'x'.repeat(256 * 1024);
+                    return {
+                        status: 200,
+                        headers: {},
+                        res: makeMockStream(Array.from({ length: 10 }, () => bigChunk)),
+                    };
+                }
+                if (listMode === 'bad-json') {
+                    return {
+                        status: 200,
+                        headers: {},
+                        res: makeMockStream(['{not-valid-json']),
+                    };
+                }
+                if (listMode === 'private-err') {
+                    const err = new Error('Private host not allowed');
+                    err.code = 'private_host_not_allowed';
+                    err.suggestedHostPort = 'lan.test:8000';
+                    throw err;
+                }
+                if (listMode === 'hang-abortable') {
+                    return new Promise((resolve, reject) => {
+                        const onAbort = () => {
+                            const ae = new Error('Request aborted');
+                            ae.name = 'AbortError';
+                            ae.code = 'ABORT_ERR';
+                            reject(ae);
+                        };
+                        opts.signal?.addEventListener('abort', onAbort, { once: true });
+                        releasePendingList = () => {
+                            opts.signal?.removeEventListener('abort', onAbort);
+                            resolve({
+                                status: 200,
+                                headers: {},
+                                res: makeMockStream([JSON.stringify({ data: [{ id: 'gpt-4.1', context_length: 128000 }] })]),
+                            });
+                        };
+                    });
+                }
+                return {
+                    status: 200,
+                    headers: {},
+                    res: makeMockStream([JSON.stringify({ data: [{ id: 'gpt-4.1', context_length: 128000 }] })]),
+                };
+            },
+            destroy() {},
+        }),
+    });
+
+    const engine = makeEngine();
+    try {
+        // 500 -> 502 remote_error (secret redacted)
+        listMode = '500';
+        const r500 = await engine.listModels();
+        assert.equal(r500.ok, false);
+        assert.equal(r500.status, 502);
+        assert.equal(r500.code, 'remote_error');
+        assert.ok(r500.error.includes('[redacted]'));
+        assert.ok(!r500.error.includes(secret));
+
+        // Negative-cache cooldown without refresh returns 429 remote_busy
+        const rCooldown = await engine.listModels();
+        assert.equal(rCooldown.ok, false);
+        assert.equal(rCooldown.status, 429);
+        assert.equal(rCooldown.code, 'remote_busy');
+
+        // 503 with refresh -> 502 remote_error
+        listMode = '503';
+        const r503 = await engine.listModels({ refresh: true });
+        assert.equal(r503.ok, false);
+        assert.equal(r503.status, 502);
+        assert.equal(r503.code, 'remote_error');
+        assert.match(r503.error, /503/);
+
+        // 401 -> 502 remote_auth (never returns raw 401)
+        listMode = '401';
+        const r401 = await engine.listModels({ refresh: true });
+        assert.equal(r401.ok, false);
+        assert.equal(r401.status, 502);
+        assert.equal(r401.code, 'remote_auth');
+        assert.ok(!r401.error.includes(secret));
+
+        // Oversized /models (> 2 MiB) -> 502 remote_error
+        listMode = 'oversize';
+        const rBig = await engine.listModels({ refresh: true });
+        assert.equal(rBig.ok, false);
+        assert.equal(rBig.status, 502);
+        assert.equal(rBig.code, 'remote_error');
+        assert.match(rBig.error, /size limit/i);
+
+        // Invalid JSON -> 502 remote_error
+        listMode = 'bad-json';
+        const rBadJson = await engine.listModels({ refresh: true });
+        assert.equal(rBadJson.ok, false);
+        assert.equal(rBadJson.status, 502);
+        assert.equal(rBadJson.code, 'remote_error');
+        assert.match(rBadJson.error, /invalid JSON/i);
+
+        // Transport error with suggestedHostPort preserved
+        listMode = 'private-err';
+        const rPriv = await engine.listModels({ refresh: true });
+        assert.equal(rPriv.ok, false);
+        assert.equal(rPriv.status, 502);
+        assert.equal(rPriv.code, 'private_host_not_allowed');
+        assert.equal(rPriv.suggestedHostPort, 'lan.test:8000');
+
+        // Pre-aborted AbortSignal -> 499 aborted
+        const preCtl = new AbortController();
+        preCtl.abort();
+        const rPreAbort = await engine.listModels({ refresh: true, signal: preCtl.signal });
+        assert.equal(rPreAbort.ok, false);
+        assert.equal(rPreAbort.status, 499);
+        assert.equal(rPreAbort.code, 'aborted');
+
+        // Mid-flight AbortSignal -> 499 aborted
+        listMode = 'hang-abortable';
+        const midCtl = new AbortController();
+        const pMidAbort = engine.listModels({ refresh: true, signal: midCtl.signal });
+        await new Promise(r => setTimeout(r, 15));
+        midCtl.abort();
+        const rMidAbort = await pMidAbort;
+        assert.equal(rMidAbort.ok, false);
+        assert.equal(rMidAbort.status, 499);
+        assert.equal(rMidAbort.code, 'aborted');
+
+        // evictUser mid-listModels: evicting a normal user does NOT abort __models__
+        listMode = 'hang-abortable';
+        const pEvictOther = engine.listModels({ refresh: true });
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(engine.evictUser('alice'), 0, 'evicting a normal user must not abort in-flight listModels');
+        releasePendingList();
+        const rAfterOtherEvict = await pEvictOther;
+        assert.equal(rAfterOtherEvict.ok, true);
+        assert.equal(rAfterOtherEvict.cached, false);
+        assert.equal(rAfterOtherEvict.models.length, 1);
+
+        // Cache hit & refresh cooldown hit after successful listModels
+        const rCached = await engine.listModels();
+        assert.equal(rCached.ok, true);
+        assert.equal(rCached.cached, true);
+        const rRefreshCooldown = await engine.listModels({ refresh: true });
+        assert.equal(rRefreshCooldown.ok, true);
+        assert.equal(rRefreshCooldown.cached, true);
+    } finally {
+        await engine.close();
+    }
+
+    // evictUser('__models__') mid-listModels aborts the active model discovery controller cleanly
+    const engine2 = makeEngine();
+    try {
+        listMode = 'hang-abortable';
+        const pEvictModels = engine2.listModels({ refresh: true });
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(engine2.evictUser('__models__'), 1, 'evictUser("__models__") aborts active listModels controller');
+        const rEvicted = await pEvictModels;
+        assert.equal(rEvicted.ok, false);
+        assert.equal(rEvicted.status, 499);
+        assert.equal(rEvicted.code, 'aborted');
+    } finally {
+        await engine2.close();
+    }
 });

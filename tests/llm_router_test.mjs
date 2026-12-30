@@ -11,9 +11,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import express from 'express';
 import { resolveConfig } from '../server/config.mjs';
 import { defaultPainterUnloadLlm } from '../shared/lib/loopback.js';
 import { validateRemoteApiInput, computeApiTransition } from '../server/setup.mjs';
+import { registerSetupRoutes } from '../server/routes/setup-routes.mjs';
 import { createDepartServer } from '../server/app.mjs';
 import { buildSignedGateHeaders } from '../server/gate/identity.mjs';
 import { filterRemoteModels, renderAiTab } from '../web/js/tools-ai.js';
@@ -919,4 +921,458 @@ test('pentest regressions (env secrets, string privateHosts, /api/stories localO
     assert.equal(parsedErr.delta, 'Partial ');
     assert.equal(parsedErr.error, 'Rate limited');
     assert.equal(parsedErr.errorCode, 'remote_rate_limit');
+});
+
+test('setup transitions: validateRemoteApiInput enabled=false & sameTarget branches and computeApiTransition matrix', () => {
+    // 1. Invalid inputs rejected cleanly
+    assert.equal(validateRemoteApiInput(null).ok, false);
+    assert.equal(validateRemoteApiInput([]).ok, false);
+    assert.equal(validateRemoteApiInput({ enabled: true, protocol: 'invalid-proto' }).ok, false);
+    assert.equal(validateRemoteApiInput({ enabled: true, storyRoute: 'bogus' }).ok, false);
+    assert.equal(validateRemoteApiInput({ enabled: true, helperRoute: 'bogus' }).ok, false);
+    assert.equal(validateRemoteApiInput({ enabled: true, remoteTries: 'bogus' }).ok, false);
+
+    // 2. enabled: false branch returns clean disabled config (setup.mjs:1200-1221)
+    const disabled = validateRemoteApiInput({
+        enabled: false,
+        provider: 'anthropic',
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+        clearApiKey: true,
+        model: 'claude-sonnet-4-6',
+        helperModel: 'claude-haiku-4-5',
+        storyRoute: 'api',
+        helperRoute: 'api',
+        remoteTries: 'block',
+        disableLocal: true,
+        playerName: 'Rowan',
+    });
+    assert.equal(disabled.ok, true);
+    assert.equal(disabled.value.enabled, false);
+    assert.equal(disabled.value.baseUrl, '');
+    assert.equal(disabled.value.isPrivateEndpoint, false);
+    assert.equal(disabled.value.apiKey, '');
+    assert.equal(disabled.value.apiKeyProvided, false);
+    assert.equal(disabled.value.clearApiKey, true);
+    assert.equal(disabled.value.storyRoute, 'local');
+    assert.equal(disabled.value.helperRoute, 'local');
+    assert.equal(disabled.value.remoteTries, 'block');
+    assert.equal(disabled.value.disableLocal, false);
+    assert.equal(disabled.value.playerName, 'Rowan');
+
+    // 3. sameTarget branches in validateRemoteApiInput (setup.mjs:1234-1237)
+    const savedAnthropicCfg = {
+        api: {
+            enabled: true,
+            provider: 'anthropic',
+            protocol: 'anthropic',
+            baseUrl: 'https://api.anthropic.com/v1',
+            apiKey: 'sk-ant-saved-0001',
+            privateHosts: [],
+        },
+    };
+    const reuseOk = validateRemoteApiInput({
+        enabled: true,
+        provider: 'anthropic',
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+        model: 'claude-sonnet-4-6',
+    }, { currentCfg: savedAnthropicCfg });
+    assert.equal(reuseOk.ok, true, 'sameTarget with saved key and clearApiKey=false reuses key');
+    assert.equal(reuseOk.value.apiKeyProvided, false);
+
+    const clearOnSameTarget = validateRemoteApiInput({
+        enabled: true,
+        provider: 'anthropic',
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+        clearApiKey: true,
+    }, { currentCfg: savedAnthropicCfg });
+    assert.equal(clearOnSameTarget.ok, false);
+    assert.equal(clearOnSameTarget.code, 'api_key_required');
+
+    const protoMismatch = validateRemoteApiInput({
+        enabled: true,
+        provider: 'custom',
+        protocol: 'openai-chat',
+        baseUrl: 'https://api.anthropic.com/v1',
+    }, { currentCfg: savedAnthropicCfg });
+    assert.equal(protoMismatch.ok, false, 'protocol change on same baseUrl breaks sameTarget');
+    assert.equal(protoMismatch.code, 'api_key_required');
+
+    const baseMismatch = validateRemoteApiInput({
+        enabled: true,
+        provider: 'custom',
+        protocol: 'anthropic',
+        baseUrl: 'https://openrouter.ai/api/v1',
+    }, { currentCfg: savedAnthropicCfg });
+    assert.equal(baseMismatch.ok, false, 'baseUrl change with same protocol breaks sameTarget');
+    assert.equal(baseMismatch.code, 'api_key_required');
+
+    const prevDisabledCfg = {
+        api: { ...savedAnthropicCfg.api, enabled: false },
+    };
+    const prevDisabledNoKey = validateRemoteApiInput({
+        enabled: true,
+        provider: 'anthropic',
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com/v1',
+    }, { currentCfg: prevDisabledCfg });
+    assert.equal(prevDisabledNoKey.ok, false, 'prevEnabled=false breaks sameTarget even with matching baseUrl and protocol');
+    assert.equal(prevDisabledNoKey.code, 'api_key_required');
+
+    // 4. computeApiTransition sameTarget and sameAsStartup matrix (setup.mjs:1274-1279)
+    const startupApi = { baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic' };
+
+    const trSame = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic', apiKeyProvided: false, clearApiKey: false },
+    });
+    assert.deepEqual(trSame, {
+        sameTarget: true,
+        sameAsStartup: true,
+        canReuseSavedKey: true,
+        clearApiKey: false,
+        resolvedApiKey: 'sk-ant-saved-0001',
+    });
+
+    const trClear = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic', apiKeyProvided: false, clearApiKey: true },
+    });
+    assert.equal(trClear.sameTarget, true);
+    assert.equal(trClear.canReuseSavedKey, false);
+    assert.equal(trClear.clearApiKey, true);
+    assert.equal(trClear.resolvedApiKey, '');
+
+    const trNewKey = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic', apiKeyProvided: true, apiKey: 'sk-ant-new-2222', clearApiKey: false },
+    });
+    assert.equal(trNewKey.sameTarget, true);
+    assert.equal(trNewKey.canReuseSavedKey, false);
+    assert.equal(trNewKey.clearApiKey, false);
+    assert.equal(trNewKey.resolvedApiKey, 'sk-ant-new-2222');
+
+    const trProtoFlip = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://api.anthropic.com/v1', protocol: 'openai-chat', apiKeyProvided: false, clearApiKey: false },
+    });
+    assert.equal(trProtoFlip.sameTarget, false);
+    assert.equal(trProtoFlip.sameAsStartup, false);
+    assert.equal(trProtoFlip.canReuseSavedKey, false);
+    assert.equal(trProtoFlip.clearApiKey, true);
+    assert.equal(trProtoFlip.resolvedApiKey, '');
+
+    const trBaseFlip = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://openrouter.ai/api/v1', protocol: 'anthropic', apiKeyProvided: false, clearApiKey: false },
+    });
+    assert.equal(trBaseFlip.sameTarget, false);
+    assert.equal(trBaseFlip.sameAsStartup, false);
+    assert.equal(trBaseFlip.clearApiKey, true);
+    assert.equal(trBaseFlip.resolvedApiKey, '');
+
+    const trDisabledPatch = computeApiTransition({
+        currentCfg: savedAnthropicCfg,
+        startupApi,
+        patch: { enabled: false, baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic', apiKeyProvided: false, clearApiKey: false },
+    });
+    assert.equal(trDisabledPatch.sameTarget, false);
+    assert.equal(trDisabledPatch.sameAsStartup, false);
+    assert.equal(trDisabledPatch.clearApiKey, true);
+    assert.equal(trDisabledPatch.resolvedApiKey, '');
+
+    const trPrevDisabled = computeApiTransition({
+        currentCfg: prevDisabledCfg,
+        startupApi,
+        patch: { enabled: true, baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic', apiKeyProvided: false, clearApiKey: false },
+    });
+    assert.equal(trPrevDisabled.sameTarget, false);
+    assert.equal(trPrevDisabled.sameAsStartup, true);
+    assert.equal(trPrevDisabled.canReuseSavedKey, false);
+    assert.equal(trPrevDisabled.clearApiKey, true);
+    assert.equal(trPrevDisabled.resolvedApiKey, '');
+});
+
+test('setup routes Gate reauth, concurrent lock 409, and persistApiRouting error branches', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-setup-reauth-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const cfgPath = path.join(tmpDir, 'config.local.json');
+    const modelsDir = path.join(tmpDir, 'models');
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const gateSecret = 'test-gate-reauth-matrix-secret-0123456789';
+
+    fs.writeFileSync(cfgPath, JSON.stringify({
+        port: 0,
+        dataRoot: path.join(tmpDir, 'data'),
+        modelsDir,
+        kcpp: { backend: 'none' },
+        tts: { backend: 'none' },
+        painter: { provider: 'none' },
+        api: {
+            enabled: true,
+            provider: 'openrouter',
+            protocol: 'openai-chat',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            apiKey: 'sk-or-test-key-9999',
+            model: 'anthropic/claude-sonnet-4.6',
+            helperModel: 'openai/gpt-4.1-mini',
+            maxContext: 32768,
+            storyRoute: 'api',
+            helperRoute: 'api',
+            remoteTries: 'block',
+            privateHosts: [],
+        },
+        gate: { hosts: ['depart.example.ts.net'] },
+    }, null, 2), { mode: 0o600 });
+
+    const remoteCalls = [];
+    const server = await createDepartServer({
+        configPath: cfgPath,
+        port: 0,
+        disableTidy: true,
+        log: () => {},
+        relayLog: () => {},
+        gateProxySecret: gateSecret,
+        setupRemoteTransport: createMockRemoteTransport(remoteCalls),
+    });
+    const port = await server.listen();
+    t.after(() => server.close());
+
+    const adminAccount = { id: 'acc-admin', handle: 'admin', role: 'admin', username: 'admin' };
+    const adminPost = (urlPath, body, { fresh = false } = {}) => {
+        const hdrs = buildSignedGateHeaders({
+            secret: gateSecret,
+            method: 'POST',
+            originalUrl: urlPath,
+            account: adminAccount,
+            fresh,
+        });
+        return rawHttpReq(port, 'POST', urlPath, {
+            ...hdrs,
+            host: 'depart.example.ts.net',
+            origin: 'https://depart.example.ts.net',
+            'x-depart-account': 'admin',
+        }, body);
+    };
+
+    // 1. Direct Gate !gateFresh -> 403 reauth-required on apply, apply-addon, download, start-engine
+    for (const [routePath, payload] of [
+        ['/api/setup/apply', { backend: 'none' }],
+        ['/api/setup/apply-addon', { kind: 'tts', backend: 'none' }],
+        ['/api/setup/download', { target: 'koboldcpp' }],
+        ['/api/setup/start-engine', {}],
+    ]) {
+        const res = await adminPost(routePath, payload, { fresh: false });
+        assert.equal(res.status, 403, `${routePath} must require fresh Gate auth`);
+        assert.equal(res.json.needFresh, true, `${routePath} must set needFresh: true`);
+        assert.equal(res.json.code, 'reauth-required', `${routePath} must return code reauth-required`);
+    }
+
+    // 2. Live POST /api/relay/routing validation & error branches (setup-routes.mjs:1089-1132)
+    const badStoryRoute = await adminPost('/api/relay/routing', { storyRoute: 'invalid' }, { fresh: true });
+    assert.equal(badStoryRoute.status, 400);
+
+    const badHelperRoute = await adminPost('/api/relay/routing', { helperRoute: 'invalid' }, { fresh: true });
+    assert.equal(badHelperRoute.status, 400);
+
+    const emptyModel = await adminPost('/api/relay/routing', { model: '   \x00 ' }, { fresh: true });
+    assert.equal(emptyModel.status, 400);
+
+    const badTries = await adminPost('/api/relay/routing', { remoteTries: 'never' }, { fresh: true });
+    assert.equal(badTries.status, 400);
+
+    const noFields = await adminPost('/api/relay/routing', {}, { fresh: true });
+    assert.equal(noFields.status, 400);
+
+    const noLocalStory = await adminPost('/api/relay/routing', { storyRoute: 'local' }, { fresh: true });
+    assert.equal(noLocalStory.status, 400);
+
+    const noLocalHelper = await adminPost('/api/relay/routing', { helperRoute: 'local' }, { fresh: true });
+    assert.equal(noLocalHelper.status, 400);
+
+    const updateModels = await adminPost('/api/relay/routing', {
+        model: ' openai/gpt-4.1\u0007 ',
+        helperModel: ' openai/gpt-4.1-mini\u0000 ',
+    }, { fresh: true });
+    assert.equal(updateModels.status, 200);
+    assert.equal(updateModels.json.routing.model, 'openai/gpt-4.1');
+    assert.equal(updateModels.json.routing.helperModel, 'openai/gpt-4.1-mini');
+
+    // 3. Concurrent setup reconfiguration returns 409 on apply-addon, download, start-engine (setup-routes.mjs:221-222, 632-633, 729-730)
+    const cfgLockPath = path.join(tmpDir, 'config.lock.json');
+    fs.writeFileSync(cfgLockPath, JSON.stringify({
+        port: 0,
+        dataRoot: path.join(tmpDir, 'data-lock'),
+        modelsDir,
+        kcpp: { backend: 'openai-compat', host: '127.0.0.1', port: 59991, model: 'm1', protectTries: false },
+        tts: { backend: 'none' },
+        painter: { provider: 'none' },
+    }, null, 2), { mode: 0o600 });
+
+    let buildCount = 0;
+    let markPaused;
+    const pausedPromise = new Promise(r => { markPaused = r; });
+    let releaseBuild;
+    const buildGate = new Promise(r => { releaseBuild = r; });
+
+    const lockServer = await createDepartServer({
+        configPath: cfgLockPath,
+        port: 0,
+        disableTidy: true,
+        log: () => {},
+        relayLog: () => {},
+        setupFetch: async () => new Response(JSON.stringify({ object: 'list', data: [{ id: 'm2' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        }),
+        buildRelay: async () => {
+            buildCount++;
+            if (buildCount === 2) {
+                markPaused();
+                await buildGate;
+            }
+            const r = express.Router();
+            return {
+                router: r,
+                handle: {
+                    engine: { door: { active: 0, waiting: 0, holding: false, listening: true } },
+                    memory: { all: () => [] },
+                    painter: { busy: false },
+                    models: { busy: false },
+                    close: async () => {},
+                },
+            };
+        },
+    });
+    const lockPort = await lockServer.listen();
+    t.after(() => lockServer.close());
+    const lockBase = `http://127.0.0.1:${lockPort}`;
+
+    const inFlightApply = fetch(`${lockBase}/api/setup/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backend: 'openai-compat', host: '127.0.0.1', port: 59991, model: 'm2' }),
+    });
+    await pausedPromise;
+
+    const busyAddon = await fetch(`${lockBase}/api/setup/apply-addon`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'tts', backend: 'none' }),
+    });
+    assert.equal(busyAddon.status, 409, 'concurrent setup commit must reject with 409');
+
+    const busyDownload = await fetch(`${lockBase}/api/setup/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'koboldcpp' }),
+    });
+    assert.equal(busyDownload.status, 409, 'download while reconfiguring must reject with 409');
+
+    const busyStartEngine = await fetch(`${lockBase}/api/setup/start-engine`, { method: 'POST' });
+    assert.equal(busyStartEngine.status, 409, 'start-engine while reconfiguring must reject with 409');
+
+    releaseBuild();
+    assert.equal((await inFlightApply).status, 200);
+
+    // 4. Direct persistApiRouting defense-in-depth error branches (setup-routes.mjs:1083-1132)
+    let mockCfg = resolveConfig({
+        projectRoot: tmpDir,
+        ignoreConfigFile: true,
+        env: {
+            DEPART_LLM_BACKEND: 'none',
+            DEPART_API_ENABLED: '1',
+            DEPART_API_PROVIDER: 'openrouter',
+            DEPART_API_KEY: 'sk-or-unit-test',
+            DEPART_API_MODEL: 'anthropic/claude-sonnet-4.6',
+        },
+    });
+    let lockBusy = false;
+    let apiEnabledFlag = true;
+    let localAvailFlag = false;
+    const routingState = {
+        storyRoute: 'api',
+        helperRoute: 'api',
+        model: 'anthropic/claude-sonnet-4.6',
+        helperModel: '',
+        remoteTries: 'block',
+    };
+    const directApp = express();
+    const setupCtrl = registerSetupRoutes(directApp, {
+        requireAdmin: (_req, _res, next) => next(),
+        getConfig: () => mockCfg,
+        setConfig: (next) => { mockCfg = next; },
+        getRelay: () => ({
+            llm: {
+                get apiEnabled() { return apiEnabledFlag; },
+                get localAvailable() { return localAvailFlag; },
+                updateRouting(patch) {
+                    Object.assign(routingState, patch);
+                    return { status: { ...routingState } };
+                },
+            },
+        }),
+        setRelay: () => {},
+        buildRelayInstance: async () => null,
+        projectRoot: tmpDir,
+        adminOpLock: {
+            isBusy: () => lockBusy,
+            acquire: () => !lockBusy,
+            release: () => {},
+        },
+    });
+    t.after(() => setupCtrl.close());
+
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ storyRoute: 'api' }, { isTry: true }),
+        (err) => err?.status === 409 && /active Try/.test(err.message),
+    );
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ remoteTries: 'allow' }, { gateSigned: true, gateFresh: false }),
+        (err) => err?.status === 403 && err.needFresh === true && err.code === 'reauth-required',
+    );
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ remoteTries: 'auto' }, { gateSigned: true, gateFresh: false }),
+        (err) => err?.status === 403 && err.needFresh === true && err.code === 'reauth-required',
+    );
+
+    lockBusy = true;
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ model: 'openai/gpt-4.1' }),
+        (err) => err?.status === 409 && /already in progress/.test(err.message),
+    );
+    lockBusy = false;
+
+    apiEnabledFlag = false;
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ model: 'openai/gpt-4.1' }),
+        (err) => err?.status === 400 && /Remote API is not enabled/.test(err.message),
+    );
+    apiEnabledFlag = true;
+
+    localAvailFlag = false;
+    await assert.rejects(
+        () => setupCtrl.persistApiRouting({ helperRoute: 'local' }),
+        (err) => err?.status === 400 && /No local AI engine/.test(err.message),
+    );
+
+    // Valid in-memory routing update without configPath (setup-routes.mjs:1169-1170)
+    const inMem = await setupCtrl.persistApiRouting({
+        helperRoute: 'api',
+        model: 'openai/gpt-4.1',
+        helperModel: 'openai/gpt-4.1-mini',
+        remoteTries: 'allow',
+    }, { gateSigned: true, gateFresh: true });
+    assert.equal(inMem.ok, true);
+    assert.equal(inMem.persisted, false);
+    assert.equal(inMem.routing.model, 'openai/gpt-4.1');
+    assert.equal(inMem.routing.helperModel, 'openai/gpt-4.1-mini');
+    assert.equal(inMem.routing.remoteTries, 'allow');
 });

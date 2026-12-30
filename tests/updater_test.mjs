@@ -8,8 +8,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {
     assertTrustedUpdateUrl, applyUpdate, checkForUpdates, compareSemver,
-    extractTarGzSafe, parseGitHubRepo, PublicUpdateError, readInstalledState, writeInstalledState,
+    extractTarGzSafe, fetchTrusted, parseGitHubRepo, PublicUpdateError, readInstalledState, writeInstalledState,
 } from '../server/updater.mjs';
+import { fetchJsonQuiet } from '../server/util.mjs';
 import { fetchTrustedHttps } from '../server/security/boundary.mjs';
 import { isLongStreamPath } from '../server/gate/http-utils.mjs';
 import { isRelayBusy } from '../server/setup.mjs';
@@ -486,4 +487,313 @@ test('HTTP update API: Gate fresh-auth, config fail-closed, coalescing, body lim
     };
     assert.match(renderRole(true), /id="btnOpenUpdate"[\s\S]*id="aiAutoCheckUpdates" type="checkbox"\s*\/>/);
     assert.equal(renderRole(false).includes('btnOpenUpdate'), false);
+});
+
+test('E1 bounded body readers: fetchJsonQuiet and updater fetchTrusted pre-reject Content-Length, cancel overflowing streams, and handle mid-stream errors', async () => {
+    // --- Part 1: server/util.mjs fetchJsonQuiet ---
+    // (a) Content-Length pre-reject above maxBytes cancels body before reading
+    {
+        let cancelled = false;
+        let pulled = false;
+        let readerAcquired = false;
+        const stream = new ReadableStream({
+            pull(controller) {
+                pulled = true;
+                controller.enqueue(Buffer.from('{"ok":true}'));
+                controller.close();
+            },
+            cancel() {
+                cancelled = true;
+            },
+        }, { highWaterMark: 0 });
+        const origGetReader = stream.getReader.bind(stream);
+        stream.getReader = (...args) => {
+            readerAcquired = true;
+            return origGetReader(...args);
+        };
+        const res = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: 64,
+            fetchImpl: async () => ({
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-length': '200' }),
+                body: stream,
+            }),
+        });
+        assert.deepEqual(res, { ok: false, status: 200, json: null });
+        assert.equal(cancelled, true, 'oversized Content-Length must cancel response body');
+        assert.equal(readerAcquired, false, 'oversized Content-Length must not acquire reader');
+        assert.equal(pulled, false, 'oversized Content-Length must not read body stream');
+    }
+
+    // (b) Chunked stream exceeding maxBytes cancels reader and rejects cleanly
+    {
+        let cancelled = false;
+        let pulls = 0;
+        const stream = new ReadableStream({
+            pull(controller) {
+                pulls++;
+                if (pulls > 5) {
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(Buffer.alloc(30, 0x61));
+            },
+            cancel() {
+                cancelled = true;
+            },
+        });
+        const res = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: 64,
+            fetchImpl: async () => new Response(stream, { status: 200 }),
+        });
+        assert.deepEqual(res, { ok: false, status: 200, json: null });
+        assert.equal(cancelled, true, 'overflowing chunked stream must cancel reader');
+        assert.ok(pulls <= 4, 'stream reader stopped promptly after exceeding maxBytes');
+
+        // Exact maxBytes boundary succeeds
+        const exactJson = '{"ok":true}';
+        const okRes = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: Buffer.byteLength(exactJson, 'utf8'),
+            fetchImpl: async () => new Response(exactJson, { status: 200 }),
+        });
+        assert.deepEqual(okRes, { ok: true, status: 200, json: { ok: true } });
+    }
+
+    // (c) Mid-stream read error rejects cleanly without throwing
+    {
+        let step = 0;
+        const stream = new ReadableStream({
+            pull(controller) {
+                step++;
+                if (step === 1) {
+                    controller.enqueue(Buffer.from('{"partial":'));
+                } else {
+                    controller.error(new Error('ECONNRESET mid-stream'));
+                }
+            },
+        });
+        const res = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: 1024,
+            fetchImpl: async () => new Response(stream, { status: 200 }),
+        });
+        assert.deepEqual(res, { ok: false, status: 0, json: null });
+    }
+
+    // (d) Fallback res.text() path when res.body has no getReader
+    {
+        const overText = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: 32,
+            fetchImpl: async () => ({
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                body: null,
+                async text() { return JSON.stringify({ pad: 'x'.repeat(64) }); },
+            }),
+        });
+        assert.deepEqual(overText, { ok: false, status: 200, json: null });
+
+        const okText = await fetchJsonQuiet('http://127.0.0.1:1/test', {
+            maxBytes: 64,
+            fetchImpl: async () => ({
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                body: null,
+                async text() { return '{"fallback":true}'; },
+            }),
+        });
+        assert.deepEqual(okText, { ok: true, status: 200, json: { fallback: true } });
+    }
+
+    // --- Part 2: server/updater.mjs fetchTrusted / readBodyCapped ---
+    const trustedUrl = 'https://codeload.github.com/j2k3k/depart/tar.gz/main';
+
+    // (a) Content-Length pre-reject above maxBytes AND malformed non-numeric Content-Length
+    for (const badCl of ['200', 'not-a-number']) {
+        let cancelled = false;
+        let pulled = false;
+        let readerAcquired = false;
+        const stream = new ReadableStream({
+            pull(controller) {
+                pulled = true;
+                controller.enqueue(Buffer.from('data'));
+                controller.close();
+            },
+            cancel() {
+                cancelled = true;
+            },
+        }, { highWaterMark: 0 });
+        const origGetReader = stream.getReader.bind(stream);
+        stream.getReader = (...args) => {
+            readerAcquired = true;
+            return origGetReader(...args);
+        };
+        await assert.rejects(
+            () => fetchTrusted(trustedUrl, {
+                maxBytes: 64,
+                fetchImpl: async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-length': badCl }),
+                    body: stream,
+                }),
+            }),
+            (err) => err instanceof PublicUpdateError
+                && err.isPublic === true
+                && err.statusCode === 502
+                && err.message === 'Download exceeds size limit.',
+        );
+        assert.equal(cancelled, true, `Content-Length "${badCl}" must cancel body`);
+        assert.equal(readerAcquired, false, `Content-Length "${badCl}" must not acquire reader`);
+        assert.equal(pulled, false, `Content-Length "${badCl}" must pre-reject before reading`);
+    }
+
+    // (b) Chunked stream exceeding maxBytes cancels reader and throws PublicUpdateError(502)
+    {
+        let cancelled = false;
+        let pulls = 0;
+        const stream = new ReadableStream({
+            pull(controller) {
+                pulls++;
+                if (pulls > 5) {
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(Buffer.alloc(30, 0x42));
+            },
+            cancel() {
+                cancelled = true;
+            },
+        });
+        await assert.rejects(
+            () => fetchTrusted(trustedUrl, {
+                maxBytes: 64,
+                fetchImpl: async () => new Response(stream, { status: 200 }),
+            }),
+            (err) => err instanceof PublicUpdateError
+                && err.isPublic === true
+                && err.statusCode === 502
+                && err.message === 'Download exceeds size limit.',
+        );
+        assert.equal(cancelled, true, 'overflowing updater stream must cancel reader');
+        assert.ok(pulls <= 4);
+
+        // Exact maxBytes chunked stream succeeds
+        let sent = 0;
+        const exactStream = new ReadableStream({
+            pull(controller) {
+                if (sent >= 2) {
+                    controller.close();
+                    return;
+                }
+                sent++;
+                controller.enqueue(Buffer.alloc(32, 0x43));
+            },
+        });
+        const exactRes = await fetchTrusted(trustedUrl, {
+            maxBytes: 64,
+            fetchImpl: async () => new Response(exactStream, { status: 200 }),
+        });
+        assert.equal(exactRes.ok, true);
+        assert.equal(exactRes.status, 200);
+        assert.equal(exactRes.buffer.length, 64);
+    }
+
+    // (c) Mid-stream read errors map cleanly to PublicUpdateError(502)
+    {
+        let step = 0;
+        const errStream = new ReadableStream({
+            pull(controller) {
+                step++;
+                if (step === 1) controller.enqueue(Buffer.from('part-1'));
+                else controller.error(new Error('socket hang up'));
+            },
+        });
+        await assert.rejects(
+            () => fetchTrusted(trustedUrl, {
+                maxBytes: 1024,
+                fetchImpl: async () => new Response(errStream, { status: 200 }),
+            }),
+            (err) => err instanceof PublicUpdateError
+                && err.isPublic === true
+                && err.statusCode === 502
+                && err.message === 'Interrupted while downloading from GitHub.',
+        );
+
+        let stepTimeout = 0;
+        const timeoutStream = new ReadableStream({
+            pull(controller) {
+                stepTimeout++;
+                if (stepTimeout === 1) controller.enqueue(Buffer.from('part-1'));
+                else controller.error(Object.assign(new Error('timed out'), { name: 'TimeoutError' }));
+            },
+        });
+        await assert.rejects(
+            () => fetchTrusted(trustedUrl, {
+                maxBytes: 1024,
+                fetchImpl: async () => new Response(timeoutStream, { status: 200 }),
+            }),
+            (err) => err instanceof PublicUpdateError
+                && err.isPublic === true
+                && err.statusCode === 502
+                && err.message === 'Timed out while downloading from GitHub.',
+        );
+    }
+
+    // (d) Fallback res.arrayBuffer() path when res.body has no getReader
+    {
+        await assert.rejects(
+            () => fetchTrusted(trustedUrl, {
+                maxBytes: 32,
+                fetchImpl: async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: new Headers(),
+                    body: null,
+                    async arrayBuffer() { return Buffer.alloc(64); },
+                }),
+            }),
+            (err) => err instanceof PublicUpdateError
+                && err.statusCode === 502
+                && err.message === 'Download exceeds size limit.',
+        );
+
+        const okBufRes = await fetchTrusted(trustedUrl, {
+            maxBytes: 64,
+            fetchImpl: async () => ({
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                body: null,
+                async arrayBuffer() { return Buffer.from('ok-buf'); },
+            }),
+        });
+        assert.equal(okBufRes.ok, true);
+        assert.equal(okBufRes.buffer.toString('utf8'), 'ok-buf');
+    }
+
+    // (e) Connection / timeout / caller-abort errors in fetchTrusted
+    await assert.rejects(
+        () => fetchTrusted(trustedUrl, {
+            fetchImpl: async () => { throw new Error('ENETUNREACH'); },
+        }),
+        (err) => err instanceof PublicUpdateError && err.statusCode === 502 && /Could not connect to GitHub/i.test(err.message),
+    );
+    await assert.rejects(
+        () => fetchTrusted(trustedUrl, {
+            fetchImpl: async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); },
+        }),
+        (err) => err instanceof PublicUpdateError && err.statusCode === 502 && /Timed out connecting to GitHub/i.test(err.message),
+    );
+    const abortCtl = new AbortController();
+    abortCtl.abort();
+    await assert.rejects(
+        () => fetchTrusted(trustedUrl, {
+            signal: abortCtl.signal,
+            fetchImpl: async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); },
+        }),
+        (err) => err?.name === 'AbortError' && !(err instanceof PublicUpdateError),
+    );
 });
