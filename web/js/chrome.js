@@ -23,6 +23,7 @@ export function collectShellElements() {
         toolsSheet: $('toolsSheet'), sceneSheet: $('sceneSheet'), librarySheet: $('librarySheet'),
         libraryBackdrop: $('libraryBackdrop'), modalBackdrop: $('modalBackdrop'), gateCover: $('gateCover'),
         composerEls: {
+            eventOffer: $('eventOffer'), btnEventOfferOpen: $('btnEventOfferOpen'), btnEventOfferDismiss: $('btnEventOfferDismiss'),
             restingBar: $('restingBar'), composer: $('composer'), btnTakeTurn: $('btnTakeTurn'),
             btnContinue: $('btnContinue'), retryGroup: $('retryGroup'), btnRetry: $('btnRetry'),
             btnRetryMore: $('btnRetryMore'), retryPopover: $('retryPopover'), btnRetryVersions: $('btnRetryVersions'),
@@ -32,7 +33,8 @@ export function collectShellElements() {
             toneToken: $('btnToneToken'), toneTokenLabel: $('toneTokenLabel'), vibeToken: $('btnVibeToken'),
             vibeTokenLabel: $('vibeTokenLabel'), btnCueExact: $('btnCueExact'), btnSeeNsfw: $('btnSeeNsfw'),
             btnSeeCast: $('btnSeeCast'), btnCloseComposer: $('btnCloseComposer'), composerStrip: $('composerStrip'),
-            btnStripBack: $('btnStripBack'), stripBody: $('composerStripBody'), input: $('composerInput'), btnSend: $('btnSend'),
+            btnStripBack: $('btnStripBack'), stripBody: $('composerStripBody'), ideasTray: $('composerIdeasTray'),
+            inputWrap: $('composerInputWrap'), input: $('composerInput'), btnSend: $('btnSend'),
         },
     };
 }

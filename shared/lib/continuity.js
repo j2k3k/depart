@@ -459,6 +459,7 @@ export function setFact(state, subject, field, value, at, reset = false, topic =
 // Keep the bank bounded and late in the prompt. Reserve room for a
 // straddling chunk even if none of its keywords happen to match this turn.
 export function continuityBank(state, before, summary, recent, focus, select, maxWords = 450, player = '') {
+    const latestAt = (state.memories || []).reduce((hi, m) => (Number.isInteger(m?.to) && m.to > hi ? m.to : hi), before);
     const withPlayer = s => normalizeTerms(s) + (player && /\b(?:you|your|yourself)\b/i.test(s || '') ? ' ' + normalizeTerms(player) : '');
     const move = withPlayer(focus), scene = withPlayer(recent);
     // Physical details can be the whole question ("Which wrist?").
@@ -480,6 +481,7 @@ export function continuityBank(state, before, summary, recent, focus, select, ma
         // topic alone can never pull in a bystander's private information.
         const topic = f.topic && normalizeTerms(f.topic).replace(/^(?:the|a|an) /, '');
         const relevance = topic && has(move, topic) ? 10 : topic && has(scene, topic) ? 2 : 0;
+        if (personal(f.field) && priority === 2 && !relevance && !f.manual && f.at < latestAt - 20) return 0;
         return priority + relevance + (f.manual ? 8 : 0);
     };
     const lines = [], ids = [], facts = [];
@@ -510,7 +512,7 @@ export function continuityBank(state, before, summary, recent, focus, select, ma
         lines.push('- ' + m.text);
         ids.push(m.id);
     }
-    if (facts.length) lines.push('[Newer events supersede old state. Respect corrections and cards. Characters act on their own knowledge, possibly false beliefs and goals. Keep secrets until learned.]', ...facts);
+    if (facts.length) lines.push("[Newer events supersede old state. Respect corrections and cards. Characters act on what they know or believe, within the current scene's mood and pace. Background goals do not require immediate action or conflict. Keep secrets until learned.]", ...facts);
     return { ids, body: lines.join('\n') };
 }
 

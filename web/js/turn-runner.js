@@ -852,7 +852,7 @@ export function createTurnRunner({
         await runGeneration({ type: 'normal' });
     }
 
-    async function runFaithfulHelper({ systemPrompt, prompt, responseLength = 220, background = false, priority = '', signal: callerSignal = null, schema = '' }) {
+    async function runFaithfulHelper({ systemPrompt, prompt, responseLength = 220, background = false, priority = '', signal: callerSignal = null, schema = '', creative = false }) {
         const { session } = store.state;
         const helperCtrl = background ? new AbortController() : null;
         const signal = anySignal([session.controller.signal, helperCtrl?.signal, callerSignal]);
@@ -863,6 +863,7 @@ export function createTurnRunner({
             prompt,
             responseLength,
             priority: effectivePriority,
+            ...(creative ? { creative: true } : {}),
             ...buildModelContextPayload(true),
             ...(schema ? { schema } : {}),
         }, signal).then((res) => {
@@ -953,15 +954,26 @@ export function createTurnRunner({
         }
     }
 
-    async function requestIdeas() {
+    async function requestIdeas({ kind = 'moves', refresh = false, avoid = [] } = {}) {
         try {
-            const recent = store.getMessages().slice(-8).filter(m => !m.is_system).map(m => m.mes).join('\n\n').slice(-4000);
+            const meta = store.getMeta();
+            const isEvents = kind === 'events';
+            const recent = store.getMessages().slice(-8).filter(m => !m.is_system).map(m => m.mes).join('\n\n').slice(isEvents ? -3200 : -4000);
+            const sysParts = [];
+            const essentials = String(meta.essentials || '').trim().slice(0, 700);
+            if (essentials) sysParts.push(essentials);
+            if (isEvents) {
+                const summary = String(meta.storySummary || '').trim().slice(0, 500);
+                if (summary) sysParts.push(`Story so far: ${summary}`);
+            }
+            const systemPrompt = sysParts.join('\n\n') || (isEvents ? 'Offer three distinct story events.' : 'Offer three next moves.');
             const text = await runFaithfulHelper({
-                systemPrompt: store.getMeta().essentials || 'Offer three next moves.',
-                prompt: `${recent}\n\n${ideasPrompt(false)}`,
-                responseLength: 160,
+                systemPrompt,
+                prompt: `${recent}\n\n${ideasPrompt(refresh, { kind: isEvents ? 'events' : 'moves', avoid })}`,
+                responseLength: isEvents ? 200 : 160,
                 background: true,
                 priority: 'fg',
+                creative: true,
             });
             return parseMoves(text);
         } catch (err) {

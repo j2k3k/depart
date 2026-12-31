@@ -239,6 +239,15 @@ body{margin:0}
       </div>
     </div>
 
+    <!-- Opt-in zero-GPU story event nudge (shown every 4 narrator turns when enabled) -->
+    <div id="eventOffer" class="dep-event-offer" role="region" aria-label="Story event offer" hidden>
+      <span class="dep-event-offer-prompt">Shake things up?</span>
+      <div class="dep-event-offer-actions">
+        <button id="btnEventOfferOpen" class="dep-eo-btn is-primary" type="button">Events</button>
+        <button id="btnEventOfferDismiss" class="dep-eo-close" type="button" title="Dismiss event offer" aria-label="Dismiss event offer">x</button>
+      </div>
+    </div>
+
     <!-- Resting action bar -->
     <div id="restingBar" class="dep-resting-bar">
       <button id="btnTakeTurn" class="dep-act-btn dep-act-primary" type="button">
@@ -295,8 +304,11 @@ body{margin:0}
         <div id="composerStripBody" class="dep-strip-scroll"></div>
       </div>
 
+      <!-- Stacked readable Ideas tray (replaces typing box while browsing Moves or Events) -->
+      <div id="composerIdeasTray" class="dep-ideas-tray" role="region" aria-label="Story suggestions" hidden></div>
+
       <!-- Full-width open typing area with live Say lead-in or Cue Exact golden quotes -->
-      <div class="dep-input-wrap">
+      <div id="composerInputWrap" class="dep-input-wrap">
         <label class="dep-sr-only" for="composerInput">Story turn</label>
         <textarea id="composerInput" name="story_turn_prose" class="dep-textarea" rows="2" placeholder="Write, or tap Go to continue…" aria-label="Story turn" enterkeyhint="send" autocomplete="off" autocorrect="on" autocapitalize="sentences" spellcheck="true" data-form-type="other" data-lpignore="true" data-1p-ignore="true"></textarea>
         <div id="composerMirror" class="dep-input-mirror" aria-hidden="true" hidden><span id="composerLead" class="dep-grammar-lead"></span><span id="composerMirrorText" class="dep-mirror-text"></span><span id="composerTrail" class="dep-grammar-trail"></span></div>

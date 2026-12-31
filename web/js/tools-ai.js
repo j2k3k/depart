@@ -449,6 +449,10 @@ export function renderAiTab(ctx) {
         <div id="displaySettingsSlot"></div>
         <label class="dep-toggle-row"><span>Skip thinking tags</span><input type="checkbox" data-set="skipThinking" ${s.skipThinking !== false ? 'checked' : ''} /></label>
         <label class="dep-toggle-row"><span>Fresh phrasing guard</span><input type="checkbox" data-set="freshPhrasing" ${s.freshPhrasing !== false ? 'checked' : ''} /></label>
+        <div class="dep-toggle-block">
+            <label class="dep-toggle-row"><span>Offer story events</span><input type="checkbox" data-set="eventOffers" ${s.eventOffers ? 'checked' : ''} /></label>
+            <div class="dep-muted dep-text-xs dep-toggle-caption">Every few turns, ask if you want a twist, peril or surprise. Nothing happens unless you pick one.</div>
+        </div>
         <div class="dep-field">
             <label for="aiRules">Narrator Rules</label>
             <textarea id="aiRules" class="dep-input" rows="5">${escapeHtml(rulesVal)}</textarea>

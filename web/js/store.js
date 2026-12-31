@@ -30,6 +30,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     turnReminder: true,
     adaptiveLength: true,
     freshPhrasing: true,
+    eventOffers: false,
     memoryEnabled: true,
     steadyWindow: true,
     storyBuffer: true,

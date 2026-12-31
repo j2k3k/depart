@@ -11,7 +11,7 @@
  * - Tone is one-shot (resets to Natural after Go); Exchange vibe stays sticky until set Off.
  * - Without a mode selected (or after tapping the active mode OFF), Go runs Continue in 1 tap.
  */
-import { formatInput, sayLeadFor } from '../../shared/lib/text.js';
+import { classifyMessage, formatInput, sayLeadFor } from '../../shared/lib/text.js';
 import { html, raw, setHtml } from './html.js';
 import { DESKTOP_DOCK_BP } from './shortcuts.js';
 import { isAppLocked } from './gate-ui.js';
@@ -46,6 +46,10 @@ const LATER_CHOICES = [
     'A week later',
 ];
 
+const EVENT_OFFER_CADENCE = 4;
+const EVENT_OFFER_SNOOZE = 8;
+const SEEN_EVENTS_MAX = 6;
+
 export function createComposer({
     els,
     store,
@@ -62,12 +66,22 @@ export function createComposer({
     onRequestExpand,
     onTimeSkip,
     onDraftActivity = null,
+    onOfferShown = null,
     onPersistSettings,
 }) {
     let activeStrip = ''; // '' | 'mode' | 'tone' | 'vibe' | 'later' | 'ideas' | 'cast' | 'cast-mood'
     let moreTones = false;
+    let ideasKind = 'moves'; // 'moves' | 'events' (sticky per story session)
     let ideaItems = null;
+    let ideaCacheKey = '';
+    let cachedMoves = null;
+    let cachedEvents = null;
+    let seenEvents = [];
+    let snoozeUntil = 0;
     let ideasInFlight = false;
+    let ideaHoldTimer = 0;
+    let ideaHoldOrigin = null;
+    let suppressNextIdeaClick = false;
     let retryMenuOpen = false;
     let retryHoldTimer = 0;
     let suppressNextRetryClick = false;
@@ -98,9 +112,20 @@ export function createComposer({
         if (activeStrip === 'cast' || activeStrip === 'cast-mood') activeStrip = '';
     }
 
+    function resetIdeasSessionState() {
+        ideasKind = 'moves';
+        ideaItems = null;
+        ideaCacheKey = '';
+        cachedMoves = null;
+        cachedEvents = null;
+        seenEvents = [];
+        snoozeUntil = 0;
+    }
+
     store.subscribe?.(['session'], () => {
         lastSessionGen = store.state.session.generation;
         resetSeeCast();
+        resetIdeasSessionState();
     });
 
     function measureLeadWidth(leadEl, lead) {
@@ -135,19 +160,81 @@ export function createComposer({
         }, 400);
     }
 
-    function lastNarratorInfo() {
+    function storyTurnSummary() {
         const lines = store.state.session.lines;
-        let sawUser = false;
-        for (let i = lines.length - 1; i >= 1; i--) {
+        let narratorCount = 0;
+        let turnsSinceEvent = 0;
+        let lastNarrator = null;
+        let prevUser = null;
+        let sawUserAfterNarrator = false;
+        for (let i = 1; i < lines.length; i++) {
             const m = lines[i];
             if (!m || m.is_system) continue;
             if (m.is_user) {
-                sawUser = true;
-                continue;
+                prevUser = m;
+                sawUserAfterNarrator = true;
+            } else {
+                narratorCount++;
+                const prevUserDirection = !!prevUser && classifyMessage(prevUser) === 'direction';
+                turnsSinceEvent = prevUserDirection ? 0 : turnsSinceEvent + 1;
+                lastNarrator = {
+                    index: i - 1,
+                    swipes: Array.isArray(m.swipes) ? m.swipes.length : 1,
+                    prevUserDirection,
+                };
+                prevUser = null;
+                sawUserAfterNarrator = false;
             }
-            return { index: i - 1, isLast: !sawUser, swipes: Array.isArray(m.swipes) ? m.swipes.length : 1 };
         }
-        return null;
+        if (lastNarrator) lastNarrator.isLast = !sawUserAfterNarrator;
+        return { narratorCount, turnsSinceEvent, lastNarrator };
+    }
+
+    function passageCacheKey(narrator) {
+        return narrator ? `${narrator.index}:${narrator.swipes}` : '';
+    }
+
+    function syncIdeaCache(narrator) {
+        const key = passageCacheKey(narrator);
+        if (key === ideaCacheKey) return key;
+        ideaCacheKey = key;
+        cachedMoves = null;
+        cachedEvents = null;
+        if (!ideasInFlight) {
+            ideaItems = null;
+            if (activeStrip === 'ideas') activeStrip = '';
+        }
+        return key;
+    }
+
+    function recordSeenEvents(items) {
+        for (const item of items) {
+            const t = String(item?.text || '').trim();
+            if (!t) continue;
+            seenEvents = [...seenEvents.filter(x => x !== t), t].slice(-SEEN_EVENTS_MAX);
+        }
+    }
+
+    function renderEventOffer(summary, { hasOpen, composerOpen, turnBusy, hasDraft }) {
+        const offerEl = els.eventOffer;
+        if (!offerEl) return;
+        const s = store.activeSettings();
+        const show = Boolean(
+            s.eventOffers
+            && hasOpen
+            && !composerOpen
+            && !turnBusy
+            && !hasDraft
+            && !store.state.draftText.trim()
+            && summary.lastNarrator?.isLast
+            && !summary.lastNarrator.prevUserDirection
+            && summary.turnsSinceEvent >= EVENT_OFFER_CADENCE
+            && summary.turnsSinceEvent % EVENT_OFFER_CADENCE === 0
+            && summary.narratorCount >= snoozeUntil,
+        );
+        const wasHidden = offerEl.hidden !== false;
+        offerEl.hidden = !show;
+        if (show && wasHidden) onOfferShown?.();
     }
 
     function currentMode() {
@@ -273,11 +360,15 @@ export function createComposer({
 
     function renderStrip(mode, hasDraft, seePreview) {
         const stripOpen = !!activeStrip;
+        const ideasOpen = activeStrip === 'ideas';
         if (els.composerFooter) els.composerFooter.hidden = stripOpen;
         if (els.composerStrip) {
             els.composerStrip.hidden = !stripOpen;
             if (els.composerStrip.dataset) els.composerStrip.dataset.strip = activeStrip || '';
         }
+        if (els.ideasTray) els.ideasTray.hidden = !ideasOpen;
+        if (els.inputWrap) els.inputWrap.hidden = ideasOpen;
+        if (!ideasOpen) clearIdeaHold();
         els.modeTrigger?.setAttribute('aria-expanded', String(activeStrip === 'mode'));
         els.toneToken?.setAttribute('aria-expanded', String(activeStrip === 'tone'));
         els.vibeToken?.setAttribute('aria-expanded', String(activeStrip === 'vibe'));
@@ -297,7 +388,7 @@ export function createComposer({
         const vibe = store.state.sayExchange || '';
         const canExpand = hasDraft && mode !== 'see';
         const ideasSig = activeStrip === 'ideas'
-            ? (ideaItems === null ? 'loading' : ideaItems.map(i => `${i.mode}:${i.text}`).join('|'))
+            ? `${ideasKind}|${ideaItems === null ? 'loading' : ideaItems.map(i => `${i.mode}:${i.tag || ''}:${i.text}`).join('|')}`
             : '';
         const castSig = seeCast.buildStripSig(activeStrip, seePreview);
         const sig = `${activeStrip}|${mode}|${tone}|${vibe}|${moreTones ? 1 : 0}|${canExpand ? 1 : 0}|${ideasInFlight ? 1 : 0}|${ideasSig}|${castSig}`;
@@ -328,13 +419,27 @@ export function createComposer({
                 ${LATER_CHOICES.map(label => html`<button type="button" class="dep-strip-chip" data-later="${label}">${label}</button>`)}
                 <button type="button" class="dep-strip-chip" data-later="__custom">Custom…</button>`);
         } else if (activeStrip === 'ideas') {
-            if (ideaItems === null) {
-                setHtml(els.stripBody, html`<span class="dep-muted dep-strip-status">Thinking of ideas…</span>`);
-            } else if (!ideaItems.length) {
-                setHtml(els.stripBody, html`<span class="dep-muted dep-strip-status">No suggestions right now.</span>`);
-            } else {
-                setHtml(els.stripBody, html`
-                    ${ideaItems.map(idea => html`<button type="button" class="dep-strip-chip" data-idea="${idea.text}" data-idea-mode="${idea.mode || 'do'}">${idea.text}</button>`)}`);
+            setHtml(els.stripBody, html`
+                <button type="button" class="dep-strip-chip ${ideasKind === 'moves' ? 'is-active' : ''}" data-idea-kind="moves" aria-pressed="${ideasKind === 'moves' ? 'true' : 'false'}"${ideasInFlight ? raw(' disabled') : ''}>Moves</button>
+                <button type="button" class="dep-strip-chip ${ideasKind === 'events' ? 'is-active' : ''}" data-idea-kind="events" aria-pressed="${ideasKind === 'events' ? 'true' : 'false'}"${ideasInFlight ? raw(' disabled') : ''}>Events</button>
+                <button type="button" class="dep-strip-chip dep-strip-refresh" data-strip-act="ideas-refresh"${ideasInFlight ? raw(' disabled') : ''}>New</button>`);
+            if (els.ideasTray) {
+                if (ideaItems === null) {
+                    setHtml(els.ideasTray, html`<div class="dep-ideas-status dep-muted">${ideasKind === 'events' ? 'Thinking of events...' : 'Thinking of ideas...'}</div>`);
+                } else if (!ideaItems.length) {
+                    setHtml(els.ideasTray, html`<div class="dep-ideas-status dep-muted">No suggestions right now.</div>`);
+                } else {
+                    setHtml(els.ideasTray, html`
+                        <div class="dep-ideas-list">
+                            ${ideaItems.map(idea => {
+                                const m = idea.mode || (idea.tag ? 'cue' : 'do');
+                                const kicker = idea.tag || (m === 'say' ? 'Say' : 'Do');
+                                const cls = idea.tag ? `is-${idea.tag.toLowerCase()}` : (m === 'say' ? 'is-say' : 'is-do');
+                                return html`<button type="button" class="dep-idea-card ${cls}" data-idea="${idea.text}" data-idea-mode="${m}"><span class="dep-idea-kicker">${kicker}</span><span class="dep-idea-text">${idea.text}</span></button>`;
+                            })}
+                        </div>
+                        <div class="dep-ideas-hint">Tap to play, hold to edit</div>`);
+                }
             }
         } else if (activeStrip === 'cast' || activeStrip === 'cast-mood') {
             const res = seeCast.renderStrip(activeStrip, els.stripBody, seePreview);
@@ -348,7 +453,7 @@ export function createComposer({
 
         if (prevKind !== activeStrip) {
             els.stripBody.scrollLeft = 0;
-            if (activeStrip !== 'cast') {
+            if (activeStrip !== 'cast' && activeStrip !== 'ideas') {
                 els.stripBody.querySelector?.('.is-active')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
             }
         }
@@ -371,7 +476,8 @@ export function createComposer({
         const hasDraft = !!els.input.value.trim();
 
         // Resting bar
-        const narrator = lastNarratorInfo();
+        const summary = storyTurnSummary();
+        const narrator = summary.lastNarrator;
         const canRefine = hasOpen && !!narrator?.isLast && !turnBusy;
         const hasVersions = hasOpen && (narrator?.swipes || 1) > 1 && !turnBusy;
         if ((!canRefine && !hasVersions) || composerOpen) retryMenuOpen = false;
@@ -408,10 +514,13 @@ export function createComposer({
         if (session.generation !== lastSessionGen) {
             lastSessionGen = session.generation;
             resetSeeCast();
+            resetIdeasSessionState();
         } else if (lastRenderedMode === 'see' && mode !== 'see') {
             resetSeeCast();
         }
         lastRenderedMode = mode;
+        syncIdeaCache(narrator);
+        renderEventOffer(summary, { hasOpen, composerOpen, turnBusy, hasDraft });
 
         if (store.state.sayTone && !TONE_LABELS.has(store.state.sayTone)) store.state.sayTone = '';
         if (store.state.sayExchange && !VIBE_LABELS.has(store.state.sayExchange)) store.state.sayExchange = '';
@@ -514,8 +623,51 @@ export function createComposer({
         autoSize(true);
     }
 
+    function clearIdeaHold() {
+        if (ideaHoldTimer) {
+            clearTimeout(ideaHoldTimer);
+            ideaHoldTimer = 0;
+        }
+        ideaHoldOrigin = null;
+    }
+
+    function editIdeaCard(idea, ideaMode) {
+        const m = ideaMode === 'talk' ? 'say' : (ideaMode || 'do');
+        lastActiveMode = m;
+        store.updateSetting('mode', m);
+        if (m === 'cue') store.state.cueExact = false;
+        els.input.value = idea;
+        store.saveDraft(els.input.value);
+        activeStrip = '';
+        render();
+        autoSize(true);
+        try { els.input.focus({ preventScroll: true }); } catch { els.input.focus(); }
+        viewport?.sync?.();
+    }
+
+    function playIdeaCard(idea, ideaMode) {
+        const { session } = store.state;
+        if (isTurnBusy() || !session.avatar || !session.file) return;
+        const m = ideaMode === 'talk' ? 'say' : (ideaMode || 'do');
+        const submitMode = m === 'cue' ? 'direct' : m;
+        if (!formatInput(idea, submitMode, store.getMessages()).text) return;
+        const exchange = (m === 'say' && store.activeSettings().rulesEnabled !== false)
+            ? (store.state.sayExchange || '')
+            : '';
+        if (m === 'say') store.state.sayTone = '';
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = 0;
+        activeStrip = '';
+        store.clearDraft();
+        els.input.value = '';
+        autoSize(true);
+        close();
+        onSubmit?.({ mode: submitMode, text: idea, tone: '', exchange });
+    }
+
     function close() {
         flushDraftSave();
+        clearIdeaHold();
         seeCast.cancelDebounce();
         store.state.composerOpen = false;
         activeStrip = '';
@@ -560,6 +712,59 @@ export function createComposer({
         onSubmit?.({ mode: submitMode, text, tone, exchange, ...(overrides ? { seeOverrides: overrides } : {}) });
     }
 
+    async function fetchIdeasFor(kind, { refresh = false } = {}) {
+        if (ideasInFlight || isTurnBusy()) return;
+        const { session } = store.state;
+        if (!session.avatar || !session.file) return;
+        const gen = session.generation;
+        const targetKind = kind === 'events' ? 'events' : 'moves';
+        ideasKind = targetKind;
+        const key = syncIdeaCache(storyTurnSummary().lastNarrator);
+        const cached = targetKind === 'events' ? cachedEvents : cachedMoves;
+        if (!refresh && cached) {
+            ideaItems = cached;
+            activeStrip = 'ideas';
+            render();
+            return;
+        }
+        ideasInFlight = true;
+        ideaItems = null;
+        activeStrip = 'ideas';
+        render();
+        try {
+            const ideas = await onRequestIdeas?.({
+                kind: targetKind,
+                refresh,
+                avoid: targetKind === 'events' ? seenEvents : [],
+            }) || [];
+            if (store.isCurrent(gen) && passageCacheKey(storyTurnSummary().lastNarrator) === key) {
+                if (ideas.length) {
+                    if (targetKind === 'events') {
+                        cachedEvents = ideas;
+                        recordSeenEvents(ideas);
+                    } else {
+                        cachedMoves = ideas;
+                    }
+                }
+                if (activeStrip === 'ideas' && ideasKind === targetKind) {
+                    ideaItems = ideas;
+                    render();
+                }
+            }
+        } finally {
+            ideasInFlight = false;
+            if (store.isCurrent(gen)) render();
+        }
+    }
+
+    function openEvents() {
+        if (isTurnBusy() || !store.state.session.file) return;
+        const { narratorCount } = storyTurnSummary();
+        if (narratorCount > 0) snoozeUntil = Math.max(snoozeUntil, narratorCount + 1);
+        open(false);
+        void fetchIdeasFor('events');
+    }
+
     async function handleIdeasOrExpand() {
         if (ideasInFlight || isTurnBusy()) return;
         const { session } = store.state;
@@ -587,20 +792,7 @@ export function createComposer({
             }
             return;
         }
-        ideasInFlight = true;
-        ideaItems = null;
-        activeStrip = 'ideas';
-        render();
-        try {
-            const ideas = await onRequestIdeas?.() || [];
-            if (activeStrip === 'ideas' && store.isCurrent(gen)) {
-                ideaItems = ideas;
-                render();
-            }
-        } finally {
-            ideasInFlight = false;
-            if (store.isCurrent(gen)) render();
-        }
+        await fetchIdeasFor(ideasKind);
     }
 
     // Keep iOS keyboard up when tapping tokens, strip chips, or ? help link
@@ -613,6 +805,15 @@ export function createComposer({
     footerLeftEl?.addEventListener('scroll', syncStripOverflow, { passive: true });
 
     // Event wiring
+    els.btnEventOfferOpen?.addEventListener('click', () => {
+        retryMenuOpen = false;
+        openEvents();
+    });
+    els.btnEventOfferDismiss?.addEventListener('click', () => {
+        const { narratorCount } = storyTurnSummary();
+        snoozeUntil = narratorCount + EVENT_OFFER_SNOOZE;
+        render();
+    });
     els.btnTakeTurn.addEventListener('click', () => {
         retryMenuOpen = false;
         open(true);
@@ -721,7 +922,13 @@ export function createComposer({
             render();
             return;
         }
-        const { mode: clickedMode, tone, vibe, later, idea, ideaMode, stripAct } = btn.dataset;
+        const { mode: clickedMode, tone, vibe, later, ideaKind, stripAct } = btn.dataset;
+
+        if (ideaKind !== undefined) {
+            if (ideasInFlight) return;
+            void fetchIdeasFor(ideaKind);
+            return;
+        }
 
         if (clickedMode !== undefined) {
             const cur = currentMode();
@@ -756,18 +963,6 @@ export function createComposer({
             onTimeSkip?.(later === '__custom' ? null : later);
             return;
         }
-        if (idea !== undefined) {
-            const m = ideaMode === 'talk' ? 'say' : (ideaMode || 'do');
-            lastActiveMode = m;
-            store.updateSetting('mode', m);
-            els.input.value = idea;
-            store.saveDraft(els.input.value);
-            activeStrip = '';
-            render();
-            autoSize(true);
-            els.input.focus();
-            return;
-        }
         if (stripAct === 'more-tones') {
             moreTones = !moreTones;
             render();
@@ -783,12 +978,65 @@ export function createComposer({
         }
         if (stripAct === 'ideas') {
             void handleIdeasOrExpand();
+            return;
+        }
+        if (stripAct === 'ideas-refresh') {
+            if (ideasInFlight) return;
+            void fetchIdeasFor(ideasKind, { refresh: true });
         }
     });
 
-    // Tap outside footer/strip closes only the strip (never kills keyboard or composer)
+    // Stacked Ideas tray: tap to play immediately, hold (420ms) or right-click / Shift+click to edit
+    els.ideasTray?.addEventListener('pointerdown', (e) => {
+        if (e.button && e.button !== 0) return;
+        const btn = e.target?.closest?.('button[data-idea]');
+        if (!btn) return;
+        clearIdeaHold();
+        suppressNextIdeaClick = false;
+        ideaHoldOrigin = { x: e.clientX ?? 0, y: e.clientY ?? 0 };
+        const { idea, ideaMode } = btn.dataset;
+        ideaHoldTimer = setTimeout(() => {
+            ideaHoldTimer = 0;
+            ideaHoldOrigin = null;
+            suppressNextIdeaClick = true;
+            editIdeaCard(idea, ideaMode);
+        }, 420);
+    });
+    els.ideasTray?.addEventListener('pointermove', (e) => {
+        if (!ideaHoldTimer || !ideaHoldOrigin) return;
+        const dx = (e.clientX ?? 0) - ideaHoldOrigin.x;
+        const dy = (e.clientY ?? 0) - ideaHoldOrigin.y;
+        if (Math.hypot(dx, dy) > 10) clearIdeaHold();
+    });
+    els.ideasTray?.addEventListener('pointerup', clearIdeaHold);
+    els.ideasTray?.addEventListener('pointerleave', clearIdeaHold);
+    els.ideasTray?.addEventListener('pointercancel', clearIdeaHold);
+    els.ideasTray?.addEventListener('contextmenu', (e) => {
+        const btn = e.target?.closest?.('button[data-idea]');
+        if (!btn) return;
+        e.preventDefault();
+        clearIdeaHold();
+        if (suppressNextIdeaClick) return;
+        editIdeaCard(btn.dataset.idea, btn.dataset.ideaMode);
+    });
+    els.ideasTray?.addEventListener('click', (e) => {
+        clearIdeaHold();
+        const btn = e.target?.closest?.('button[data-idea]');
+        if (!btn) return;
+        if (suppressNextIdeaClick) {
+            suppressNextIdeaClick = false;
+            return;
+        }
+        if (e.shiftKey) {
+            editIdeaCard(btn.dataset.idea, btn.dataset.ideaMode);
+            return;
+        }
+        playIdeaCard(btn.dataset.idea, btn.dataset.ideaMode);
+    });
+
+    // Tap outside footer/strip/ideas tray closes only the strip (never kills keyboard or composer)
     globalThis.document?.addEventListener('pointerdown', (e) => {
-        if (activeStrip && !e.target.closest?.('#composerStrip, #composerFooter')) {
+        if (activeStrip && !e.target.closest?.('#composerStrip, #composerFooter, #composerIdeasTray')) {
             activeStrip = '';
             render();
         }
@@ -881,5 +1129,5 @@ export function createComposer({
         }
     });
 
-    return { render, open, close, closePopover, clearInput, autoSize };
+    return { render, open, openEvents, close, closePopover, clearInput, autoSize };
 }

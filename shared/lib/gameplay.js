@@ -286,8 +286,8 @@ function scenePace(turn) {
         if (/\b(?:next morning|days? later|hours? later|meanwhile|back at|used to|recall(?:s|ed)?|remember(?:s|ed)?|imagine[sd]?)\b/i.test(line)) break;
         if (/\b(?:surrenders?|lower(?:s|ed)? (?:their|his|her|the) (?:wand|sword|weapon)s?|battle (?:ends|is over)|fighting (?:ends|stops|ceases)|last (?:shot|enemy|attacker) (?:fades|falls)|all clear|danger (?:has )?pass(?:es|ed)|bandages? (?:his|her|the|your) wound)\b/i.test(line)) return rhythms.aftermath;
         if (/\b(?:lunges? at|charges? (?:at|toward)|dodges?|parries|deflects?|under fire|takes? cover|(?:blade|sword|arrow|curse|spell|shot|bolt)s? (?:flies|fly|strikes?|hits?|hurtles?|slashes?|whizzes?|splinters?|ricochets?|crashes?|slams?)|blades? clash|fire[sd]? (?:back|at))\b/i.test(line)) return rhythms.danger;
-        if (/\b(?:unseen|muffled (?:footsteps|steps|voices)|footsteps (?:approach|draw|stop|echo)|holds? (?:her|his|your|their) breath|shadow (?:moves|shifts|passes)|handle (?:turns|rattles)|something stirs)\b/i.test(line)) return rhythms.suspense;
         if (/\b(?:confides?|confesses?|whispers?|quietly admits?|holds? (?:his|her|your|their) hand|leans? (?:in|closer)|voice (?:softens|breaks)|wipes? away (?:the |her |his )?tears)\b/i.test(line)) return rhythms.quiet;
+        if (/\b(?:unseen|muffled (?:footsteps|steps|voices)|footsteps (?:approach|draw|stop|echo)|holds? (?:her|his|your|their) breath|shadow (?:moves|shifts|passes)|handle (?:turns|rattles)|something stirs)\b/i.test(line)) return rhythms.suspense;
         if (/\b(?:comes? into view|opens? (?:out )?onto|emerges? (?:into|from)|reaches? the (?:summit|shore|edge|ridge))\b/i.test(line)) return rhythms.discovery;
     }
     return '';
@@ -302,7 +302,7 @@ export function sceneGuidance(turn, { fresh = true, hasNote = false, qwen4TalkLe
         parts.push('The previous instruction is complete. The player stays silent and still. Never decide, act, feel or speak for the player.');
         parts.push(stalled
             ? 'The scene repeated a beat. Start with what an existing character actually does next. Carry the pending action through to its immediate result, including what it reveals. If the choice belongs to the player, clarify what is at stake and leave it open. Keep the mood and pace. No new interruption or time jump.'
-            : 'Pick up from the last line. Show one new, concrete action or discovery by another character or a change in the surroundings. Leave pending choices open. End on that change, without a countdown, a restatement or a description of waiting.');
+            : "Pick up from the last line. Advance the current moment with one concrete action, remark, or small detail from who or what is already here, at the scene's current mood and stakes. No new interruption. Leave pending choices open, without a countdown, a restatement or a description of waiting.");
     } else if (turn.observation && /\blisten\b/i.test(turn.playerText)) {
         parts.push('Limit the sensory evidence to sounds the player can hear from here. If speech is audible, include the words they can make out. Respect silence and distance. Stop before the player reacts.');
     } else if (turn.observation) {
@@ -359,9 +359,24 @@ export function readExpansion(raw, mode) {
     return text;
 }
 
-export function ideasPrompt(refresh) {
+const EVENT_TAGS = { peril: 'Peril', twist: 'Twist', surprise: 'Surprise' };
+
+export function ideasPrompt(refresh, { kind = 'moves', avoid = [] } = {}) {
+    const cleanAvoid = Array.isArray(avoid)
+        ? avoid.map(s => String(s || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(-6)
+        : [];
+    if (kind === 'events') {
+        return [
+            '[Pause narration. Offer three distinct story events that happen to the scene rather than player moves.',
+            'Ground each in the current setting, characters, or visible objects. Leave the player reaction and choices unwritten. Avoid spoilers or contradicting established facts.',
+            'Give one Peril (an immediate threat or complication), one Twist (a sudden revelation or reversal), and one Surprise (an unexpected arrival, discovery, or welcome opportunity).',
+            refresh ? 'Try less obvious developments using a different detail of the scene.' : '',
+            cleanAvoid.length ? `Avoid repeating: ${cleanAvoid.join('; ')}.` : '',
+            'Return three lines, up to 18 words each. Begin each with Peril |, Twist |, or Surprise | followed by a concrete stage direction. No commentary.]',
+        ].filter(Boolean).join(' ');
+    }
     return [
-        '[Pause narration. Offer three genuinely different next moves from the player’s viewpoint.',
+        "[Pause narration. Offer three genuinely different next moves from the player's viewpoint.",
         'Ground each in something currently within reach or known to the player. Respect their last choice, capabilities, companions and supplies.',
         'Give them different aims, such as learning something, changing a relationship or acting on an opportunity. Avoid spoilers, invented resources, guaranteed results and moves already completed.',
         'If someone is present, include one exact line to say. Alone, use actions.',
@@ -374,19 +389,21 @@ export function parseMoves(raw) {
     const clean = stripThinkingTags(raw);
     const moves = [], seen = new Set();
     for (const line of clean.split('\n')) {
-        const match = line.match(/^\s*(?:[-*•]|\d+[.)])?\s*[*_]*(do|say|talk)[*_]*\s*[|:–—-]\s*(.+)$/i);
+        const match = line.match(/^\s*(?:[-*\u2022]|\d+[.)])?\s*[*_]*(do|say|talk|peril|twist|surprise)[*_]*\s*[|:\u2013\u2014-]\s*(.+)$/i);
         if (!match) continue;
         const rawMode = match[1].toLowerCase();
-        const mode = rawMode === 'talk' ? 'do' : rawMode;
+        const tag = EVENT_TAGS[rawMode] || '';
+        const mode = tag ? 'cue' : (rawMode === 'talk' ? 'do' : rawMode);
         let text = stripPairedQuotes(match[2].replace(/^[\s*_]+|[\s*_]+$/g, ''));
         if (mode === 'do') text = text.replace(/^>?\s*you\s+/i, '').replace(/\.$/, '');
         const key = text.toLowerCase().replace(/[.!?]+$/, '');
-        if (!key || seen.has(key) || text.length > 110 || /^[\/>\[]|[<>|]/.test(text)) continue;
+        const maxLen = mode === 'cue' ? 150 : 110;
+        if (!key || seen.has(key) || text.length > maxLen || /^[\/>\[]|[<>|]/.test(text)) continue;
         seen.add(key);
-        moves.push({ mode, text: text.charAt(0).toUpperCase() + text.slice(1) });
+        moves.push({ mode, ...(tag ? { tag } : {}), text: text.charAt(0).toUpperCase() + text.slice(1) });
         if (moves.length === 3) break;
     }
-    if (moves.length || /^\s*(?:[-*•]|\d+[.)])?\s*[*_]*(?:do|say|talk)[*_]*\s*[|:]/im.test(clean)) return moves;
+    if (moves.length || /^\s*(?:[-*\u2022]|\d+[.)])?\s*[*_]*(?:do|say|talk|peril|twist|surprise)[*_]*\s*[|:]/im.test(clean)) return moves;
     // Some local models still give the older unlabelled list of actions.
     return parseIdeas(clean).filter(text => !/^[\/>\[]|[<>|]/.test(text)).map(text => ({ mode: 'do', text }));
 }

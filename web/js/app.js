@@ -275,6 +275,7 @@ const composer = createComposer({
         if (chosen) turnRunner.submitPlayerTurn({ mode: 'direct', text: `Skip ahead to ${chosen}.` });
     },
     onDraftActivity: () => continueBuf.cancel(),
+    onOfferShown: () => { if (renderer.isNearBottom?.(60)) renderer.scrollToBottom(false); },
     onPersistSettings: () => { void persistSettings(); },
     onRequestIdeas: turnRunner.requestIdeas, onRequestExpand: turnRunner.requestExpand,
 });

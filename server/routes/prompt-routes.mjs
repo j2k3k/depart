@@ -642,7 +642,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                     systemPrompt: sysText,
                     prompt: promptText,
                     responseLength,
-                    temperature: 0.15,
+                    temperature: b.creative ? 0.8 : 0.15,
                     jsonMode: wantJson,
                     modelName,
                     ctx: { user, role, avatar, chat: file, tryId },

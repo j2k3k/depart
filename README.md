@@ -62,7 +62,7 @@
     <td width="50%" valign="top">
       <img src="web/assets/guide/12-composer.jpg" alt="Reading view with passage version switcher, floating Voice Mini-Player, and open Composer in Say mode with Whisper tone and Banter vibe" width="100%">
       <h3>Four ways to play</h3>
-      <p>Act with Do, speak with tone in Say, steer or write verbatim prose with Cue, or paint the moment with See. Or just tap Continue. Undo, redo, retry with a note, and compare versions on any passage.</p>
+      <p>Act with Do, speak with tone in Say, steer or write verbatim prose with Cue, or paint the moment with See. Or tap Continue, or invite a Peril, Twist, or Surprise from the Ideas tray (tap to play, hold to edit) with optional turn-based event offers. Undo, redo, retry with a note, and compare versions on any passage.</p>
     </td>
     <td width="50%" valign="top">
       <img src="web/assets/guide/13-forks-tries.jpg" alt="Stories Library showing an active ephemeral Try card and an expanded grouped Fork Tree beneath the parent story" width="100%">

@@ -29,9 +29,10 @@ import { createTurnRunner } from '../web/js/turn-runner.js';
 import { createPersistenceController } from '../web/js/persistence.js';
 import { createContinuityController } from '../web/js/continuity-ui.js';
 import { createExtrasController } from '../web/js/extras.js';
-import { readExpansion, parseMoves, sceneGuidance, sceneForTurn } from '../shared/lib/gameplay.js';
-import { findStoryNames, mentionSentences, recapText, parseMemoryOutput, forkMetadata, jumpPrefix, MEMORY_REPLY_TOKENS } from '../shared/lib/memory.js';
-import { setFact, currentFacts, summaryAt, invalidateRange, readContinuity, writeManualSummary, refreshRecap } from '../shared/lib/continuity.js';
+import { readExpansion, ideasPrompt, parseMoves, sceneGuidance, sceneForTurn } from '../shared/lib/gameplay.js';
+import { findStoryNames, mentionSentences, recapText, parseMemoryOutput, forkMetadata, jumpPrefix, selectMemories, MEMORY_REPLY_TOKENS } from '../shared/lib/memory.js';
+import { setFact, currentFacts, continuityBank, summaryAt, invalidateRange, readContinuity, writeManualSummary, refreshRecap } from '../shared/lib/continuity.js';
+import { buildStoryRequest } from '../shared/prompt-builder.mjs';
 import { readCardDraft } from '../shared/lib/cards.js';
 import { substituteMacros, scanStoryCards } from '../shared/story-cards.mjs';
 import { createContinueBuffer } from '../shared/lib/prediction.js';
@@ -7237,4 +7238,374 @@ test('boot dedup, deferred listStories, and composer onDraftActivity speculative
     const bootSrc = appSrc.slice(appSrc.indexOf('async function boot()'));
     assert.equal(bootSrc.includes('refreshImageModels'), false, 'boot() must not duplicate painter.refreshImageModels()');
     assert.equal(bootSrc.includes('checkRelayRecovery'), false, 'boot() must not duplicate chrome.checkRelayRecovery()');
+});
+
+test('Part 0: continuityBank drops stale off-topic scene-only personal facts while preserving move, topic, recent, and manual invariants', async () => {
+    const baseState = {
+        memories: [
+            {
+                id: 'm1',
+                from: 0,
+                to: 10,
+                text: 'Earlier at the outer dock, Bram suspected smugglers hid a cipher ledger.',
+                changes: [
+                    { subject: 'Bram', field: 'unaware', topic: 'cipher ledger', value: 'does not know the ferryman hid it' },
+                    { subject: 'Bram', field: 'belief', topic: 'marsh raiders', value: 'thinks marsh raiders are watching the cove' },
+                    { subject: 'Bram', field: 'goal', value: 'confront the marsh raiders at dusk' },
+                    { subject: 'Bram', field: 'condition', value: 'splinted left wrist' },
+                ],
+            },
+            {
+                id: 'm2',
+                from: 11,
+                to: 45,
+                text: 'They moved inland to the boathouse.',
+                changes: [
+                    { subject: 'Bram', field: 'knowledge', topic: 'kettle', value: 'knows the brass kettle leaks at the spout' },
+                ],
+            },
+        ],
+        factEdits: [
+            { subject: 'Bram', field: 'goal', value: 'keep the harbour lantern lit', at: 5, manual: true },
+        ],
+    };
+
+    // 1. Stale off-topic scene-only personal facts dropped even when windowStart (before) === 0
+    const calm = continuityBank(baseState, 0, '', 'Rain patters on the roof. Bram pours tea quietly.', '', selectMemories, 450, 'Traveler');
+    assert.equal(calm.body.includes('marsh raiders'), false, 'stale off-topic scene-only belief must be dropped');
+    assert.equal(calm.body.includes('cipher ledger'), false, 'stale off-topic scene-only unaware row must be dropped');
+    assert.equal(calm.body.includes('confront the marsh raiders'), false, 'stale unpinned scene-only goal must be dropped');
+    assert.equal(calm.body.includes('keep the harbour lantern lit'), true, 'manual pinned goal must be kept at any age');
+    assert.equal(calm.body.includes('brass kettle leaks'), true, 'recent scene-only personal fact (within 20 passages) must be kept');
+    assert.equal(calm.body.includes('splinted left wrist'), true, 'non-personal physical condition must stay active');
+    assert.match(calm.body, /Background goals do not require immediate action or conflict/);
+
+    // 2. Same stale unaware row kept immediately when its topic appears in recent scene (relevance = 2)
+    const sceneTopic = continuityBank(baseState, 0, '', 'Bram glances at the cipher ledger on the table.', '', selectMemories, 450, 'Traveler');
+    assert.equal(sceneTopic.body.includes('cipher ledger'), true, 'stale unaware row must stay protected when topic is in recent scene');
+
+    // 3. Same stale unaware row kept when topic appears in player move (bystander-privacy, relevance = 10)
+    const moveTopic = continuityBank(baseState, 0, '', 'Bram sits by the stove.', '> You mention the cipher ledger.', selectMemories, 450, 'Traveler');
+    assert.equal(moveTopic.body.includes('cipher ledger'), true, 'stale unaware row must stay protected when topic is in player move');
+
+    // 4. Stale personal fact kept when player directly addresses the character in focus (priority = 4)
+    const moveSubject = continuityBank(baseState, 0, '', 'Rain patters.', '> You ask Bram what still worries him.', selectMemories, 450, 'Traveler');
+    assert.equal(moveSubject.body.includes('marsh raiders'), true, 'move-matched character facts remain available when player asks directly');
+
+    // 5. Quiet beats win over ambiguous suspense cues ("holds her breath") and Continue uses calm wording
+    const quietTurn = sceneForTurn([
+        { is_user: false, mes: 'Mara leans in close and holds her breath, her hand resting lightly over yours.' },
+    ], 'normal');
+    const quietGuide = sceneGuidance(quietTurn);
+    assert.match(quietGuide, /Avoid a new interruption/);
+    assert.equal(quietGuide.includes('sharpen the uncertainty'), false, 'quiet cues must beat suspense on holds her breath');
+    assert.match(quietGuide, /No new interruption\./);
+    assert.equal(quietGuide.includes('Show one new, concrete action or discovery'), false);
+
+    // 6. Prompt-level buildStoryRequest validation on calm scene + stale depth-1 threats + Continue
+    const built = await buildStoryRequest({
+        chat: [
+            { is_user: false, mes: 'Rain patters on the slate roof. Bram sets two mugs down by the hearth.' },
+        ],
+        chatMetadata: {
+            depart: {
+                playerName: 'Traveler',
+                memories: [
+                    {
+                        id: 'old',
+                        from: 0,
+                        to: 8,
+                        text: 'Old patrol note.',
+                        changes: [
+                            { subject: 'Bram', field: 'belief', topic: 'outer reef', value: 'believes raiders hide at the outer reef' },
+                            { subject: 'Bram', field: 'goal', value: 'ambush the patrol on the outer reef' },
+                        ],
+                    },
+                    {
+                        id: 'recent',
+                        from: 9,
+                        to: 48,
+                        text: 'They settled in at the boathouse for the night.',
+                        changes: [],
+                    },
+                ],
+                factEdits: [],
+            },
+        },
+        generationType: 'normal',
+        maxContext: 8192,
+        maxTokens: 300,
+        settings: { rulesEnabled: true, memoryEnabled: true, length: 'auto', turnReminder: true },
+        modelName: 'test-model',
+        apiType: 'koboldcpp',
+        countTokens: (t) => Math.ceil(String(t || '').length / 4),
+    });
+    const fullPrompt = String(built.params?.prompt || '');
+    assert.equal(fullPrompt.includes('outer reef'), false, 'assembled Continue prompt must omit stale off-topic depth-1 threats');
+    assert.equal(fullPrompt.includes('Show one new, concrete action or discovery'), false, 'assembled Continue prompt must not force external disruptions');
+    assert.match(fullPrompt, /No new interruption\./);
+});
+
+test('Option B: Ideas Events prompt/parser, spoiler-safe helper payload, and zero-GPU bottom nudge lifecycle', async () => {
+    // 1. ideasPrompt + parseMoves support Peril / Twist / Surprise -> Cue without prefix
+    const evPrompt = ideasPrompt(false, { kind: 'events', avoid: ['A lantern cracks in the wind'] });
+    assert.match(evPrompt, /Peril \|, Twist \|, or Surprise \|/);
+    assert.match(evPrompt, /Avoid repeating: A lantern cracks in the wind\./);
+
+    const parsed = parseMoves([
+        'Peril | A plank gives way under the supply cart on the outer pier.',
+        'Twist | The harbour ledger seal turns out to be counterfeit.',
+        'Surprise | A lantern skiff hails from the fog with fresh provisions.',
+    ].join('\n'));
+    assert.deepEqual(parsed, [
+        { mode: 'cue', tag: 'Peril', text: 'A plank gives way under the supply cart on the outer pier.' },
+        { mode: 'cue', tag: 'Twist', text: 'The harbour ledger seal turns out to be counterfeit.' },
+        { mode: 'cue', tag: 'Surprise', text: 'A lantern skiff hails from the fog with fresh provisions.' },
+    ]);
+
+    // 2. turnRunner.requestIdeas sends creative:true and public-only context (never private facts)
+    const helperCalls = [];
+    const trStore = createStore({ storage: null });
+    trStore.beginSession({
+        avatar: 'Depart Narrator.png',
+        file: 'Harbor',
+        lines: [
+            {
+                chat_metadata: {
+                    depart: {
+                        essentials: 'Coastal watch station.',
+                        storySummary: 'A quiet night by the pier.',
+                        memories: [{
+                            id: 'm1',
+                            from: 0,
+                            to: 2,
+                            text: 'Secret plot.',
+                            changes: [{ subject: 'Bram', field: 'knowledge', topic: 'secret key', value: 'Bram secretly stole the vault key' }],
+                        }],
+                    },
+                },
+            },
+            { is_user: false, mes: 'Rain steadies against the slate roof.' },
+        ],
+    });
+    const trOpts = makeTurnRunnerOptions({
+        store: trStore,
+        api: {
+            helper: async (payload) => {
+                helperCalls.push(payload);
+                return { text: 'Twist | The brass bell rings once on its own.' };
+            },
+        },
+    });
+    const tr = createTurnRunner(trOpts);
+    const evItems = await tr.requestIdeas({ kind: 'events', avoid: ['Old event'] });
+    assert.equal(helperCalls.length, 1);
+    assert.equal(helperCalls[0].creative, true);
+    assert.equal(helperCalls[0].priority, 'fg');
+    assert.match(helperCalls[0].systemPrompt, /Coastal watch station/);
+    assert.match(helperCalls[0].systemPrompt, /Story so far: A quiet night by the pier/);
+    assert.equal(helperCalls[0].systemPrompt.includes('stole the vault key'), false, 'requestIdeas must never leak private continuity facts');
+    assert.equal(helperCalls[0].prompt.includes('stole the vault key'), false, 'requestIdeas prompt must never leak private continuity facts');
+    assert.equal(evItems[0]?.tag, 'Twist');
+    assert.equal(evItems[0]?.mode, 'cue');
+
+    // 3. Composer Option B nudge, keyboard-down openEvents, snooze, draft suppression, Cue prefill, and Try isolation
+    const { createComposer } = await import('../web/js/composer.js');
+    await withMockGlobals({ document: { activeElement: null, addEventListener() {} } }, async () => {
+        const storage = makeMemoryStorage();
+        const store = createStore({ storage });
+        const makeLines = (narratorCount, { lastDirection = false } = {}) => {
+            const lines = [{ chat_metadata: { depart: { title: 'Harbor' } } }];
+            for (let i = 1; i <= narratorCount; i++) {
+                if (i > 1) {
+                    lines.push({
+                        is_user: true,
+                        mes: (lastDirection && i === narratorCount) ? '[Direction: A bell rings.]' : `> You step forward (${i}).`,
+                        extra: { depart: (lastDirection && i === narratorCount) ? 'direction' : 'action' },
+                    });
+                }
+                lines.push({ is_user: false, mes: `Passage ${i}.`, swipes: [`Passage ${i}.`] });
+            }
+            return lines;
+        };
+        store.beginSession({ avatar: 'Depart Narrator.png', file: 'Harbor', lines: makeLines(4) });
+        const els = makeComposerEls();
+        let focusCalls = 0;
+        let draftCancelCalls = 0;
+        let offerShownCalls = 0;
+        els.input.focus = () => { focusCalls++; };
+        const ideaRequests = [];
+        const submitted = [];
+        const comp = createComposer({
+            els,
+            store,
+            viewport: { sync() {}, isKeyboardOpen: () => false },
+            onSubmit: (payload) => { submitted.push(payload); },
+            onDraftActivity: () => { draftCancelCalls++; },
+            onOfferShown: () => { offerShownCalls++; },
+            onRequestIdeas: async (req) => {
+                ideaRequests.push(req);
+                if (req?.kind === 'events') {
+                    return [
+                        { mode: 'cue', tag: 'Peril', text: 'A plank gives way under the cart.' },
+                        { mode: 'cue', tag: 'Twist', text: 'The ledger seal is counterfeit.' },
+                    ];
+                }
+                return [{ mode: 'do', text: 'Check the rope lashings' }];
+            },
+        });
+
+        // Default eventOffers is false -> hidden even on narratorCount 4
+        comp.render();
+        assert.equal(store.activeSettings().eventOffers, false);
+        assert.equal(els.eventOffer.hidden, true);
+
+        // Enable eventOffers -> visible on turn 4, calls onOfferShown once
+        store.updateSetting('eventOffers', true);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, false);
+        assert.equal(offerShownCalls, 1);
+
+        // Suppressed when unsent draft exists
+        store.state.draftText = 'Half typed';
+        comp.render();
+        assert.equal(els.eventOffer.hidden, true);
+        store.state.draftText = '';
+        els.input.value = '';
+        comp.render();
+        assert.equal(els.eventOffer.hidden, false);
+
+        // Regression: [Direction: ...] resets cadence; 4 subsequent Continue passages MUST show the nudge!
+        const dirThenContinues = [
+            { chat_metadata: { depart: { title: 'Harbor' } } },
+            { is_user: false, mes: 'Opening.', swipes: ['Opening.'] },
+            { is_user: true, mes: '[Direction: A bell rings.]', extra: { depart: 'direction' } },
+            { is_user: false, mes: 'Reply to direction.', swipes: ['Reply to direction.'] },
+        ];
+        store.state.session.lines = [...dirThenContinues];
+        comp.render();
+        assert.equal(els.eventOffer.hidden, true, 'hidden on immediate reply to [Direction: ...]');
+        for (let c = 1; c <= 4; c++) {
+            dirThenContinues.push({ is_user: false, mes: `Continue ${c}.`, swipes: [`Continue ${c}.`] });
+            store.state.session.lines = [...dirThenContinues];
+            comp.render();
+            assert.equal(els.eventOffer.hidden, c < 4, `Continue #${c} after direction must ${c < 4 ? 'hide' : 'show'} nudge`);
+        }
+
+        // Restore 4-passage story for nudge/tray interaction checks
+        store.state.session.lines = makeLines(4);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, false);
+
+        // Tap [Events] on nudge -> opens stacked tray inside composer (hides inputWrap, keeps keyboard down), cancels /predict
+        els.btnEventOfferOpen.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(store.state.composerOpen, true);
+        assert.equal(focusCalls, 0, 'nudge [Events] must open composer without popping iOS keyboard');
+        assert.equal(draftCancelCalls, 1, 'nudge [Events] must cancel speculative /predict');
+        assert.equal(els.eventOffer.hidden, true);
+        assert.equal(els.ideasTray.hidden, false, 'stacked Ideas tray must be visible');
+        assert.equal(els.inputWrap.hidden, true, 'typing box must hide while picking from stacked tray');
+        assert.equal(ideaRequests.length, 1);
+        assert.equal(ideaRequests[0].kind, 'events');
+        assert.match(els.stripBody.innerHTML, /data-idea-kind="events"[^>]*aria-pressed="true"/);
+        assert.match(els.stripBody.innerHTML, /data-strip-act="ideas-refresh"/);
+        assert.match(els.ideasTray.innerHTML, /dep-idea-card is-peril/);
+        assert.match(els.ideasTray.innerHTML, /Tap to play, hold to edit/);
+
+        // Tap [New] reroll button -> fetches fresh events with avoid: seenEvents
+        els.stripBody.dispatch('click', {
+            target: { closest: () => ({ dataset: { stripAct: 'ideas-refresh' } }) },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(ideaRequests.length, 2);
+        assert.equal(ideaRequests[1].refresh, true);
+        assert.deepEqual(ideaRequests[1].avoid, [
+            'A plank gives way under the cart.',
+            'The ledger seal is counterfeit.',
+        ]);
+
+        // Closing without picking a card must NOT re-show the nudge on the same passage (snoozeUntil = 5)
+        comp.close();
+        assert.equal(els.eventOffer.hidden, true);
+        assert.equal(els.ideasTray.hidden, true);
+        assert.equal(els.inputWrap.hidden, false);
+
+        // Short tap on an Event card -> plays immediately via onSubmit({ mode: 'direct' })
+        comp.openEvents();
+        await Promise.resolve();
+        await Promise.resolve();
+        const perilTarget = { closest: () => ({ dataset: { idea: 'A plank gives way under the cart.', ideaMode: 'cue' } }) };
+        els.ideasTray.dispatch('click', { target: perilTarget });
+        assert.equal(submitted.length, 1);
+        assert.deepEqual(submitted[0], {
+            mode: 'direct',
+            text: 'A plank gives way under the cart.',
+            tone: '',
+            exchange: '',
+        });
+        assert.equal(store.state.composerOpen, false, 'short tap submits and closes composer');
+
+        // Long press (420ms hold) on an Event card -> edits in Cue (Guide) with focus, suppresses trailing click
+        store.state.cueExact = true;
+        comp.openEvents();
+        await Promise.resolve();
+        await Promise.resolve();
+        els.ideasTray.dispatch('pointerdown', { button: 0, clientX: 100, clientY: 200, target: perilTarget });
+        await new Promise(r => setTimeout(r, 450));
+        els.ideasTray.dispatch('pointerup', { target: perilTarget });
+        els.ideasTray.dispatch('click', { target: perilTarget });
+        assert.equal(submitted.length, 1, 'long press must NOT submit on trailing click');
+        assert.equal(store.activeSettings().mode, 'cue');
+        assert.equal(store.state.cueExact, false, 'long-pressing an Event card must force Guide mode (cueExact = false)');
+        assert.equal(els.input.value, 'A plank gives way under the cart.');
+        assert.equal(els.ideasTray.hidden, true);
+        assert.equal(els.inputWrap.hidden, false);
+        assert.equal(focusCalls, 1, 'long press focuses composer input for editing');
+
+        // Contextmenu (right-click) on a card also opens edit without submitting
+        store.clearDraft();
+        els.input.value = '';
+        comp.openEvents();
+        await Promise.resolve();
+        await Promise.resolve();
+        let prevented = false;
+        els.ideasTray.dispatch('contextmenu', {
+            target: { closest: () => ({ dataset: { idea: 'The ledger seal is counterfeit.', ideaMode: 'cue' } }) },
+            preventDefault: () => { prevented = true; },
+        });
+        assert.equal(prevented, true);
+        assert.equal(submitted.length, 1);
+        assert.equal(els.input.value, 'The ledger seal is counterfeit.');
+        assert.equal(focusCalls, 2);
+        store.clearDraft();
+        els.input.value = '';
+        comp.close();
+
+        // Turn 8 becomes eligible again -> tap [x] to snooze 8 turns (hidden on 8 & 12, re-appears on 16)
+        store.state.session.lines = makeLines(8);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, false);
+        els.btnEventOfferDismiss.click();
+        assert.equal(els.eventOffer.hidden, true);
+        store.state.session.lines = makeLines(12);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, true, 'dismiss snooze must last 8 narrator turns');
+        store.state.session.lines = makeLines(16);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, false, 'offer resumes after 8-turn snooze');
+
+        // Undo back to turn 15 hides offer immediately
+        store.state.session.lines = makeLines(15);
+        comp.render();
+        assert.equal(els.eventOffer.hidden, true);
+
+        // Try isolation: toggling eventOffers during a Try only writes to trySettingsOverlay, never saved settings
+        store.beginSession({ avatar: 'Depart Narrator.png', file: 'Try1', tryId: 'try-events-1', lines: makeLines(4) });
+        store.updateSetting('eventOffers', false);
+        assert.equal(store.activeSettings().eventOffers, false);
+        assert.equal(store.state.settings.eventOffers, true, 'Try toggle must not mutate persisted settings');
+    });
 });

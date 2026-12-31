@@ -1474,6 +1474,71 @@ body.dep-has-toast .dep-latest-btn {
   color: var(--dep-danger);
 }
 
+/* Opt-in zero-GPU story event nudge (sits inside Row 3 above resting bar) */
+.dep-event-offer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-height: 36px;
+  padding: 4px 7px 4px 11px;
+  border-radius: 13px;
+  background: var(--dep-glass-strong);
+  border: 1px solid var(--dep-selection-edge);
+  box-shadow: var(--dep-shadow-sm);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.dep-event-offer-prompt {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--dep-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dep-event-offer-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.dep-eo-btn {
+  appearance: none;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--dep-border);
+  background: var(--dep-tint-3);
+  color: var(--dep-text);
+  font: 600 11.5px/1 var(--dep-sans);
+  cursor: pointer;
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+.dep-eo-btn.is-primary {
+  border-color: var(--dep-selection-edge);
+  background: var(--dep-selected);
+  color: var(--dep-accent);
+}
+.dep-eo-close {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--dep-border-faint);
+  background: transparent;
+  color: var(--dep-muted);
+  font: 600 13px/1 var(--dep-sans);
+  cursor: pointer;
+  touch-action: manipulation;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 /* Split thumb-zone Retry button + upward popover */
 .dep-retry-group {
   position: relative;
@@ -1825,6 +1890,78 @@ body.dep-has-toast .dep-latest-btn {
   white-space: nowrap;
   padding: 0 4px;
 }
+.dep-strip-refresh {
+  margin-left: auto;
+  color: var(--dep-muted);
+}
+
+/* Stacked readable Ideas tray inside #composer (replaces typing box while picking Moves or Events) */
+.dep-ideas-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+.dep-ideas-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dep-idea-card {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--dep-border-faint);
+  border-left: 3px solid var(--dep-border);
+  background: var(--dep-tint-2);
+  color: var(--dep-text);
+  font: 450 13.5px/1.38 var(--dep-sans);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.dep-idea-card:active {
+  background: var(--dep-tint-3);
+  border-color: var(--dep-selection-edge);
+}
+.dep-idea-card.is-peril { border-left-color: var(--dep-danger); }
+.dep-idea-card.is-twist { border-left-color: var(--dep-accent); }
+.dep-idea-card.is-surprise { border-left-color: var(--dep-try); }
+.dep-idea-card.is-say { border-left-color: var(--dep-accent); }
+.dep-idea-card.is-do { border-left-color: var(--dep-border-soft); }
+.dep-idea-kicker {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dep-muted);
+}
+.dep-idea-card.is-peril .dep-idea-kicker { color: var(--dep-danger); }
+.dep-idea-card.is-twist .dep-idea-kicker { color: var(--dep-accent); }
+.dep-idea-card.is-surprise .dep-idea-kicker { color: var(--dep-try); }
+.dep-idea-card.is-say .dep-idea-kicker { color: var(--dep-accent); }
+.dep-idea-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.dep-ideas-hint {
+  font-size: 11px;
+  color: var(--dep-muted);
+  text-align: center;
+  padding: 1px 4px 0;
+}
+.dep-ideas-status {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 13px;
+}
 
 .dep-send-btn {
   appearance: none;
@@ -2068,6 +2205,15 @@ select option { background: var(--dep-surface); color: var(--dep-text); }
   border: 1px solid var(--dep-border);
 }
 .dep-toggle-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--dep-accent); }
+.dep-toggle-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dep-toggle-caption {
+  padding: 0 4px;
+  line-height: 1.38;
+}
 
 /* ---------- Modal ---------- */
 .dep-modal-backdrop {

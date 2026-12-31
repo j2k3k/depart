@@ -680,6 +680,7 @@ export function makeMockEl(tag = 'div') {
 /** Full element map required by `createComposer({ els })`. */
 export function makeComposerEls() {
     return {
+        eventOffer: makeMockEl(), btnEventOfferOpen: makeMockEl('button'), btnEventOfferDismiss: makeMockEl('button'),
         restingBar: makeMockEl(), composer: makeMockEl(), btnTakeTurn: makeMockEl('button'),
         btnContinue: makeMockEl('button'), retryGroup: makeMockEl(), btnRetry: makeMockEl('button'),
         btnRetryMore: makeMockEl('button'), retryPopover: makeMockEl(), btnRetryVersions: makeMockEl('button'),
@@ -689,7 +690,7 @@ export function makeComposerEls() {
         toneToken: makeMockEl('button'), toneTokenLabel: makeMockEl('span'), vibeToken: makeMockEl('button'),
         vibeTokenLabel: makeMockEl('span'), btnCueExact: makeMockEl('button'), btnSeeNsfw: makeMockEl('button'),
         btnCloseComposer: makeMockEl('button'), composerStrip: makeMockEl(), btnStripBack: makeMockEl('button'),
-        stripBody: makeMockEl(), input: makeMockEl('textarea'), btnSend: makeMockEl('button'),
+        stripBody: makeMockEl(), ideasTray: makeMockEl(), inputWrap: makeMockEl(), input: makeMockEl('textarea'), btnSend: makeMockEl('button'),
     };
 }
 
