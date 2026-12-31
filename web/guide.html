@@ -36,7 +36,7 @@
       <h1 class="dep-about-title">User Guide</h1>
       <p class="dep-about-lead">Every button, play mode, tone token, Story Tool tab, voice &amp; painting studio, keyboard shortcut, Gate screen, config option, and CLI command — searchable in real time.</p>
       <div class="dep-about-meta">
-        <span class="dep-chip" id="guideVersion">v0.1.13</span>
+        <span class="dep-chip" id="guideVersion">v0.1.14</span>
         <span class="dep-chip">15 Chapters</span>
         <span class="dep-chip">14 Annotated Screenshots</span>
         <span class="dep-chip">Instant Search</span>
@@ -200,7 +200,7 @@
         <!-- ============================================================ -->
         <!-- CHAPTER 2: TAKING TURNS & OPEN COMPOSER                      -->
         <!-- ============================================================ -->
-        <section id="taking-turns" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="play" data-keywords="take a turn continue retry stop composer modes do say cue see whisper flirty playful scowling yelling pleading tearful screaming pained gasping whining sobbing exchange vibe banter slow burn open up push back truce exact guide nsfw ideas expand later time skip draft dot cast preview mood override leave out reset portrait refs">
+        <section id="taking-turns" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="play" data-keywords="take a turn continue retry stop composer modes do say cue see whisper flirty playful scowling yelling pleading tearful screaming pained gasping whining sobbing exchange vibe banter slow burn open up push back truce exact guide nsfw ideas moves events peril twist surprise hold to edit expand later time skip draft dot cast preview mood override leave out reset portrait refs offer story events">
           <div class="dep-guide-chapter-head">
             <div>
               <span class="dep-guide-chapter-num">Chapter 02</span>
@@ -274,7 +274,7 @@
             <table class="dep-guide-table">
               <thead><tr><th>Strip Action</th><th>What it does</th></tr></thead>
               <tbody>
-                <tr><td><strong>Ideas</strong> (empty box) / <strong>Expand</strong> (with draft)</td><td>When the input box is empty, <strong>Ideas</strong> asks the Story AI for 3 contextual next-move chips you can tap to populate the composer. When you have already typed a brief note (in any mode except <code>See</code>), the button becomes <strong>Expand</strong> and fleshes your short thought into richer prose right inside the box.</td></tr>
+                <tr><td><strong>Ideas</strong> (empty box) / <strong>Expand</strong> (with draft)</td><td>When the input box is empty, <strong>Ideas</strong> opens a full-width stacked tray inside the composer with a <strong>Moves</strong> / <strong>Events</strong> switch and a <strong>New</strong> reroll button. <strong>Moves</strong> offers 3 contextual <code>Do</code> / <code>Say</code> player moves; <strong>Events</strong> offers 3 story developments happening to the scene (1 <code>Peril</code>, 1 <code>Twist</code>, and 1 <code>Surprise</code>) grounded in visible context without leaking hidden facts. <strong>Tap</strong> any card to play it immediately, or <strong>press and hold</strong> (right-click or <kbd>Shift+Click</kbd> on desktop) to load it into the composer (<code>Cue</code> Guide mode for events) and edit before tapping <strong>Go</strong>. When you have already typed a brief note (in any mode except <code>See</code>), the button becomes <strong>Expand</strong> and fleshes your short thought into richer prose right inside the box.</td></tr>
                 <tr><td><strong>Later</strong> (time skip)</td><td>Opens quick time-jump chips: <code>A little later</code>, <code>That evening</code>, <code>The next morning</code>, <code>A week later</code>, and <code>Custom…</code>. Inserts a <code>[Direction: Skip ahead to ….]</code> stage cue and lets the narrator establish the new scene.</td></tr>
               </tbody>
             </table>
@@ -645,7 +645,7 @@
         <!-- ============================================================ -->
         <!-- CHAPTER 9: STORY TOOLS — AI, APPEARANCE & UPDATES TAB        -->
         <!-- ============================================================ -->
-        <section id="tools-ai" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story tools ai tab story model switch gemma gemma4 llama mistral chatml remote api hybrid openrouter anthropic claude openai gemini deepseek private lan privateHosts helper model try privacy qwen4 profile native moderate official read aloud settings scene painting standard direct cinematic painterly dark fantasy anime steps style length focused balanced creative auto short medium long appearance theme default dark grimoire chronicle light font book serif sans mono text size reveal sentences words instant keep screen awake auto sync skip thinking tags fresh phrasing guard narrator rules reset defaults updates github daily auto check patch notes local ai setup">
+        <section id="tools-ai" class="dep-card dep-about-card dep-help-card dep-guide-chapter" data-cat="tools" data-keywords="story tools ai tab story model switch gemma gemma4 llama mistral chatml remote api hybrid openrouter anthropic claude openai gemini deepseek private lan privateHosts helper model try privacy qwen4 profile native moderate official read aloud settings scene painting standard direct cinematic painterly dark fantasy anime steps style length focused balanced creative auto short medium long appearance theme default dark grimoire chronicle light font book serif sans mono text size reveal sentences words instant keep screen awake auto sync skip thinking tags fresh phrasing guard offer story events peril twist surprise narrator rules reset defaults updates github daily auto check patch notes local ai setup">
           <div class="dep-guide-chapter-head">
             <div>
               <span class="dep-guide-chapter-num">Chapter 09</span>
@@ -736,6 +736,7 @@
               <tbody>
                 <tr><td><strong>Skip thinking tags</strong></td><td><strong>On by default.</strong> Suppresses and strips hidden chain-of-thought (<code>&lt;think&gt;…&lt;/think&gt;</code>) blocks from reasoning models so only clean story prose enters the page.</td></tr>
                 <tr><td><strong>Fresh phrasing guard</strong></td><td><strong>On by default.</strong> Automatically tracks recently overused idioms or gestures in your story and gently nudges the narrator to pick fresh wording.</td></tr>
+                <tr><td><strong>Offer story events</strong></td><td><strong>Off by default.</strong> Every 4 narrator turns after your last direction, shows a compact <code>Shake things up? [Events] [x]</code> bar above the resting buttons without spending any background GPU or API tokens. Tap <strong>Events</strong> to open the stacked <code>Peril</code> / <code>Twist</code> / <code>Surprise</code> tray (keeping phone keyboards closed), or tap <strong>x</strong> to snooze offers for 8 turns. Automatically isolated to RAM inside a <strong>Try</strong>.</td></tr>
                 <tr><td><strong>Narrator Rules</strong> + <strong>Reset defaults</strong> + <strong>Save rules</strong></td><td>Full editor for Depart's core second-person present-tense narrator instructions. Edit freely to customize POV, tense, or style, click <strong>Save rules</strong>, or restore Depart's built-in defaults anytime with <strong>Reset defaults</strong>.</td></tr>
                 <tr><td><strong>Updates</strong> <span class="dep-guide-badge is-admin">Host admin</span></td><td><strong>Offline by default</strong> — Depart makes zero outbound network requests unless you click <strong>Update Depart</strong> (or <strong>Review update</strong>) to fetch release patch notes from GitHub, or manually opt in to <strong>Check GitHub for updates automatically (daily)</strong>. Updates always show full patch notes for your approval before installing and verify release integrity automatically.</td></tr>
               </tbody>
@@ -1170,7 +1171,7 @@ node bin/depart.mjs restore &lt;archive&gt; --dest DIR [--force] [--passphrase-f
     <footer class="dep-about-footer">
       <span>Depart by <a class="dep-inline-link" href="https://cantosai.com" target="_blank" rel="noopener noreferrer">Cantos AI</a></span>
       <span aria-hidden="true">|</span>
-      <span id="aboutFooterVer">v0.1.13</span>
+      <span id="aboutFooterVer">v0.1.14</span>
     </footer>
   </div>
 
