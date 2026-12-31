@@ -764,7 +764,7 @@ body:not(.dep-booted) .dep-app { display: none; }
   position: relative;
   border-radius: 12px;
 }
-article.dep-passage:nth-last-of-type(n + 31) {
+.dep-passage.is-older {
   content-visibility: auto;
   contain-intrinsic-size: auto 180px;
 }

@@ -21,7 +21,7 @@ export const ENGINE_LANES = Object.freeze({
 const STORY_WARM_TTL_MS = 3_600_000;
 
 const sameContext = (a, b) => a && b && a.user === b.user && a.avatar === b.avatar
-    && a.chat === b.chat && a.tryId === b.tryId;
+    && a.chat === b.chat && (a.tryId || '') === (b.tryId || '');
 
 export function createFrontDoor({
     options: o,
@@ -168,11 +168,13 @@ export function createFrontDoor({
         const canGenerate = () => !isClosing() && !work.forgotten && lastWork === work && !signal?.aborted && valid();
         const canRestore = () => !isClosing() && !work.forgotten && lastWork === work && valid()
             && !scheduler.hasOtherTenantWaiter(work.user);
+        let skipReason = null;
         const borrowOpts = {
             resolveCapabilities: modelProfiles ? (args) => modelProfiles.resolveCapabilities(args) : undefined,
             profilePath: o.modelProfilesPath || '',
             ...(o.kvBorrow !== undefined ? { kvBorrow: o.kvBorrow } : {}),
             canRestore,
+            onSkip: (reason) => { skipReason = reason; },
         };
         const finish = await kvCache.borrow(kcppRpc, llm.memory, canGenerate, guard, borrowOpts);
         if (!finish) {
@@ -185,7 +187,7 @@ export function createFrontDoor({
                     signal,
                     isTry,
                     stream: false,
-                    telemetryMeta: telemetryMeta ? { ...telemetryMeta, kvBorrow: 'skip' } : null,
+                    telemetryMeta: telemetryMeta ? { ...telemetryMeta, kvBorrow: 'skip', kvBorrowReason: skipReason } : null,
                 });
                 const text = await res.text().catch(() => '');
                 await res.done;
@@ -299,12 +301,13 @@ export function createFrontDoor({
     }
 
     function cancelReread() {
-        if (!rereadCtrl) return;
+        if (!rereadCtrl) return false;
         try { rereadCtrl.abort(); } catch { /* ignore */ }
         rereadCtrl = null;
         if (llm.capabilities.supportsGenkeyAbort) {
             void llm.abortGeneration({ genkey: rereadGenkey }).catch(() => {});
         }
+        return true;
     }
 
     async function reread() {
@@ -427,6 +430,17 @@ export function createFrontDoor({
                 active.storyWarm = true;
                 if (storyWarmPrompt) active.warm = true;
             };
+        }
+        const preserveMultiSlotWarm = !llm.capabilities.canBorrowKv
+            && work.memoryWork
+            && Number.isInteger(j.id_slot) && j.id_slot > 0
+            && previous?.storyWarm && !previous.forgotten
+            && sameContext(previous, active)
+            && Date.now() - previous.at < STORY_WARM_TTL_MS;
+        if (preserveMultiSlotWarm) {
+            active.warm = previous.warm;
+            active.storyWarm = true;
+            active.at = previous.at;
         }
         const eligible = llm.capabilities.canBorrowKv && work.memoryWork && !idleKey && isSoleActive && !door.holding && !isClosing()
             && pathname === '/v1/completions' && !j.stream && j.max_tokens > 1 && j.max_tokens <= 2048

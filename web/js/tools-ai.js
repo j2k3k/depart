@@ -463,12 +463,19 @@ export function renderAiTab(ctx) {
         </div>
         ${updateCardHtml}`;
 
+    const voiceOwnerKey = `${store.state.session.avatar || ''}|${store.state.session.file || ''}|${store.state.session.tryId || ''}|${store.state.session.generation || 0}`;
     const voiceSlot = bodyEl.querySelector('#voiceSettingsSlot');
     if (existingVoiceBox && typeof voiceSlot?.replaceChildren === 'function') {
         if (voices?.autoMode && existingVoiceBox.querySelector?.('select')) existingVoiceBox.querySelector('select').value = voices.autoMode();
         voiceSlot.replaceChildren(existingVoiceBox);
-        voices?.refreshSettings?.();
-    } else voices?.mountSettings(voiceSlot);
+        if (state.lastVoiceSettingsOwner !== voiceOwnerKey) {
+            state.lastVoiceSettingsOwner = voiceOwnerKey;
+            voices?.refreshSettings?.();
+        }
+    } else {
+        state.lastVoiceSettingsOwner = voiceOwnerKey;
+        voices?.mountSettings(voiceSlot);
+    }
     const bindControls = ctx.bindSettingControls || bindSettingControls;
     renderDisplaySection({ slotEl: bodyEl.querySelector('#displaySettingsSlot'), store, onSaveSettings, bindControls });
 

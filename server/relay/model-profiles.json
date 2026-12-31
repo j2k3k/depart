@@ -2,7 +2,7 @@
   "defaultModel": "",
   "defaults": {
     "kvBorrow": true,
-    "kvMinTokens": 2048,
+    "kvMinTokens": 512,
     "kvMaxStateGiB": 5,
     "kvReserveGiB": 2.25
   },

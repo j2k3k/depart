@@ -48,6 +48,12 @@ const CONTEXT_HISTORY = 2 * LOOKBACK - 1;
 export function speechContext(jsonl, index) {
     const lines = String(jsonl || '').split(/\r?\n/).filter(line => line.trim());
     if (!lines.length) return [];
+    if (index && typeof index === 'object' && Number.isSafeInteger(index.tail) && index.tail > 0) {
+        const start = Math.max(0, lines.length - index.tail);
+        const chat = new Array(lines.length);
+        for (let i = start; i < lines.length; ++i) chat[i] = JSON.parse(lines[i]);
+        return chat;
+    }
     if (index === undefined) return lines.map(line => JSON.parse(line));
     const end = index + 1;
     if (!Number.isSafeInteger(index) || index < 0 || end >= lines.length) return [];

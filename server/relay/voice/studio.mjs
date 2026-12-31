@@ -509,8 +509,8 @@ export async function handleStudioAction({
     if (action === 'recent') {
         const recent = [];
         const ids = new Set(options.recipes.map(r => r.id));
-        if (ids.size) for (const m of ctx.read().slice(-120)) {
-            if (m.mes && !m.is_system && !m.is_user) speakers(ctx, splitSpeech(m.mes, worldRules), rows);
+        if (ids.size) for (const m of ctx.read({ tail: 120 }).slice(-120)) {
+            if (m?.mes && !m.is_system && !m.is_user) speakers(ctx, splitSpeech(m.mes, worldRules), rows);
         }
         for (const [id, name] of ctx.labels) {
             if (!ids.has(id) || !lookup(name, rows)) continue;

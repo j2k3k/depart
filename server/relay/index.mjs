@@ -393,7 +393,14 @@ export async function createRelay(router, options = {}) {
         if (painter?.onWarmReleased) unsubs.push(painter.onWarmReleased(fn));
         return () => { for (const u of unsubs) { try { u(); } catch { /* ignore */ } } };
     };
-    const releaseWarmPainter = () => Boolean(painter?.releaseWarm?.() || engine?.releaseWarmExclusive?.());
+    const releaseWarmPainter = () => {
+        const cancelledReread = Boolean(engine?.cancelReread?.());
+        return Boolean(
+            painter?.releaseWarm?.({ skipReread: true })
+            || engine?.releaseWarmExclusive?.({ skipReread: true })
+            || cancelledReread,
+        );
+    };
     voices = createVoiceRelay({
         memory,
         userKey,

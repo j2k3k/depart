@@ -7,6 +7,7 @@
 const KV_RING_CAPACITY = 64;
 export const ALLOWED_TELEMETRY_KINDS = new Set(['story', 'preread', 'helper', 'predict', 'reread', 'scrub', 'voice']);
 const ALLOWED_KV_BORROW = new Set(['hit', 'miss', 'skip', 'none']);
+const ALLOWED_KV_BORROW_REASON = new Set(['disabled', 'not_idle', 'no_model', 'slot_occupied', 'min_tokens', 'max_size', 'low_mem', 'save_failed']);
 export const ALLOWED_GRAMMAR = new Set(['ok', 'fallback', 'none']);
 
 export function intOrNull(value) {
@@ -54,6 +55,7 @@ export function createKvTelemetry({ backend = 'koboldcpp', validLanes = null, ge
         const kind = ALLOWED_TELEMETRY_KINDS.has(raw.kind) ? raw.kind : 'story';
         const lane = (laneSet && laneSet.has(raw.lane)) ? raw.lane : getLane();
         const kvBorrow = ALLOWED_KV_BORROW.has(raw.kvBorrow) ? raw.kvBorrow : 'none';
+        const kvBorrowReason = kvBorrow === 'skip' && ALLOWED_KV_BORROW_REASON.has(raw.kvBorrowReason) ? raw.kvBorrowReason : null;
         const grammar = ALLOWED_GRAMMAR.has(raw.grammar) ? raw.grammar : 'none';
         const promptTokens = intOrNull(raw.promptTokens);
         const cachedTokens = intOrNull(raw.cachedTokens);
@@ -72,6 +74,7 @@ export function createKvTelemetry({ backend = 'koboldcpp', validLanes = null, ge
             cachedTokens,
             genTokens,
             kvBorrow,
+            kvBorrowReason,
             grammar,
             ttftMs,
             durationMs: intOrNull(raw.durationMs) ?? 0,

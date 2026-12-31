@@ -627,10 +627,15 @@ export function createVoiceRelay({
             }
         }
         if (signal.aborted || busy() || !worker.idleForPreview?.() || !owner.current()) return;
-        const chat = owner.read().slice();
+        const chat = owner.read({ tail: 32 }).slice();
         let mode = turn.mode;
         const last = chat.at(-1);
-        if (mode !== 'narrator' && last?.is_user && !last.is_system && matchSayLine(last.mes) !== null) {
+        const playerMode = owner.session?.getPlayerMode?.() || 'inherit';
+        const hasStoryPlayer = playerMode !== 'off' && Boolean(owner.session?.info?.('@player')?.attached);
+        const userPlayerDef = (!owner.held && owner.dirs?.root) ? readPlayerDefault(owner.dirs.root, { includeAudio: false }) : null;
+        const playerChoice = resolveCatalog(cachedWorldRules(owner)).find(p => p.forPlayer);
+        const effectiveHasPlayer = playerMode !== 'off' && Boolean(hasStoryPlayer || userPlayerDef || playerChoice);
+        if (mode !== 'narrator' && effectiveHasPlayer && last?.is_user && !last.is_system && matchSayLine(last.mes) !== null) {
             mode = 'dialogue';
         } else if (!last || last.is_user || last.is_system || last.mes !== text) {
             chat.push({ mes: text });

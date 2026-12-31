@@ -5622,7 +5622,6 @@ test('W0-E Turn Runner, Composer See Cast & Render: 410 silent rebuild, See Cast
                 { is_user: true, mes: '> You step onto the quay.' },
             ],
         });
-        store.state.session.coldOpen = true;
         store.state.session.cardPosition = { turn: 1 };
         store.state.session.windowStats = { old: 1 };
 
@@ -5653,7 +5652,6 @@ test('W0-E Turn Runner, Composer See Cast & Render: 410 silent rebuild, See Cast
                 releaseWakeLock() {},
                 async buildPrompt(payload) {
                     buildArgs.push({
-                        coldStory: payload.coldStory,
                         previousCardPosition: payload.previousCardPosition,
                         windowStats: payload.windowStats,
                         windowPin: store.getMeta().windowPin,
@@ -5711,7 +5709,6 @@ test('W0-E Turn Runner, Composer See Cast & Render: 410 silent rebuild, See Cast
         await runner.runGeneration({ type: 'normal' });
 
         assert.equal(buildArgs.length, 2, '410 prompt_expired must rebuild prompt exactly once');
-        assert.equal(buildArgs[1].coldStory, true, 'Rebuild must restore coldOpen before second buildPrompt');
         assert.deepEqual(buildArgs[1].previousCardPosition, { turn: 1 }, 'Rebuild must restore cardPosition');
         assert.deepEqual(buildArgs[1].windowStats, { old: 1 }, 'Rebuild must restore windowStats');
         assert.equal(buildArgs[1].windowPin, 3, 'Rebuild must restore meta.windowPin');
@@ -7608,4 +7605,433 @@ test('Option B: Ideas Events prompt/parser, spoiler-safe helper payload, and zer
         assert.equal(store.activeSettings().eventOffers, false);
         assert.equal(store.state.settings.eventOffers, true, 'Try toggle must not mutate persisted settings');
     });
+});
+
+test('Wave 1 T1-7: transactLines eliminates duplicate structuredClone while preserving rollback and undo isolation', async () => {
+    const { transactLines } = await import('../web/js/persistence.js');
+    const store = createStore({ storage: makeMemoryStorage() });
+    store.beginSession({
+        avatar: 'Guide.png',
+        file: 'CloneStory',
+        lines: [
+            { chat_metadata: { depart: { title: 'CloneStory' } } },
+            { is_user: false, mes: 'Original passage one.' },
+            { is_user: true, mes: '> You look around.' },
+        ],
+    });
+
+    const origClone = globalThis.structuredClone;
+    let cloneCalls = 0;
+    let failPersist = false;
+    await withMockGlobals({
+        structuredClone: (val) => {
+            cloneCalls++;
+            return origClone(val);
+        },
+    }, async () => {
+        // 1. Successful commit: clones curSession.lines ONCE (reused for undoStack), zero aliasing!
+        const resOk = await transactLines(
+            store,
+            async () => (failPersist ? { ok: false, error: 'disk full' } : { ok: true }),
+            (cur) => {
+                cur.lines[1].mes = 'Mutated passage one.';
+                cur.lines.push({ is_user: false, mes: 'New reply.' });
+            },
+            { undoSnapshot: true },
+        );
+        assert.equal(resOk.status, 'saved');
+        assert.equal(cloneCalls, 1, 'T1-7: transactLines with undoSnapshot must clone lines ONCE, not twice');
+        assert.equal(store.state.session.undoStack.length, 1);
+        assert.equal(store.state.session.undoStack[0].messages[0].mes, 'Original passage one.');
+        assert.notEqual(store.state.session.undoStack[0].messages[0], store.state.session.lines[1], 'undo snapshot must not alias live lines');
+
+        // 2. Failed persist: restores both lines and undoStack cleanly with zero stale push
+        cloneCalls = 0;
+        failPersist = true;
+        const resFail = await transactLines(
+            store,
+            async () => { throw new Error('save failed'); },
+            (cur) => {
+                cur.lines[1].mes = 'Should be rolled back.';
+            },
+            { undoSnapshot: true },
+        );
+        assert.equal(resFail.status, 'error');
+        assert.equal(cloneCalls, 1);
+        assert.equal(store.state.session.lines[1].mes, 'Mutated passage one.');
+        assert.equal(store.state.session.undoStack.length, 1, 'Failed transactLines must roll back undoStack');
+        assert.equal(store.state.session.undoStack[0].messages[0].mes, 'Original passage one.');
+    });
+});
+
+test('Wave 2 T2-2, T2-8, T2-9, T2-10 (frontend): memoized suggestions, layout/CSS/renderPassage trims, O(1) scans, lazy plot picker, sync echo guard, voice dedup & depth-2 prefetch', async () => {
+    const { createRenderer } = await import('../web/js/render.js');
+    const { createPassageActions } = await import('../web/js/passage-actions.js');
+    const { createSceneDrawer } = await import('../web/js/scene-drawer.js');
+    const { createSyncController } = await import('../web/js/sync.js');
+    const { renderPlotTab } = await import('../web/js/tools-plot.js');
+    const { renderAiTab } = await import('../web/js/tools-ai.js');
+    const { createSessionFlow } = await import('../web/js/session-flow.js');
+
+    // 1. T2-2: getSuggestedCards memoizes repeat calls and invalidates on message/card/dismiss changes
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'MemoStory',
+            stamp: 'st-1',
+            bookStamp: 'bk-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'MemoStory', memories: [], factEdits: [], dismissedSuggestions: [] } } },
+                { is_user: false, mes: 'Near the wharf, Bramwell opens the brass ledger.' },
+                { is_user: false, mes: 'Later that evening, Bramwell counts the crates again.' },
+                { is_user: false, mes: 'Down by the pier, Bramwell nods toward the lantern.' },
+                { is_user: false, mes: 'At last, Bramwell locks the stone shed.' },
+            ],
+        });
+        const cont = createContinuityController({
+            store,
+            persistStory: async () => ({ ok: true }),
+            persistBook: async () => ({ ok: true }),
+            runFaithfulHelper: async () => '',
+            toast: () => {},
+            reportEvent: () => {},
+        });
+        const first = cont.getSuggestedCards(6);
+        const second = cont.getSuggestedCards(6);
+        assert.strictEqual(second, first, 'T2-2: unchanged call must return exact memoized array');
+        assert.ok(first.some(x => x.name === 'Bramwell'));
+        store.state.session.bookData.entries[0] = { uid: 0, comment: 'Bramwell', key: ['Bramwell'] };
+        const afterCard = cont.getSuggestedCards(6);
+        assert.notStrictEqual(afterCard, first, 'T2-2: adding a card must invalidate suggestion cache');
+        assert.equal(afterCard.some(x => x.name === 'Bramwell'), false);
+    }
+
+    // 2. T2-8a: live-reveal flushNow batches onProgress to 1 call instead of N per-word calls
+    {
+        let progressCalls = 0;
+        const makeDomNode = (tag) => ({
+            tagName: String(tag).toUpperCase(),
+            className: '',
+            textContent: '',
+            children: [],
+            appendChild(c) { this.children.push(c); return c; },
+            querySelector: () => null,
+            remove() {},
+        });
+        await withMockGlobals({
+            document: {
+                createElement: (t) => makeDomNode(t),
+                createTextNode: (s) => ({ nodeType: 3, textContent: s }),
+            },
+            performance: { now: () => 1000 },
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame: () => {},
+        }, () => {
+            const container = makeDomNode('div');
+            const rev = createLiveReveal({
+                container,
+                mode: 'words',
+                onProgress: () => { progressCalls++; },
+            });
+            rev.update('One two three four five six seven eight.', false);
+            assert.equal(progressCalls, 0);
+            rev.flushNow();
+            assert.equal(progressCalls, 1, 'T2-8: flushNow must batch onProgress to a single call');
+            rev.destroy();
+        });
+    }
+
+    // 3. T2-8b: viewport applyVar skips setProperty when current inline value matches
+    {
+        const appVars = new Map();
+        const rootVars = new Map();
+        let setCalls = 0;
+        const mkStyle = (m) => ({
+            getPropertyValue: (k) => m.get(k) || '',
+            setProperty: (k, v) => { setCalls++; m.set(k, String(v)); },
+        });
+        const appEl = { style: mkStyle(appVars), classList: { toggle() {} }, dataset: {}, querySelector: () => null };
+        const doc = {
+            documentElement: { style: mkStyle(rootVars) },
+            addEventListener() {},
+            removeEventListener() {},
+            activeElement: null,
+        };
+        const win = {
+            innerHeight: 844,
+            innerWidth: 390,
+            visualViewport: { height: 844, offsetTop: 0, addEventListener() {}, removeEventListener() {} },
+            matchMedia: () => ({ matches: false }),
+            addEventListener() {},
+            removeEventListener() {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+        };
+        const vp = bindViewport({ appEl, win: { ...win, document: doc }, storage: null });
+        const afterInit = setCalls;
+        assert.ok(afterInit > 0);
+        vp.sync();
+        assert.equal(setCalls, afterInit, 'T2-8: no-op viewport.sync() must not rewrite unchanged CSS variables');
+        vp.destroy();
+    }
+
+    // 4. T2-8c & T2-8d: render.js toggles .is-older on idx < messagesLen - 30; passage-actions uses renderPassage(idx)
+    {
+        const mkNode = (tag) => {
+            const kids = [];
+            const classes = new Set();
+            const n = {
+                tagName: String(tag).toUpperCase(),
+                children: kids,
+                dataset: {},
+                className: '',
+                innerHTML: '',
+                textContent: '',
+                hidden: false,
+                parentNode: null,
+                get lastElementChild() { return kids.at(-1) || null; },
+                classList: {
+                    add: (...c) => c.forEach(x => classes.add(x)),
+                    remove: (...c) => c.forEach(x => classes.delete(x)),
+                    toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+                    contains: (c) => classes.has(c),
+                },
+                setAttribute() {},
+                insertBefore(child, ref) {
+                    const prev = kids.indexOf(child);
+                    if (prev >= 0) kids.splice(prev, 1);
+                    const at = ref ? kids.indexOf(ref) : -1;
+                    if (at >= 0) kids.splice(at, 0, child);
+                    else kids.push(child);
+                    child.parentNode = n;
+                    return child;
+                },
+                appendChild(child) { return n.insertBefore(child, null); },
+                remove() {
+                    if (!n.parentNode) return;
+                    const idx = n.parentNode.children.indexOf(n);
+                    if (idx >= 0) n.parentNode.children.splice(idx, 1);
+                    n.parentNode = null;
+                },
+                addEventListener() {},
+                querySelector: () => null,
+                closest: () => null,
+            };
+            return n;
+        };
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'OlderStory',
+            lines: [
+                { chat_metadata: { depart: { title: 'OlderStory', bookmarks: [] } } },
+                ...Array.from({ length: 35 }, (_, i) => ({
+                    is_user: false,
+                    mes: `Passage ${i}`,
+                    swipes: [`Passage ${i}`, `Alt ${i}`],
+                    swipe_id: 0,
+                })),
+            ],
+        });
+        const listEl = mkNode('div');
+        await withMockGlobals({
+            document: { hidden: false, createElement: (t) => mkNode(t), getElementById: () => null },
+            window: { addEventListener() {}, removeEventListener() {} },
+        }, () => {
+            const renderer = createRenderer({ listEl, scrollEl: null, emptyEl: { hidden: false, closest: () => null }, latestBtn: null, store });
+            renderer.render();
+            assert.equal(listEl.children[0].classList.contains('is-older'), true, 'T2-8: idx 0 of 35 must have .is-older');
+            assert.equal(listEl.children[4].classList.contains('is-older'), true, 'T2-8: idx 4 of 35 must have .is-older');
+            assert.equal(listEl.children[5].classList.contains('is-older'), false, 'T2-8: idx 5 of 35 (latest 30) must NOT have .is-older');
+            assert.equal(listEl.children[34].classList.contains('is-older'), false);
+        });
+
+        // passage-actions calls renderPassage(idx) instead of full render()
+        let fullRenders = 0;
+        const singlePassages = [];
+        const actions = createPassageActions({
+            store,
+            toast: () => {},
+            openModal: () => {},
+            closeModal: () => {},
+            persistCurrentStory: async () => ({ ok: true }),
+            getDeps: () => ({
+                renderer: {
+                    render: () => { fullRenders++; },
+                    renderPassage: (idx) => { singlePassages.push(idx); },
+                },
+                sceneDrawer: { render: () => {} },
+            }),
+        });
+        await actions.switchPassageVersion(34, 1);
+        await actions.toggleBookmark(34);
+        assert.equal(fullRenders, 0, 'T2-8: switchPassageVersion and toggleBookmark must NOT run full renderer.render()');
+        assert.deepEqual(singlePassages, [34, 34], 'T2-8: must update only the single affected passage');
+    }
+
+    // 5. T2-9: scene-drawer preserves innerHTML on passage append; sync suppresses extraBooksData echo; tools-plot defers picker; session-flow passes preloaded
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({
+            avatar: 'Guide.png',
+            file: 'DrawerStory',
+            bookStamp: 'main-1',
+            lines: [
+                { chat_metadata: { depart: { title: 'DrawerStory', recap: 'A misty harbor.' } } },
+                { is_user: false, mes: 'Passage one.' },
+            ],
+        });
+        store.state.session.extraBooksData.set('SharedBook', { data: { entries: {} }, stamp: 'extra-stamp-9' });
+
+        // Scene Drawer #scenePassageCount updates via textContent with 0 innerHTML rebuilds
+        let htmlSets = 0;
+        const countNode = { textContent: '' };
+        const bodyEl = {
+            _html: '',
+            get innerHTML() { return this._html; },
+            set innerHTML(v) { htmlSets++; this._html = v; },
+            querySelector: (s) => (s === '#scenePassageCount' ? countNode : null),
+            querySelectorAll: () => [],
+        };
+        const drawer = createSceneDrawer({ sheetEl: { hidden: true }, bodyEl, store });
+        drawer.open();
+        assert.equal(htmlSets, 1);
+        assert.equal(countNode.textContent, '1 passages');
+        store.state.session.lines.push({ is_user: false, mes: 'Passage two.' });
+        drawer.render();
+        assert.equal(htmlSets, 1, 'T2-9: appending passage must NOT rewrite Scene Drawer innerHTML');
+        assert.equal(countNode.textContent, '2 passages');
+
+        // sync.js suppresses book-saved matching extraBooksData stamp
+        let bookChanged = 0;
+        let bcListener = null;
+        class FakeBC {
+            addEventListener(ev, fn) { if (ev === 'message') bcListener = fn; }
+            removeEventListener() {}
+            postMessage() {}
+            close() {}
+        }
+        await withMockGlobals({ BroadcastChannel: FakeBC }, () => {
+            const sync = createSyncController({
+                store,
+                api: {},
+                onBookChanged: () => { bookChanged++; },
+                reportEvent: () => {},
+            });
+            bcListener?.({ data: { type: 'book-saved', stamp: 'extra-stamp-9', tabId: 'other-tab' } });
+            assert.equal(bookChanged, 0, 'T2-9: book-saved matching attached extraBooksData stamp must be suppressed');
+            bcListener?.({ data: { type: 'book-saved', stamp: 'foreign-stamp-10', tabId: 'other-tab' } });
+            assert.equal(bookChanged, 1, 'book-saved with foreign stamp must still trigger reload');
+            sync.destroy();
+        });
+
+        // tools-plot defers listWorldRuleSources until #plotSetupDisclosure opens
+        let listCalls = 0;
+        let toggleCb = null;
+        const disclosure = {
+            open: false,
+            addEventListener: (ev, fn) => { if (ev === 'toggle') toggleCb = fn; },
+        };
+        const plotBody = {
+            innerHTML: '',
+            querySelector: (s) => (s === '#plotSetupDisclosure' ? disclosure : (s === '#btnSavePlot' ? { addEventListener() {} } : null)),
+            querySelectorAll: () => [],
+        };
+        renderPlotTab({
+            bodyEl: plotBody,
+            store,
+            api: { listWorldRuleSources: async () => { listCalls++; return { packs: [], stories: [] }; } },
+            state: { plotSetupOpen: false },
+            capturePlotDraft: () => {},
+            safeRerender: () => {},
+        });
+        assert.equal(listCalls, 0, 'T2-9: opening Plot tab with closed disclosure must NOT call listWorldRuleSources');
+        disclosure.open = true;
+        toggleCb?.();
+        assert.equal(listCalls, 1, 'T2-9: opening #plotSetupDisclosure must load listWorldRuleSources once');
+
+        // session-flow createNewStory & forkStoryHere pass preloaded -> 0 api.loadStory calls!
+        let loadStoryCalls = 0;
+        const sfStore = createStore({ storage: makeMemoryStorage() });
+        sfStore.state.characters = [{ avatar: 'Depart Narrator.png', name: 'Depart Narrator' }];
+        const sf = createSessionFlow(makeSessionFlowOptions({
+            store: sfStore,
+            api: {
+                saveBook: async () => ({ ok: true, stamp: 'bk-new' }),
+                saveStory: async () => ({ ok: true, stamp: 'st-new' }),
+                loadStory: async () => { loadStoryCalls++; return { lines: [], stamp: '' }; },
+                loadBook: async () => ({ data: { entries: {} }, stamp: 'bk-new' }),
+                listTries: async () => [],
+            },
+        }));
+        await sf.createNewStory({ title: 'Fresh', playerName: 'Alex', essentials: '', opening: 'Fog rolls in.' });
+        assert.equal(loadStoryCalls, 0, 'T2-9: createNewStory must use preloaded lines without calling loadStory');
+        assert.equal(sfStore.state.session.stamp, 'st-new');
+        await sf.forkStoryHere(0);
+        assert.equal(loadStoryCalls, 0, 'T2-9: forkStoryHere must use preloaded lines without calling loadStory');
+    }
+
+    // 6. T2-10 (frontend): tools-ai gates voices.refreshSettings() on story owner change
+    {
+        const store = createStore({ storage: makeMemoryStorage() });
+        store.beginSession({ avatar: 'Guide.png', file: 'StoryA', lines: [{ chat_metadata: { depart: {} } }] });
+        let mountCalls = 0;
+        let refreshCalls = 0;
+        const fakeVoiceBox = { isConnected: true, querySelector: () => null };
+        const voices = {
+            mountSettings: () => { mountCalls++; },
+            refreshSettings: () => { refreshCalls++; },
+            autoMode: () => 'off',
+        };
+        const aiState = {};
+        const mkAiBody = (withBox) => ({
+            innerHTML: '',
+            querySelector: (s) => {
+                if (s === '#voiceSettingsSlot') {
+                    return {
+                        querySelector: (q) => (q === 'details.dep-voice-settings' && withBox ? fakeVoiceBox : null),
+                        replaceChildren() {},
+                    };
+                }
+                if (s === '#displaySettingsSlot') return { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+                return { addEventListener() {}, value: '', disabled: false };
+            },
+            querySelectorAll: () => [],
+        });
+        const commonAi = { store, state: aiState, voices, onSaveSettings: () => {}, bindSettingControls: () => {} };
+        renderAiTab({ ...commonAi, bodyEl: mkAiBody(false) });
+        assert.equal(mountCalls, 1);
+        assert.equal(refreshCalls, 0);
+        // Same story re-render reuses voice box WITHOUT calling refreshSettings!
+        renderAiTab({ ...commonAi, bodyEl: mkAiBody(true) });
+        assert.equal(refreshCalls, 0, 'T2-10: AI tab re-render on same story must skip voices.refreshSettings()');
+        // Switching to a different story calls refreshSettings ONCE
+        store.beginSession({ avatar: 'Guide.png', file: 'StoryB', lines: [{ chat_metadata: { depart: {} } }] });
+        renderAiTab({ ...commonAi, bodyEl: mkAiBody(true) });
+        assert.equal(refreshCalls, 1, 'T2-10: AI tab re-render after story switch must refresh voice settings once');
+    }
+});
+
+test('Wave 3 T3-2a: adaptive undoStack depth cap scales cleanly by story length (30 -> 15 -> 8)', () => {
+    const mkLines = (n) => [
+        { chat_metadata: { depart: { title: 'CapTest' } } },
+        ...Array.from({ length: n }, (_, i) => ({ is_user: i % 2 === 1, mes: `P${i}` })),
+    ];
+    const store = createStore({ storage: makeMemoryStorage() });
+
+    // Short story (100 passages): keeps full 30 snapshots
+    store.beginSession({ avatar: 'Guide.png', file: 'Short', lines: mkLines(100) });
+    for (let i = 0; i < 35; i++) store.pushUndoSnapshot({ preclonedMessages: [] });
+    assert.equal(store.state.session.undoStack.length, 30, 'T3-2a: short story must keep 30 undo snapshots');
+
+    // Mid-long story (1,000 passages): caps at floor(15000 / 1000) = 15 snapshots
+    store.beginSession({ avatar: 'Guide.png', file: 'Mid', lines: mkLines(1000) });
+    for (let i = 0; i < 20; i++) store.pushUndoSnapshot({ preclonedMessages: [] });
+    assert.equal(store.state.session.undoStack.length, 15, 'T3-2a: 1,000-passage story must cap undoStack at 15');
+
+    // Long story (3,000 passages): floors at 8 snapshots (never drops below 8)
+    store.beginSession({ avatar: 'Guide.png', file: 'Long', lines: mkLines(3000) });
+    for (let i = 0; i < 15; i++) store.pushUndoSnapshot({ preclonedMessages: [] });
+    assert.equal(store.state.session.undoStack.length, 8, 'T3-2a: 3,000-passage story must floor undoStack at 8');
 });

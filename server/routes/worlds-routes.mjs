@@ -227,8 +227,6 @@ export function registerWorldsRoutes(router, { tts = {}, catalog = null, eventBu
             const { id, dir, file } = resolvePackPath(dirs, requestedId);
             safeMkdirSync(dir, { mode: 0o700 });
             atomicWriteFileSync(file, JSON.stringify(rules, null, 2) + '\n', { mode: 0o600 });
-            const userHandle = tenantContext(req).user;
-            eventBus?.publish('book-saved', { action: 'save' }, { userHandle });
             return res.json({ ok: true, pack: summarizePack(id, rules, { rules }) });
         } catch (err) {
             return sendRouteError(res, err, 'Could not save World Rules pack', 400);
@@ -240,8 +238,6 @@ export function registerWorldsRoutes(router, { tts = {}, catalog = null, eventBu
             const dirs = req.user.directories;
             const { id, file } = resolvePackPath(dirs, req.params.id, { mustExist: true });
             fs.unlinkSync(file);
-            const userHandle = tenantContext(req).user;
-            eventBus?.publish('book-saved', { action: 'delete' }, { userHandle });
             return res.json({ ok: true, id });
         } catch (err) {
             return sendRouteError(res, err, 'Could not delete World Rules pack', 400);

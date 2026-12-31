@@ -464,10 +464,12 @@ export function createEngine(o) {
     let front = null;
     let warmStandby = null;
     let warmReleaseRequested = false;
+    let warmSkipReread = false;
 
-    function wakeWarmStandby({ release = false } = {}) {
+    function wakeWarmStandby({ release = false, skipReread = false } = {}) {
         if (!warmStandby) return false;
         if (release) warmReleaseRequested = true;
+        if (skipReread) warmSkipReread = true;
         warmStandby.wake?.();
         return true;
     }
@@ -536,28 +538,33 @@ export function createEngine(o) {
             return false;
         };
 
+        async function canTaskCoReside(task) {
+            const coResideNeedGB = (!task?.forceUnload && Number(task?.coResideNeedGB) > 0)
+                ? Number(task.coResideNeedGB)
+                : 0;
+            if (coResideNeedGB <= 0) return false;
+            const availGB = await llm.memory();
+            return availGB !== null
+                && Number.isFinite(availGB)
+                && availGB >= Math.max(coResideNeedGB + 4, task.minFreeGB ?? minFreeGB);
+        }
+
         try {
             await prepareExclusiveRun(activeTask, { isCancelled: activeTask.isCancelled });
-
-            const coResideNeedGB = (!activeTask.forceUnload && Number(activeTask.coResideNeedGB) > 0)
-                ? Number(activeTask.coResideNeedGB)
-                : 0;
-            const availGB = coResideNeedGB > 0 ? await llm.memory() : null;
-            const canCoReside = coResideNeedGB > 0
-                && availGB !== null
-                && Number.isFinite(availGB)
-                && availGB >= Math.max(coResideNeedGB + 4, activeTask.minFreeGB ?? minFreeGB);
             const fastSettle = Math.min(T.settle ?? 150, 150);
-            if (!canCoReside) {
-                activeTask.onPhase?.('freeing-memory');
-                front.markCold();
-                await llm.reload('unload_model');
-                unloaded = true;
-                await llm.waitModel(false, T.unload, { settleMs: fastSettle });
-            }
 
             while (activeTask) {
                 lastTaskUser = activeTask.user || lastTaskUser;
+                if (!activeTask.isCancelled?.() && activeTask.forceUnload && warmReleaser) {
+                    try { await warmReleaser(); } catch { /* non-fatal */ }
+                }
+                if (!activeTask.isCancelled?.() && !unloaded && !(await canTaskCoReside(activeTask))) {
+                    activeTask.onPhase?.('freeing-memory');
+                    front.markCold();
+                    await llm.reload('unload_model');
+                    unloaded = true;
+                    await llm.waitModel(false, T.unload, { settleMs: fastSettle });
+                }
                 try {
                     if (unloaded) {
                         await llm.waitForFreeMemory(activeTask.minFreeGB ?? minFreeGB, activeTask.memWaitMs ?? 20000, 500);
@@ -571,22 +578,23 @@ export function createEngine(o) {
                 // Yield exclusive batching when a foreground LLM turn is waiting so other accounts aren't starved.
                 if (scheduler.hasForegroundWaiters()) {
                     yieldedToForeground = true;
-                } else if (unloaded && dequeueNextPaint()) {
+                } else if (dequeueNextPaint()) {
                     continue;
                 }
                 if (unloaded && !yieldedToForeground && !isClosing() && queue.length && queue[0]._swap) {
                     handoffUnloadedToSwap = true;
                     break;
                 }
-                // Warm standby: finish this paint job immediately and keep the LLM unloaded until
+                // Warm standby: finish this paint job immediately and keep the painter daemon warm until
                 // another paint arrives or any non-paint work (LLM turn, voice, model swap, close) needs the GPU.
-                if (shouldHoldWarm && unloaded && !yieldedToForeground && !isClosing() && !queue.length && !scheduler.hasAnyWaiters()) {
+                if (shouldHoldWarm && !yieldedToForeground && !isClosing() && !queue.length && !scheduler.hasAnyWaiters()) {
                     const finishedTask = activeTask;
                     activeTask = null;
                     current = null;
                     finishedTask.onFinished?.();
                     door.warmStandby = true;
                     warmReleaseRequested = false;
+                    warmSkipReread = false;
                     await new Promise((resolve) => {
                         warmStandby = { wake: resolve };
                         if (isClosing() || warmReleaseRequested || queue.length || scheduler.hasAnyWaiters()) {
@@ -599,7 +607,7 @@ export function createEngine(o) {
                     if (!isClosing() && !warmReleaseRequested && !scheduler.hasAnyWaiters() && dequeueNextPaint()) {
                         continue;
                     }
-                    if (!isClosing() && queue.length && queue[0]._swap && !scheduler.hasAnyWaiters()) {
+                    if (unloaded && !isClosing() && queue.length && queue[0]._swap && !scheduler.hasAnyWaiters()) {
                         handoffUnloadedToSwap = true;
                     } else if (scheduler.hasForegroundWaiters()) {
                         yieldedToForeground = true;
@@ -611,9 +619,11 @@ export function createEngine(o) {
         } catch (error) {
             activeTask?.onError?.(error);
         } finally {
+            const skipReread = warmSkipReread;
             door.warmStandby = false;
             warmStandby = null;
             warmReleaseRequested = false;
+            warmSkipReread = false;
             if (warmReleaser) {
                 const releaseFn = warmReleaser;
                 warmReleaser = null;
@@ -634,7 +644,7 @@ export function createEngine(o) {
                 }
                 const anyWaiting = scheduler.releaseExclusive({ yielded: yieldedToForeground });
                 activeTask?.onFinished?.();
-                if (!anyWaiting && unloaded && front.canRereadStory(lastTaskUser)) {
+                if (!anyWaiting && !skipReread && unloaded && front.canRereadStory(lastTaskUser)) {
                     front.reread().catch(() => {});
                 }
             }
@@ -724,7 +734,8 @@ export function createEngine(o) {
         get lane() { return front.getLane(); },
         get busy() { return !!current || queue.length > 0; },
         get isWarmExclusive() { return Boolean(warmStandby); },
-        releaseWarmExclusive() { return wakeWarmStandby({ release: true }); },
+        releaseWarmExclusive({ skipReread = false } = {}) { return wakeWarmStandby({ release: true, skipReread }); },
+        cancelReread: front.cancelReread,
         hasForegroundWaiters: scheduler.hasForegroundWaiters,
         hasOtherTenantWaiter: scheduler.hasOtherTenantWaiter,
         isStoryWarm: front.isStoryWarm,

@@ -159,7 +159,6 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                 chatForPrompt: msgs,
                 generationType: 'normal',
                 signal: session.controller.signal,
-                coldStoryOverride: true,
                 includeChat: false,
             });
             if (!store.isCurrent(gen) || store.state.generating.active) return;
@@ -217,7 +216,6 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
             const book = bookHint || lines[0]?.chat_metadata?.book || '';
             const session = store.beginSession({ avatar, file, tryId, tryLocalOnly: Boolean(tryLocalOnly), parent, book, stamp, lines, character });
             session.windowStats = store.getMeta().windowStats || null;
-            session.coldOpen = true;
             if (!isTry) saveLastOpenedStory(avatar, file);
 
             store.state.ui.libraryOpen = false;
@@ -601,10 +599,10 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                 temporary: false,
             });
             await api.saveBook({ name: forkBook, data: clonedBook });
-            await api.saveStory({ avatar: cur.avatar, file: forkFile, lines: cloned });
+            const savedFork = await api.saveStory({ avatar: cur.avatar, file: forkFile, lines: cloned });
             if (openSeq !== mySeq) return;
             toast('Fork created', 'ok');
-            await openStory(cur.avatar, forkFile);
+            await openStory(cur.avatar, forkFile, { preloaded: { lines: cloned, stamp: savedFork?.stamp || '' } });
         } catch (err) {
             toast(`Could not fork story: ${err.message}`, 'error');
         } finally {
@@ -688,8 +686,8 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                 });
             }
             await api.saveBook({ name: book, data: { entries } });
-            await api.saveStory({ avatar: narrator.avatar, file, lines, expectedStamp: 'missing' });
-            await openStory(narrator.avatar, file);
+            const savedNew = await api.saveStory({ avatar: narrator.avatar, file, lines, expectedStamp: 'missing' });
+            await openStory(narrator.avatar, file, { preloaded: { lines, stamp: savedNew?.stamp || '' } });
             if (!opening) await deps().turnRunner.runGeneration({ type: 'normal' });
         } catch (err) {
             toast(`Could not start story: ${err.message}`, 'error');

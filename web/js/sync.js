@@ -308,7 +308,10 @@ export function createSyncController({
         }
 
         if (ev.type === 'book-saved') {
-            if (ev.stamp && session.bookStamp && ev.stamp === session.bookStamp) return;
+            const matchesMain = Boolean(ev.stamp && session.bookStamp && ev.stamp === session.bookStamp);
+            const matchesExtra = Boolean(ev.stamp && session.extraBooksData instanceof Map
+                && [...session.extraBooksData.values()].some(b => b?.stamp && b.stamp === ev.stamp));
+            if (matchesMain || matchesExtra) return;
             reportEvent('sync', 'sync_book_changed');
             if (!fromBroadcast) broadcastSync(ev);
             if (!session.tryId && !generating.active && !isSaving()) {

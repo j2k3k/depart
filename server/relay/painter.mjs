@@ -1010,9 +1010,9 @@ export function createPainter(o) {
             warmReleasedHooks.add(fn);
             return () => { warmReleasedHooks.delete(fn); };
         },
-        releaseWarm({ force = false } = {}) {
+        releaseWarm({ force = false, skipReread = false } = {}) {
             if (hasActiveExclusivePaint() || httpBusy) return false;
-            const wokeEngine = Boolean(engine?.releaseWarmExclusive?.());
+            const wokeEngine = Boolean(engine?.releaseWarmExclusive?.({ skipReread }));
             const hadDaemon = Boolean(warmDaemon && !warmDaemon.stopping && warmDaemon.child?.exitCode === null);
             if (!wokeEngine && hadDaemon) {
                 void stopWarmDaemon({ force });

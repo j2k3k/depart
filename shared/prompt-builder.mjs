@@ -336,7 +336,6 @@ export async function buildStoryRequest({
     tokenPadding = 64,
     extraHistory = 0,
     nCtx = 0,
-    coldStory = false,
     wiSettings = {},
     books = {},
     settings = {},
@@ -500,10 +499,9 @@ export async function buildStoryRequest({
     if (continueTail) basePieces.push(formatTurnSnippet(continueTail.role, continueTail.content, caps));
     if (cleanFinal) basePieces.push(formatTurnSnippet('system', cleanFinal, caps));
 
-    const lagHeadroom = (!coldStory && steady.pin !== null && effectiveNCtx > 0)
+    const historyLimit = (steady.pin !== null && effectiveNCtx > 0)
         ? Math.max(contextBudget, Math.min(contextBudget + STORY_BUFFER, effectiveNCtx - maxTokens - tokenPadding))
         : contextBudget;
-    const historyLimit = coldStory ? baseBudget : lagHeadroom;
     const budgeted = await budgetTurnEntries(chatTurns, injectedPositions, {
         baseTokens: (await countTokens(basePieces.join(''))) + tokenPadding,
         historyLimit,

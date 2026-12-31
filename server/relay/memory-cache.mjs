@@ -27,10 +27,14 @@ export function createKvBorrowCache() {
 }
 
 async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null, options = {}) {
+    const skip = (reason) => {
+        try { options?.onSkip?.(reason); } catch { /* ignore */ }
+        return null;
+    };
     const kvBorrowAllowed = options?.kvBorrow !== undefined
         ? options.kvBorrow !== false
         : process.env.DEPART_KV_BORROW !== '0';
-    if (!kvBorrowAllowed) return null;
+    if (!kvBorrowAllowed) return skip('disabled');
     const call = async (path, reqOptions) => {
         try {
             const reply = await kcpp(path, { auth: true, timeout: 15000, ...reqOptions });
@@ -42,30 +46,40 @@ async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null
         method: 'POST', body: op === 'save' || op === 'load' ? { slot: 0 } : {},
     });
     const perf = () => call('/api/extra/perf');
-    const before = await perf();
-    if (!idle(before) || !current() || (guard && !before.quiet)) return null;
+    const perfReady = (p) => idle(p) && (!guard || !!p.quiet);
+    const backoff = Array.isArray(options?.idleBackoffMs) ? options.idleBackoffMs : [25, 50, 100, 150, 200];
+    let before = current() ? await perf() : null;
+    for (const ms of backoff) {
+        if (perfReady(before) || !current()) break;
+        await sleep(ms);
+        if (!current()) break;
+        before = await perf();
+    }
+    if (!current()) return null;
+    if (!perfReady(before)) return skip('not_idle');
 
     const model = await call('/api/v1/model');
     const modelName = typeof model?.result === 'string' ? model.result.trim() : '';
-    if (!modelName || /inactive/i.test(modelName)) return null;
+    if (!modelName || /inactive/i.test(modelName)) return skip('no_model');
 
     const caps = options?.resolveCapabilities
         ? options.resolveCapabilities({ modelName })
         : resolveServerModelCapabilities({ modelName, profilePath: options?.profilePath });
-    if (!caps.kvBorrow) return null;
+    if (!caps.kvBorrow) return skip('disabled');
 
     const modelKey = caps.modelName.toLowerCase();
-    if ((saveFailures.get(modelKey) || 0) >= MAX_CONSECUTIVE_SAVE_FAILURES) return null;
+    if ((saveFailures.get(modelKey) || 0) >= MAX_CONSECUTIVE_SAVE_FAILURES) return skip('save_failed');
 
     const info = await state('check');
     if (!info?.success || !Array.isArray(info.old_states) || !info.old_states.length
-        || !info.old_states.every(isEmptyKvSlot)) return null;
+        || !info.old_states.every(isEmptyKvSlot)) return skip('slot_occupied');
     const { new_tokens: tokens, new_state_size: size } = info;
-    if (!Number.isSafeInteger(tokens) || tokens < caps.kvMinTokens || !Number.isSafeInteger(size)
-        || size <= 0 || size > caps.kvMaxStateGiB * GiB) return null;
+    if (!Number.isSafeInteger(tokens) || tokens < caps.kvMinTokens) return skip('min_tokens');
+    if (!Number.isSafeInteger(size) || size <= 0 || size > caps.kvMaxStateGiB * GiB) return skip('max_size');
     let free;
-    try { free = await memory(); } catch { return null; }
-    if (!Number.isFinite(free) || free < caps.kvReserveGiB + size / GiB || !current()) return null;
+    try { free = await memory(); } catch { return skip('low_mem'); }
+    if (!current()) return null;
+    if (!Number.isFinite(free) || free < caps.kvReserveGiB + size / GiB) return skip('low_mem');
 
     const ticket = { tokens, size };
     const ours = async () => {
@@ -82,7 +96,7 @@ async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null
     // possible side effect, including if the save reply is lost.
     let reserved = false;
     if (guard) {
-        if (!await guard.reserve(ticket)) return null;
+        if (!await guard.reserve(ticket)) return skip('save_failed');
         reserved = true;
         if (!current()) {
             await guard.release().catch(() => false);
@@ -101,7 +115,7 @@ async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null
         }
         await clear();
         if (reserved) await guard.release().catch(() => false);
-        return null;
+        return skip('save_failed');
     }
     saveFailures.delete(modelKey);
     // Never leave a slot waiting for the phone to ask for its next turn.

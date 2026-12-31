@@ -6172,4 +6172,115 @@ test('no-store portrait redraw guards: scene-drawer, tools, and portrait-studio 
     assert.ok(modalCfg && sessionClearCb === null, 'onClose must unhook painter.onSessionClear');
 });
 
+test('Wave 2 T2-10 (voice-studio-ui & voice-audio): concurrent read-only refreshSettings dedup and manual Read Aloud depth-2 prefetch', async () => {
+    const { createVoicesController } = await import('../web/js/voices.js');
+    const audioEnv = installFakeAudioEnv({ initialState: 'running', autoEndMs: 25, withAudioSession: false });
+    const fakeDoc = {
+        hidden: false,
+        createElement: (tag) => makeHtmlContainer(tag),
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        getElementById: () => null,
+    };
+    const fakeWin = {
+        AudioContext: globalThis.window.AudioContext,
+        addEventListener() {},
+        removeEventListener() {},
+    };
+
+    try {
+        await withMockGlobals({ document: fakeDoc, window: fakeWin }, async () => {
+            const store = createStore({ storage: null });
+            store.beginSession({
+                avatar: 'Guide.png',
+                file: 'PrefetchStory',
+                lines: [
+                    { chat_metadata: { integrity: 'int-t210-1', depart: { title: 'PrefetchStory' } } },
+                    { is_user: false, mes: 'First line. Second line. Third line.' },
+                ],
+            });
+            let settingsCalls = 0;
+            let releaseSettings = null;
+            const spokenParts = [];
+            const wavHeader = Buffer.alloc(44);
+            wavHeader.write('RIFF', 0);
+            wavHeader.writeUInt32LE(36, 4);
+            wavHeader.write('WAVEfmt ', 8);
+            wavHeader.writeUInt32LE(16, 16);
+            wavHeader.writeUInt16LE(1, 20);
+            wavHeader.writeUInt16LE(1, 22);
+            wavHeader.writeUInt32LE(24000, 24);
+            wavHeader.writeUInt32LE(48000, 28);
+            wavHeader.writeUInt16LE(2, 32);
+            wavHeader.writeUInt16LE(16, 34);
+            wavHeader.write('data', 36);
+            wavHeader.writeUInt32LE(0, 40);
+
+            const voices = createVoicesController({
+                store,
+                api: {
+                    voicesRaw: async (payload) => {
+                        if (payload.action === 'settings') {
+                            settingsCalls++;
+                            await new Promise((r) => { releaseSettings = r; });
+                            return new Response(JSON.stringify({ available: true, turns: 10, narratorPreset: 'classic-literary', playerMode: 'inherit', presets: [] }), {
+                                status: 200,
+                                headers: { 'Content-Type': 'application/json' },
+                            });
+                        }
+                        if (payload.action === 'plan') {
+                            return new Response(JSON.stringify({
+                                token: 'tok-t210',
+                                count: 3,
+                                hasPlayer: false,
+                                parts: [
+                                    { part: 0, speaker: '', label: 'Narrator', text: 'First line.' },
+                                    { part: 1, speaker: '', label: 'Narrator', text: 'Second line.' },
+                                    { part: 2, speaker: '', label: 'Narrator', text: 'Third line.' },
+                                ],
+                            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                        }
+                        if (payload.action === 'speak') {
+                            spokenParts.push(payload.part);
+                            return new Response(JSON.stringify({ wav: wavHeader.toString('base64') }), {
+                                status: 200,
+                                headers: { 'Content-Type': 'application/json' },
+                            });
+                        }
+                        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                    },
+                    uploadVoiceRaw: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+                    acquireWakeLock: () => {},
+                    releaseWakeLock: () => {},
+                },
+                toast: () => {},
+                openModal: () => true,
+                confirmDialog: async () => true,
+                flush: async () => {},
+                persistBook: async () => {},
+                reportEvent: () => {},
+            });
+
+            // 1. Concurrent read-only refreshSettings() dedupes to 1 network request
+            const slot = makeHtmlContainer('div');
+            voices.mountSettings(slot);
+            if (slot.children[0]) slot.children[0].isConnected = true;
+            const p1 = voices.refreshSettings();
+            const p2 = voices.refreshSettings();
+            assert.equal(settingsCalls, 1, 'T2-10: concurrent read-only refreshSettings must share 1 in-flight request');
+            releaseSettings?.();
+            await Promise.all([p1, p2]);
+
+            // 2. Manual Read Aloud prefetches part 1 AND chains part 2 (depth 2) while part 0 is playing
+            voices.readPassage(0);
+            await new Promise(r => setTimeout(r, 15));
+            assert.ok(spokenParts.includes(0) && spokenParts.includes(1) && spokenParts.includes(2), `T2-10: manual Read Aloud must prefetch depth 2 while part 0 plays (saw ${JSON.stringify(spokenParts)})`);
+            voices.stop();
+        });
+    } finally {
+        audioEnv.restore();
+    }
+});
+
     // Verify Guided + Tweak test ends cleanly (External Importers add-on UI tested in tests/importers_addon_test.mjs)

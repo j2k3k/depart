@@ -318,14 +318,13 @@ export function createTurnRunner({
         };
     }
 
-    async function buildTurnPromptPayload({ chatForPrompt, generationType, retryNote = '', signal, coldStoryOverride = null, includeChat = false }) {
+    async function buildTurnPromptPayload({ chatForPrompt, generationType, retryNote = '', signal, includeChat = false }) {
         if (!includeChat) {
             await flushPersist();
         }
         const { session } = store.state;
         const s = store.activeSettings();
         const bookCtx = getActiveBookContext();
-        const coldStory = coldStoryOverride !== null ? !!coldStoryOverride : !!session.coldOpen;
 
         return api.buildPrompt({
             ...buildModelContextPayload(),
@@ -338,7 +337,6 @@ export function createTurnRunner({
             characterBooks: bookCtx.characterBooks,
             wiSettings: bookCtx.wiSettings,
             generationType,
-            coldStory,
             settings: s,
             nCtx: store.state.nCtx,
             nameBreakers: session.nameBreakers,
@@ -387,7 +385,6 @@ export function createTurnRunner({
     }
 
     function applyBuiltPromptMeta(session, built, chatForPrompt) {
-        session.coldOpen = false;
         session.cardPosition = built.cardPosition;
         if (built.promptToken) {
             session.lastStoryPromptToken = built.promptToken;
@@ -519,7 +516,6 @@ export function createTurnRunner({
 
             const metaBefore = store.getMeta();
             const prev = {
-                coldOpen: session.coldOpen,
                 cardPosition: session.cardPosition,
                 windowPin: metaBefore.windowPin,
                 promptSummary: metaBefore.promptSummary,
@@ -534,7 +530,6 @@ export function createTurnRunner({
                         generationType: isExtend ? 'normal' : type,
                         retryNote,
                         signal: combinedSignal,
-                        includeChat: isSwipe,
                     });
                     if (!store.isCurrent(gen)) return null;
                     applyBuiltPromptMeta(session, built, chatForPrompt);
@@ -564,7 +559,6 @@ export function createTurnRunner({
                     // Seamless 1x silent rebuild when an admin toggled AI route in the 100ms window between build-prompt and /start.
                     if (!gotFirstToken && routeRebuildAttempt < 1 && (err?.status === 410 || err?.code === 'prompt_expired')) {
                         routeRebuildAttempt++;
-                        session.coldOpen = prev.coldOpen;
                         session.cardPosition = prev.cardPosition;
                         session.windowStats = prev.windowStats;
                         const metaRestore = store.getMeta();
@@ -677,7 +671,6 @@ export function createTurnRunner({
                             chatForPrompt: store.state.session.lines.slice(1),
                             generationType: 'normal',
                             signal: session.controller.signal,
-                            coldStoryOverride: false,
                             includeChat: false,
                         }).catch(() => null);
                         return nextBuilt?.params || null;

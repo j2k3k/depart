@@ -917,7 +917,6 @@ def main():
                 if jid is not None:
                     _cancelled_ids.discard(jid)
                 _cancel_event.clear()
-            gc.collect()
 
 
 if __name__ == "__main__":

@@ -160,8 +160,30 @@ export function createComposer({
         }, 400);
     }
 
-    function storyTurnSummary() {
+    function storyTurnSummary({ needCounts = true } = {}) {
         const lines = store.state.session.lines;
+        if (!needCounts) {
+            let sawUserAfterNarrator = false;
+            for (let i = lines.length - 1; i >= 1; i--) {
+                const m = lines[i];
+                if (!m || m.is_system) continue;
+                if (m.is_user) {
+                    sawUserAfterNarrator = true;
+                } else {
+                    return {
+                        narratorCount: 0,
+                        turnsSinceEvent: 0,
+                        lastNarrator: {
+                            index: i - 1,
+                            swipes: Array.isArray(m.swipes) ? m.swipes.length : 1,
+                            prevUserDirection: false,
+                            isLast: !sawUserAfterNarrator,
+                        },
+                    };
+                }
+            }
+            return { narratorCount: 0, turnsSinceEvent: 0, lastNarrator: null };
+        }
         let narratorCount = 0;
         let turnsSinceEvent = 0;
         let lastNarrator = null;
@@ -476,7 +498,7 @@ export function createComposer({
         const hasDraft = !!els.input.value.trim();
 
         // Resting bar
-        const summary = storyTurnSummary();
+        const summary = storyTurnSummary({ needCounts: Boolean(s.eventOffers) });
         const narrator = summary.lastNarrator;
         const canRefine = hasOpen && !!narrator?.isLast && !turnBusy;
         const hasVersions = hasOpen && (narrator?.swipes || 1) > 1 && !turnBusy;
@@ -737,7 +759,7 @@ export function createComposer({
                 refresh,
                 avoid: targetKind === 'events' ? seenEvents : [],
             }) || [];
-            if (store.isCurrent(gen) && passageCacheKey(storyTurnSummary().lastNarrator) === key) {
+            if (store.isCurrent(gen) && passageCacheKey(storyTurnSummary({ needCounts: false }).lastNarrator) === key) {
                 if (ideas.length) {
                     if (targetKind === 'events') {
                         cachedEvents = ideas;

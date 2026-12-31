@@ -627,7 +627,7 @@ function helperFail(status, errorText, extra = {}) {
     };
 }
 
-async function extractHelperSuccess(response, { usedGrammar = false, fellBack = false, allowRestored = false } = {}) {
+async function extractHelperSuccess(response, { usedGrammar = false, fellBack = false, allowRestored = false, forceRestored = false } = {}) {
     const data = await response.json().catch(() => null);
     const rawText = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.results?.[0]?.text ?? '';
     return {
@@ -636,7 +636,7 @@ async function extractHelperSuccess(response, { usedGrammar = false, fellBack = 
         data,
         rawText,
         text: splitReasoning(rawText).text.trim(),
-        restored: allowRestored && data?.depart_restored === true,
+        restored: allowRestored && (forceRestored || data?.depart_restored === true),
         usedGrammar,
         fellBack,
         errorText: '',
@@ -775,5 +775,6 @@ export async function runHelperCompletion({
         );
     }
 
-    return extractHelperSuccess(response, { usedGrammar, fellBack, allowRestored: true });
+    const usedDedicatedSlot = Number.isInteger(body?.id_slot) && body.id_slot > 0;
+    return extractHelperSuccess(response, { usedGrammar, fellBack, allowRestored: true, forceRestored: usedDedicatedSlot });
 }

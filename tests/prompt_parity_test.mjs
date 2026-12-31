@@ -1224,3 +1224,154 @@ test('Steady-window fixes: rawSummary exposure, bounded lag pin, prompt-routes w
     assert.ok(shallowCardIdx >= 0 && shallowCard.stablePrefixMsgCount <= shallowCardIdx, 'depth <= 4 Story Card must stop stablePrefixMsgCount before it');
     assert.ok(deepCardIdx >= 0 && deepCard.stablePrefixMsgCount > deepCardIdx, 'depth > 4 Story Card remains in stable prefix');
 });
+
+test('Wave 1 T1-1: reopened long story with windowPin grown into STORY_BUFFER keeps Turn 1 and Turn 2 prefix identical', async () => {
+    const countTokens = (s) => Math.ceil(String(s || '').length / 4);
+    const chunkText = 'Lantern light flickers across the harbor stones as distant gulls wheel above the tide. '.repeat(8); // ~170 tokens
+    const chat = Array.from({ length: 160 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        mes: `Passage ${i}: ${chunkText}`,
+    }));
+    // Pin set near where history sits inside STORY_BUFFER (> baseBudget 19980, < contextBudget + STORY_BUFFER ~24076)
+    const pin = 40;
+    const baseOpts = {
+        chatMetadata: { depart: { windowPin: pin, promptSummary: 'Summary of earlier chapters.' } },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        maxContext: 20480,
+        maxTokens: 500,
+        extraHistory: 0,
+        nCtx: 32768,
+        apiType: 'koboldcpp',
+        modelName: 'gemma-4-31b',
+        settings: { steadyWindow: true, memoryEnabled: true },
+        memorizedThrough: 100,
+        countTokens,
+    };
+    const turn1 = await buildStoryRequest({ ...baseOpts, chat });
+    const turn2 = await buildStoryRequest({
+        ...baseOpts,
+        chat: [...chat, { is_user: false, mes: 'The harbor bell tolls once in the fog.' }, { is_user: true, mes: '> You look toward the pier.' }],
+        windowStats: { start: turn1.steady.start, tokens: turn1.fittedTokens, budget: 20480 - 500, baseBudget: 20480 - 500, lastIndex: chat.length - 1 },
+    });
+    assert.equal(turn1.steady.start, pin, 'Turn 1 must start at windowPin rather than trimming to baseBudget');
+    assert.equal(turn2.steady.start, pin, 'Turn 2 must preserve the exact same start index');
+    const prefixCheckLen = Math.min(turn1.stablePrefixEnd || 0, turn2.stablePrefixEnd || 0);
+    assert.ok(prefixCheckLen > 5000, 'Both turns must share a large stable prefix');
+    assert.equal(
+        turn2.params.prompt.slice(0, prefixCheckLen),
+        turn1.params.prompt.slice(0, prefixCheckLen),
+        'Turn 2 must NOT re-insert dropped pinned passages and bust Turn 1 KV cache',
+    );
+});
+
+test('Wave 2 T2-1 & T2-7: swipe prompt byte-parity (old reply vs empty slot) and default kvMinTokens 512', async () => {
+    const { detectModelCapabilities } = await import('../shared/lib/model-capabilities.js');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+
+    // 1. T2-1: swipe produces byte-identical prompt & params whether trailing message has old reply text or ''
+    const countTokens = (s) => Math.ceil(String(s || '').length / 4);
+    const sharedPrefix = [
+        { is_user: false, mes: 'Fog drapes the harbor pilings while the bell buoy tolls softly.' },
+        { is_user: true, mes: '> You say "Did the courier arrive?"' },
+    ];
+    const book = {
+        entries: {
+            1: { uid: 1, comment: 'Courier', key: ['courier'], content: 'Carries a waxed leather satchel.' },
+        },
+    };
+    const common = {
+        chatMetadata: { book: 'HarborBook', depart: { title: 'Harbor' } },
+        books: { chatBook: 'HarborBook', loadBook: () => book },
+        character: { name: 'Narrator' },
+        user: 'Alex',
+        generationType: 'swipe',
+        apiType: 'koboldcpp',
+        modelName: 'gemma-4-31b',
+        retryNote: 'Make the watchman more suspicious.',
+        countTokens,
+    };
+    const fromAuthoritativeDisk = await buildStoryRequest({
+        ...common,
+        chat: [...sharedPrefix, { is_user: false, mes: 'Old narrator reply that should be popped during swipe.' }],
+    });
+    const fromClientEmptySlot = await buildStoryRequest({
+        ...common,
+        chat: [...sharedPrefix, { is_user: false, mes: '' }],
+    });
+    assert.equal(fromAuthoritativeDisk.params.prompt, fromClientEmptySlot.params.prompt, 'T2-1: swipe prompt must be byte-identical whether trailing reply has old text or empty slot');
+    assert.deepEqual(fromAuthoritativeDisk.params, fromClientEmptySlot.params);
+
+    // 2. T2-7: default kvMinTokens is 512 in both model-capabilities.js and model-profiles.json
+    const caps = detectModelCapabilities({ modelName: 'gemma-4-31b' });
+    assert.equal(caps.kvMinTokens, 512, 'T2-7: default kvMinTokens must be 512');
+    const profPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../server/relay/model-profiles.json');
+    const prof = JSON.parse(fs.readFileSync(profPath, 'utf8'));
+    assert.equal(prof.defaults.kvMinTokens, 512, 'T2-7: model-profiles.json default kvMinTokens must be 512');
+});
+
+test('Wave 3 T3-1: inlineLore defaults on for Remote API, Qwen 4, Llama 3, Mistral, ChatML, and covers WI_POSITION.after while preserving Turn 0 cache stability', async () => {
+    const { detectModelCapabilities } = await import('../shared/lib/model-capabilities.js');
+
+    // 1. All model families default inlineLore: true; explicit profile opt-out still works
+    for (const name of ['gemma-4-31b', 'qwen3.5-35b-a3b', 'llama-3.3-70b-instruct', 'mistral-small-24b', 'chatml-custom-12b']) {
+        assert.equal(detectModelCapabilities({ modelName: name }).inlineLore, true, `T3-1: ${name} must default inlineLore to true`);
+    }
+    const optOut = detectModelCapabilities({
+        modelName: 'qwen3.5-35b-a3b',
+        profiles: { models: [{ match: 'qwen3.5', inlineLore: false }] },
+    });
+    assert.equal(optOut.inlineLore, false, 'T3-1: per-model profile inlineLore: false opt-out must still work');
+
+    // 2. Non-constant before & after cards route into inlineLore on Remote API and Qwen 4 -> Turn 0 stays byte-identical!
+    const countTokens = (s) => Math.ceil(String(s || '').length / 4);
+    const book = {
+        entries: {
+            1: { uid: 1, comment: 'Law', order: 200, constant: true, position: WI_POSITION.before, content: 'CONST_BEFORE_LAW' },
+            2: { uid: 2, comment: 'Harbor', order: 180, constant: true, position: WI_POSITION.after, content: 'CONST_AFTER_HARBOR' },
+            3: { uid: 3, comment: 'Eva', depart_type: 'character', order: 100, position: WI_POSITION.before, key: ['lantern'], content: 'DYNAMIC_BEFORE_EVA' },
+            4: { uid: 4, comment: 'Bram', depart_type: 'character', order: 90, position: WI_POSITION.after, key: ['lantern'], content: 'DYNAMIC_AFTER_BRAM' },
+        },
+    };
+    const quietChat = Array.from({ length: 14 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        mes: `Turn ${i}: Rain falls steadily across the stone steps.`,
+    }));
+    const triggeredChat = [
+        ...quietChat.slice(0, -1),
+        { is_user: true, mes: '> You raise the brass lantern toward the arch.' },
+    ];
+    for (const cfg of [
+        { apiType: 'remote-api', modelName: 'claude-sonnet-4-6' },
+        { apiType: 'koboldcpp', modelName: 'qwen3.5-35b-a3b' },
+        { apiType: 'koboldcpp', modelName: 'llama-3.3-70b-instruct' },
+    ]) {
+        const common = {
+            chatMetadata: { book: 'T31Book', depart: { title: 'T31' } },
+            books: { chatBook: 'T31Book', loadBook: () => book },
+            character: { name: 'Narrator' },
+            user: 'Alex',
+            ...cfg,
+            settings: { steadyWindow: true, memoryEnabled: true, stableCards: true },
+            countTokens,
+        };
+        const rQuiet = await buildStoryRequest({ ...common, chat: quietChat });
+        const rTrig = await buildStoryRequest({ ...common, chat: triggeredChat });
+        assert.equal(rTrig.wi.inlineLore.entries.length, 2, `T3-1 (${cfg.modelName}): both before and after dynamic cards must route into inlineLore`);
+        assert.equal(rTrig.wi.worldInfoBefore.includes('DYNAMIC_BEFORE_EVA'), false);
+        assert.equal(rTrig.wi.worldInfoAfter.includes('DYNAMIC_AFTER_BRAM'), false);
+        assert.equal(rTrig.wi.worldInfoBefore.includes('CONST_BEFORE_LAW'), true);
+        assert.equal(rTrig.wi.worldInfoAfter.includes('CONST_AFTER_HARBOR'), true);
+        if (cfg.apiType === 'remote-api') {
+            assert.equal(rTrig.params.system, rQuiet.params.system, 'T3-1: Remote API system prompt must stay byte-identical when dynamic cards trigger');
+        } else {
+            const firstTurnQuiet = rQuiet.prompt.split('\n')[0];
+            const firstTurnTrig = rTrig.prompt.split('\n')[0];
+            assert.equal(firstTurnTrig, firstTurnQuiet);
+            assert.equal(rTrig.wi.worldInfoBefore, rQuiet.wi.worldInfoBefore, `T3-1 (${cfg.modelName}): Turn 0 worldInfoBefore must stay identical`);
+            assert.equal(rTrig.wi.worldInfoAfter, rQuiet.wi.worldInfoAfter, `T3-1 (${cfg.modelName}): Turn 0 worldInfoAfter must stay identical`);
+        }
+    }
+});

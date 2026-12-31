@@ -4628,3 +4628,85 @@ test('Tier 1 voice perf: turns.mjs isRemote stamp, prepareAudio remote MLX warmu
     assert.equal(mergedChunks[1].text, `${shortTail} ${shortNext}`);
     assert.ok(mergedChunks[1].text.length <= 160, `Merged Part 1 must be <= 160 chars (got ${mergedChunks[1].text.length})`);
 });
+
+test('Wave 1 T1-6: prepareAudio stages narrator Part 0 on Auto-Read Say turns in Silent-MC stories', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dep-t16-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const dirs = { root: tmp, chats: path.join(tmp, 'chats'), worlds: path.join(tmp, 'worlds') };
+    fs.mkdirSync(path.join(dirs.chats, 'Narrator'), { recursive: true });
+    fs.mkdirSync(dirs.worlds, { recursive: true });
+    const integrity = 't16-silent-mc-1';
+    const storyPath = path.join(dirs.chats, 'Narrator', 'SayStory.jsonl');
+    fs.writeFileSync(storyPath, [
+        { chat_metadata: { integrity, depart: { title: 'SayStory' } } },
+        { is_user: false, is_system: false, mes: 'The harbor bell rings.' },
+        { is_user: true, is_system: false, mes: '> You say "Where did the ferry go?"' },
+    ].map(x => JSON.stringify(x)).join('\n') + '\n');
+
+    const sbDir = setupTempStorybook(tmp, ['narrator']);
+    const renderedTexts = [];
+    const relay = createVoiceRelay({
+        memory: createMemoryStore(),
+        userKey: () => 'u-t16',
+        tts: { storybookDir: sbDir },
+        worker: {
+            available: () => true,
+            idleForPreview: () => true,
+            render: async (job) => { renderedTexts.push(job.text); return makePcmWav({ frames: 1200 }); },
+            pause() {},
+            close() {},
+        },
+        catalog: () => [],
+    });
+    t.after(() => relay.close());
+
+    // Open context with settings call so owner exists (no player voice attached, no user playerDefault, no forPlayer preset)
+    await relay.dispatch({
+        user: { directories: dirs },
+        body: { avatar: 'Narrator.png', file: 'SayStory', tryId: '', integrity, action: 'settings' },
+    });
+    const turn = {
+        mode: 'full', id: 't16_turn_1', user: 'u-t16', avatar: 'Narrator.png',
+        chat: 'SayStory', tryId: '', isRemote: false, abort: new AbortController(),
+    };
+    const sse = [Buffer.from('data: {"choices":[{"text":"The watchman points across the misty pier."}]}\n\ndata: [DONE]\n\n')];
+    await relay.prepareAudio(turn, sse);
+    assert.equal(renderedTexts.length, 1, 'T1-6: Silent-MC Say turn must stage narrator Part 0 instead of bailing on unconfigured Say');
+    assert.equal(renderedTexts[0], 'The watchman points across the misty pier.');
+});
+
+test('Wave 2 T2-4 & T2-5: tail-only speechContext parsing and role-epithet skip of LLM cast when zero named NPCs are present', async () => {
+    const { speechContext } = await import('../server/relay/voice/playback.mjs');
+    const { parsePassage, startAttribution } = await import('../server/relay/voice/script.mjs');
+
+    // 1. T2-4: speechContext(jsonl, { tail: 3 }) preserves total length & skips JSON.parse on earlier lines
+    const lines = [
+        '{BROKEN_HEADER_NOT_PARSED_WHEN_TAIL_ONLY',
+        '{BROKEN_LINE_1_NOT_PARSED',
+        JSON.stringify({ is_user: false, mes: 'Line two.' }),
+        JSON.stringify({ is_user: true, mes: '> You look around.' }),
+        JSON.stringify({ is_user: false, mes: 'Line four.' }),
+    ].join('\n');
+    const tail = speechContext(lines, { tail: 3 });
+    assert.equal(tail.length, 5, 'T2-4: sparse tail array must preserve exact total length');
+    assert.equal(tail[0], undefined, 'T2-4: lines before tail window must remain unparsed');
+    assert.equal(tail[1], undefined);
+    assert.equal(tail[2].mes, 'Line two.');
+    assert.equal(tail[4].mes, 'Line four.');
+
+    // 2. T2-5: explicit 3rd-person role epithet with zero named NPCs in passage skips LLM infer(["You"])
+    const rows = [
+        { book: 'World', key: 'k-elena', entry: { uid: 0, comment: 'Elena', depart_type: 'character', key: ['Elena'] } },
+    ];
+    const prose = 'You step up to the counter. The old man says, "Room is two silver."';
+    const parts = parsePassage(prose, null);
+    const attr = startAttribution(parts, {
+        rows, defaults: [], player: true, scene: { active: [], prior: new Map() }, worldRules: null,
+    });
+    let inferCalls = 0;
+    await attr.finish(async () => { inferCalls++; return { 1: 'You' }; }, '');
+    assert.equal(inferCalls, 0, 'T2-5: role-epithet passage with zero named NPCs must skip castWithLlm(["You"])');
+    const quotes = attr.spans.filter(s => s.dialogue);
+    assert.equal(quotes.length, 1);
+    assert.equal(quotes[0].speaker, 'old man', 'T2-5: explicit role epithet speaker must be preserved');
+});

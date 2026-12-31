@@ -362,27 +362,47 @@ export function createVoiceStudioUi({
             inner.querySelector('#vsAutoVariety')?.addEventListener('change', e => { void refresh({ autoVariety: Boolean(e.target.checked) }); });
         }
 
+        let inFlightRead = null;
+        let inFlightReadKey = '';
         async function refresh(patch = null) {
             if (locked()) return false;
-            const seq = ++refreshSeq;
             const owner = current();
-            try {
-                const response = owner
-                    ? await audio.call(owner, { action: 'settings', ...(patch || {}) })
-                    : await request(null, { action: 'settings' });
-                if (seq !== refreshSeq || locked() || (owner ? !same(owner) : Boolean(current())) || !box.isConnected) return false;
-                loadFailed = false;
-                settingsData = lastSettingsData = response;
-                renderBody();
-                return true;
-            } catch {
-                if (seq === refreshSeq && !locked() && box.isConnected) {
-                    loadFailed = true;
-                    settingsData = null;
-                    renderBody();
-                }
-                return false;
+            const ownerKey = owner ? `${owner.avatar || ''}|${owner.file || ''}|${owner.tryId || ''}` : '';
+            if (!patch && inFlightRead && inFlightReadKey === ownerKey) return inFlightRead;
+            if (patch) {
+                inFlightRead = null;
+                inFlightReadKey = '';
             }
+            const seq = ++refreshSeq;
+            const run = (async () => {
+                try {
+                    const response = owner
+                        ? await audio.call(owner, { action: 'settings', ...(patch || {}) })
+                        : await request(null, { action: 'settings' });
+                    if (seq !== refreshSeq || locked() || (owner ? !same(owner) : Boolean(current())) || !box.isConnected) return false;
+                    loadFailed = false;
+                    settingsData = lastSettingsData = response;
+                    renderBody();
+                    return true;
+                } catch {
+                    if (seq === refreshSeq && !locked() && box.isConnected) {
+                        loadFailed = true;
+                        settingsData = null;
+                        renderBody();
+                    }
+                    return false;
+                } finally {
+                    if (inFlightRead === run) {
+                        inFlightRead = null;
+                        inFlightReadKey = '';
+                    }
+                }
+            })();
+            if (!patch) {
+                inFlightRead = run;
+                inFlightReadKey = ownerKey;
+            }
+            return run;
         }
 
         renderBody();

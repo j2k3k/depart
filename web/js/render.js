@@ -419,6 +419,7 @@ export function createRenderer({
         const isLive = !inlineEditing && kind === 'narration' && generating.active && generating.liveIndex === idx;
 
         if (art.dataset.kind !== kind) art.dataset.kind = kind;
+        art.classList.toggle('is-older', idx < messagesLen - 30);
         art.classList.toggle('is-selected', selected);
         art.classList.toggle('is-bookmarked', isBookmarked);
         art.classList.toggle('is-speaking', isSpeaking);

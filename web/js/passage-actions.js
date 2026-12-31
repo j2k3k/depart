@@ -25,7 +25,11 @@ export function createPassageActions({
         if (!activeSwitches.has(target) && target.swipe_id === newSwipeId && target.mes === target.swipes[newSwipeId]) return false;
         cancelBackgroundWork?.();
         const { renderer, sceneDrawer } = getDeps();
-        const syncPassages = () => { renderer?.render?.(); sceneDrawer?.render?.(); };
+        const syncPassages = () => {
+            if (renderer?.renderPassage) renderer.renderPassage(idx);
+            else renderer?.render?.();
+            sceneDrawer?.render?.();
+        };
         const gen = session.generation;
 
         const existing = activeSwitches.get(target);
@@ -186,12 +190,17 @@ export function createPassageActions({
                 list.sort((a, b) => a.index - b.index);
             }
             meta.bookmarks = list;
-            renderer?.render?.();
+            if (renderer?.renderPassage) renderer.renderPassage(idx);
+            else renderer?.render?.();
             sceneDrawer?.render?.();
         }, {
             toast,
             errorMessage: 'Could not save bookmark',
-            onRollback: () => { renderer?.render?.(); sceneDrawer?.render?.(); },
+            onRollback: () => {
+                if (renderer?.renderPassage) renderer.renderPassage(idx);
+                else renderer?.render?.();
+                sceneDrawer?.render?.();
+            },
         });
         if (out.status === 'saved') toast(removed ? 'Bookmark removed' : `Bookmarked passage ${idx + 1}`, removed ? 'info' : 'ok');
     }

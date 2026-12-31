@@ -59,7 +59,7 @@ function computeInlineLore({
 
     const selected = new Set();
     for (const entry of activatedEntries) {
-        if (!entry || entry.disable || entry.constant || entry.position !== WI_POSITION.before) continue;
+        if (!entry || entry.disable || entry.constant || (entry.position !== WI_POSITION.before && entry.position !== WI_POSITION.after)) continue;
         if (!(chatBook && entry.world === chatBook) && !CARD_TYPES.includes(entry.depart_type)) continue;
         selected.add(entry);
     }
@@ -226,7 +226,9 @@ function partitionActivatedEntries(activatedList, inlinePlan, coreChatLength) {
             case WI_POSITION.before:
                 (canRouteInline && inlinePlan.selected.has(entry) ? inlineEntries : beforeEntries).push(content);
                 break;
-            case WI_POSITION.after: afterEntries.push(content); break;
+            case WI_POSITION.after:
+                (canRouteInline && inlinePlan.selected.has(entry) ? inlineEntries : afterEntries).push(content);
+                break;
             case WI_POSITION.ANTop: ANTopEntries.push(content); break;
             case WI_POSITION.ANBottom: ANBottomEntries.push(content); break;
             case WI_POSITION.atDepth: {

@@ -649,13 +649,12 @@ export function createVoiceAudio({
                 signal.throwIfAborted();
                 const next = queue[i + 1];
                 if (next) next.pending ??= get(next);
-                if (!manual) {
-                    for (let k = i + 2; k <= i + aheadCount && k < queue.length; k++) {
-                        queue[k].pending ??= queue[k - 1].pending.then(result =>
-                            (!queue[k - 1].skip.signal.aborted && result.error) || signal.aborted
-                                ? { error: result.error || signal.reason }
-                                : get(queue[k]));
-                    }
+                const maxAhead = manual ? 2 : aheadCount;
+                for (let k = i + 2; k <= i + maxAhead && k < queue.length; k++) {
+                    queue[k].pending ??= queue[k - 1].pending.then(result =>
+                        (!queue[k - 1].skip.signal.aborted && result.error) || signal.aborted
+                            ? { error: result.error || signal.reason }
+                            : get(queue[k]));
                 }
                 if (item.skip.signal.aborted) continue;
                 if (error) throw error;

@@ -496,18 +496,19 @@ export function createStore({ storage = globalThis.localStorage } = {}) {
         }
     }
 
-    function pushUndoSnapshot({ trackBookmarks = false, trackMemories = false } = {}) {
+    function pushUndoSnapshot({ trackBookmarks = false, trackMemories = false, preclonedMessages = null } = {}) {
         const meta = state.session.lines[0]?.chat_metadata?.depart;
         const curCount = Math.max(0, state.session.lines.length - 1);
         if (Array.isArray(meta?.bookmarks) && meta.bookmarks.some(b => b && b.index >= curCount)) {
             meta.bookmarks = meta.bookmarks.filter(b => b && b.index < curCount);
         }
         state.session.undoStack.push({
-            messages: structuredClone(state.session.lines.slice(1)),
+            messages: Array.isArray(preclonedMessages) ? preclonedMessages : structuredClone(state.session.lines.slice(1)),
             bookmarks: trackBookmarks ? structuredClone(Array.isArray(meta?.bookmarks) ? meta.bookmarks : []) : null,
             continuity: trackMemories ? cloneContinuity(meta) : null,
         });
-        if (state.session.undoStack.length > 30) state.session.undoStack.shift();
+        const maxUndo = Math.max(8, Math.min(30, Math.floor(15000 / Math.max(1, curCount))));
+        while (state.session.undoStack.length > maxUndo) state.session.undoStack.shift();
         state.session.redoStack = [];
     }
 

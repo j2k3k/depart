@@ -400,7 +400,6 @@ export function createLiveReveal({ container, scrollEl = null, mode = 'sentences
             finalizeInlineDom(slot.md, slot.el);
         }
         lastShownAt = performance.now();
-        onProgress?.();
     }
 
     function renderInstantPara(slot, text, paraComplete) {
@@ -497,11 +496,13 @@ export function createLiveReveal({ container, scrollEl = null, mode = 'sentences
         const dt = lastFrameAt ? Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000)) : 0.016;
         lastFrameAt = now;
 
+        let didAppend = false;
         if (effectiveMode === 'sentences') {
             if (queue.length && now >= sentenceNextAt) {
                 const item = queue.shift();
                 queuedChars = Math.max(0, queuedChars - item.text.length);
                 appendSegment(item.paraIdx, item.text, 'sentence');
+                didAppend = true;
                 sentenceNextAt = now + (finished ? SENTENCE_GAP_DONE_MS : SENTENCE_GAP_MS);
             }
         } else if (effectiveMode === 'words') {
@@ -528,8 +529,10 @@ export function createLiveReveal({ container, scrollEl = null, mode = 'sentences
                         break;
                     }
                 }
+                if (emitted > 0) didAppend = true;
             }
         }
+        if (didAppend) onProgress?.();
 
         const stillGliding = glideScroll(dt);
         if (stillGliding) {
@@ -587,14 +590,17 @@ export function createLiveReveal({ container, scrollEl = null, mode = 'sentences
             clearTimeout(settleTimer);
             settleTimer = null;
         }
+        let didAppend = false;
         while (queue.length) {
             const item = queue.shift();
             queuedChars = Math.max(0, queuedChars - item.text.length);
             appendSegment(item.paraIdx, item.text, 'static');
+            didAppend = true;
         }
         for (const slot of paragraphs) {
             if (finished || slot.complete) finalizeInlineDom(slot.md, slot.el);
         }
+        if (didAppend) onProgress?.();
         if (scrollEl && following) {
             writeAutoScroll(Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight));
         }

@@ -32,11 +32,12 @@ function firstSentence(text, max = 150) {
 }
 
 function findPresentCharacters(messages, rows) {
-    const recent = messages
-        .filter(m => m && !m.is_system && typeof m.mes === 'string')
-        .slice(-6)
-        .map(m => m.mes.toLowerCase())
-        .join('\n');
+    const recentChunks = [];
+    for (let i = messages.length - 1; i >= 0 && recentChunks.length < 6; i--) {
+        const m = messages[i];
+        if (m && !m.is_system && typeof m.mes === 'string') recentChunks.push(m.mes.toLowerCase());
+    }
+    const recent = recentChunks.reverse().join('\n');
     const out = [];
     for (const row of rows) {
         const e = row?.entry || row;
@@ -165,7 +166,7 @@ export function createSceneDrawer({
             <div class="dep-card dep-card-active">
                 <div class="dep-card-row">
                     <strong>Catch-Up Recap</strong>
-                    <span class="dep-mono dep-muted">${messages.length} passages</span>
+                    <span id="scenePassageCount" class="dep-mono dep-muted"></span>
                 </div>
                 <div style="font-size:13.5px; line-height:1.45;">${escapeHtml(recap)}</div>
             </div>` : ''}
@@ -201,9 +202,15 @@ export function createSceneDrawer({
                 </div>
                 ${chaptersHtml}
             </div>`;
-        if (nextHtml === lastHtml) return;
+        if (nextHtml === lastHtml) {
+            const countEl = bodyEl.querySelector?.('#scenePassageCount');
+            if (countEl) countEl.textContent = `${messages.length} passages`;
+            return;
+        }
         lastHtml = nextHtml;
         bodyEl.innerHTML = nextHtml;
+        const countEl = bodyEl.querySelector?.('#scenePassageCount');
+        if (countEl) countEl.textContent = `${messages.length} passages`;
 
         bodyEl.querySelector('#btnSceneEditFacts')?.addEventListener('click', () => onOpenMemory?.());
         bodyEl.querySelector('#btnSceneAllCards')?.addEventListener('click', () => onOpenCard?.(null));

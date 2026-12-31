@@ -238,7 +238,10 @@ export function transactLines(store, persistStoryFn, mutator, {
             const prevRedo = curSession.redoStack.slice();
             return {
                 mutate: () => {
-                    if (undoSnapshot) store.pushUndoSnapshot(undoSnapshot === true ? {} : undoSnapshot);
+                    if (undoSnapshot) {
+                        const opts = undoSnapshot === true ? {} : undoSnapshot;
+                        store.pushUndoSnapshot({ ...opts, preclonedMessages: prevLines.slice(1) });
+                    }
                     return mutator(curSession);
                 },
                 restore: () => {

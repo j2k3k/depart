@@ -99,6 +99,9 @@ export function createContinuityController({
     /* -------------------------------------------------------------- */
     /* Suggested Story Cards                                          */
     /* -------------------------------------------------------------- */
+    let suggestedCacheKey = '';
+    let suggestedCache = [];
+
     function getSuggestedCards(limit = 6) {
         const { session } = store.state;
         const meta = ensureMetaArrays();
@@ -108,22 +111,40 @@ export function createContinuityController({
         const existingEntries = typeof store.getAllBookEntries === 'function'
             ? store.getAllBookEntries().map(r => r.entry)
             : Object.values(session.bookData?.entries || {});
-        const known = new Set();
-        for (const e of existingEntries) {
-            for (const n of cardNames(e)) known.add(n);
-        }
-        for (const d of meta.dismissedSuggestions || []) known.add(String(d).toLowerCase());
-
         const exclude = [
             meta.playerName,
             store.activeSettings().userName,
             session.character?.name,
             ...existingEntries.flatMap(e => [e.comment, ...(e.key || [])]),
         ].filter(Boolean);
+        const extraStamps = session.extraBooksData instanceof Map
+            ? [...session.extraBooksData.entries()].map(([k, v]) => `${k}:${v?.stamp || ''}`).join(',')
+            : '';
+        const cacheKey = [
+            session.generation,
+            session.stamp || '',
+            messages.length,
+            messages.at(-1)?.mes?.length || 0,
+            session.bookStamp || '',
+            session.bookRev || 0,
+            extraStamps,
+            (meta.dismissedSuggestions || []).join('\x00'),
+            exclude.join('\x00'),
+            limit,
+        ].join('|');
+        if (cacheKey === suggestedCacheKey) return suggestedCache;
 
-        return findStoryNames(messages, exclude, 3)
+        const known = new Set();
+        for (const e of existingEntries) {
+            for (const n of cardNames(e)) known.add(n);
+        }
+        for (const d of meta.dismissedSuggestions || []) known.add(String(d).toLowerCase());
+
+        suggestedCache = findStoryNames(messages, exclude, 3)
             .filter(item => !known.has(item.name.toLowerCase()))
             .slice(0, limit);
+        suggestedCacheKey = cacheKey;
+        return suggestedCache;
     }
 
     async function dismissSuggestion(name) {

@@ -297,12 +297,20 @@ export function registerPaintRoutes(router, { painter, engine, memory, userKey, 
 
     async function withReferencePictures(items, dirs, user, owner) {
         if (!Array.isArray(items)) return items;
+        const refCache = new Map();
+        const loadRef = (url) => {
+            if (!refCache.has(url)) {
+                refCache.set(url, Promise.resolve(referencePicture(url, dirs, user, owner))
+                    .then(bytes => (bytes ? bytes.toString('base64') : null)));
+            }
+            return refCache.get(url);
+        };
         return Promise.all(items.map(async (item) => {
             const refs = {};
             for (const [, url] of String(item?.prompt || '').matchAll(REF_TAG_RE)) {
                 if (refs[url] || Object.keys(refs).length >= TENANT_LIMITS.paintMaxRefs) continue;
-                const bytes = await referencePicture(url, dirs, user, owner);
-                if (bytes) refs[url] = bytes.toString('base64');
+                const b64 = await loadRef(url);
+                if (b64) refs[url] = b64;
             }
             return { ...item, ref_images: refs };
         }));

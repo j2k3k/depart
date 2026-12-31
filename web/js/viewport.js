@@ -135,8 +135,13 @@ export function bindViewport({ appEl, scrollEl, win = globalThis, storage = unde
     let dockObserver = null;
 
     function applyVar(name, value) {
-        appEl.style.setProperty(name, value);
-        doc?.documentElement?.style?.setProperty?.(name, value);
+        if (appEl.style.getPropertyValue?.(name) !== value) {
+            appEl.style.setProperty(name, value);
+        }
+        const rootStyle = doc?.documentElement?.style;
+        if (rootStyle?.setProperty && rootStyle.getPropertyValue?.(name) !== value) {
+            rootStyle.setProperty(name, value);
+        }
     }
 
     function measureDock() {

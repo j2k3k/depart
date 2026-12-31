@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import { buildStoryRequest, buildPreReadRequest, buildRawRequest } from '../../shared/prompt-builder.mjs';
 import { SAMPLER_PRESETS, REPLY_TOKENS, WINDOW_PRESETS, STORY_BUFFER } from '../../shared/prompt-presets.mjs';
-import { planSteadyWindow, summaryAt, memorizedThrough as calcMemorizedThrough } from '../../shared/lib/memory.js';
+import { STEADY_MARGIN, planSteadyWindow, summaryAt, memorizedThrough as calcMemorizedThrough } from '../../shared/lib/memory.js';
 import { continuityGrammar } from '../../shared/lib/continuity.js';
 import { VOICE_TRAITS_GRAMMAR } from '../../shared/lib/gbnf.js';
 import { normalizeModelName } from '../../shared/lib/model-capabilities.js';
@@ -61,6 +61,7 @@ async function resolveLiveModel(relay, b = {}, { role = 'member', purpose = 'sto
                 label: route.providerLabel || 'Remote API',
                 chatCompletions: true,
                 thinkingStyle: 'none',
+                inlineLore: true,
                 storyBuffer: true,
                 kvBorrow: false,
                 supportsGrammar: false,
@@ -329,7 +330,6 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 maxTokens,
                 nCtx: effectiveNCtx,
                 extraHistory,
-                coldStory: !!b.coldStory,
                 wiSettings: b.wiSettings || {},
                 books: {
                     chatBook: chatBookName,
@@ -488,21 +488,26 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             let nextWindowJump = b.nextWindowJump || null;
             let jumpResult = null;
             if (!nextWindowJump && b.steadyWindow !== false && b.windowStats && typeof b.windowStats === 'object') {
-                const lines = heldStory
-                    ? (heldStory.chat || [])
-                    : ((avatar && file) ? (() => {
-                        const filePath = resolveChatPath(dirs, avatar, file);
-                        return fs.existsSync(filePath) ? readJsonlFile(filePath) : [];
-                    })() : []);
+                const ws = b.windowStats;
+                const cpt = ws.charsPerToken || 4;
+                const knownReplyLen = Number(b.lastReplyLength) || 0;
+                const needsJumpCheck = !(knownReplyLen > 0 && ws.budget > 0
+                    && (ws.tokens + Math.ceil(knownReplyLen / cpt)) <= ws.budget - STEADY_MARGIN);
+                const lines = !needsJumpCheck
+                    ? []
+                    : (heldStory
+                        ? (heldStory.chat || [])
+                        : ((avatar && file) ? (() => {
+                            const filePath = resolveChatPath(dirs, avatar, file);
+                            return fs.existsSync(filePath) ? readJsonlFile(filePath) : [];
+                        })() : []));
                 if (lines.length > 1) {
                     const meta = lines[0]?.chat_metadata?.depart || {};
                     const allMsgs = lines.slice(1);
-                    const ws = b.windowStats;
-                    const cpt = ws.charsPerToken || 4;
                     const sizedMsgs = allMsgs
                         .map((m, idx) => m?.is_system ? null : { index: idx, tokens: Math.ceil(String(m?.mes || '').length / cpt) + 6 })
                         .filter(Boolean);
-                    const replyLen = Number(b.lastReplyLength) || String(allMsgs.at(-1)?.mes || '').length;
+                    const replyLen = knownReplyLen || String(allMsgs.at(-1)?.mes || '').length;
                     const nextStart = planSteadyWindow({
                         start: ws.start,
                         messages: sizedMsgs,
@@ -551,7 +556,7 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
                 : { apiType: (isAdminRole(role) && b.apiType) ? b.apiType : 'koboldcpp', capabilities: null, totalSlots: 0 };
 
             if (b.respectSkipWarm === true && !nextWindowJump && !b.kvDirty) {
-                if (liveModelInfo.capabilities?.skipWarmPreRead) return res.status(204).end();
+                if (liveModelInfo.capabilities?.skipWarmPreRead && relay?.engine?.isStoryWarm?.(scope)) return res.status(204).end();
             }
 
             const resolvedPrefixEnd = nextWindowJump

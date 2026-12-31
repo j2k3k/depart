@@ -5112,20 +5112,48 @@ if (isDaemon) {
         save: n => `/user/images/A/${n}`,
     });
     assert.equal((await waitEnded(zJob, 'u1')).phase, 'done');
-    for (let i = 0; i < 50 && (engine.busy || painter.daemonActive); i++) await new Promise(r => setTimeout(r, 15));
     assert.equal(unloadCalls, unloads0, 'Z-Image-Turbo-4bit with 16 GB free must skip KoboldCpp unload');
     assert.equal(restoreCalls, restores0, 'Co-resident paint must skip KoboldCpp restore');
-    assert.equal(engine.isWarmExclusive, false, 'Co-resident paint must release EXCLUSIVE_HOLD immediately');
-    assert.equal(painter.daemonActive, false, 'Co-resident paint must stop warmDaemon cleanly in finally');
+    assert.equal(engine.isWarmExclusive, true, 'T1-5: Co-resident paint must stay in warm standby for consecutive paints');
+    assert.equal(painter.daemonActive, true, 'T1-5: Co-resident paint must keep warmDaemon alive');
+    const z1Pid = readProbes().at(-1).pid;
 
-    // Qwen-Image-2.1 -> fail-closed unload even with 16 GB free
+    // Second consecutive co-resident paint reuses the SAME warm daemon PID with 0 unloads and 0 restores
+    const zJob2 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'co-z2', prompt: 'Co-resident shot 2', seed: 101, image_model: zSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(zJob2, 'u1')).phase, 'done');
+    assert.equal(unloadCalls, unloads0, 'T1-5: second co-resident paint must still skip KoboldCpp unload');
+    assert.equal(restoreCalls, restores0, 'T1-5: second co-resident paint must still skip KoboldCpp restore');
+    assert.equal(readProbes().at(-1).pid, z1Pid, 'T1-5: consecutive co-resident paint must reuse same warm daemon PID');
+
+    // Releasing co-resident warm standby stops daemon cleanly with 0 unloads and 0 restores
+    painter.releaseWarm();
+    for (let i = 0; i < 80 && (engine.isWarmExclusive || painter.daemonActive); i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(engine.isWarmExclusive, false, 'releaseWarm must release co-resident warm standby');
+    assert.equal(painter.daemonActive, false, 'releaseWarm must stop warmDaemon cleanly');
+    assert.equal(unloadCalls, unloads0);
+    assert.equal(restoreCalls, restores0);
+
+    // Re-enter co-resident standby, then transition directly into non-co-resident Qwen-Image-2.1 -> MUST recheck and unload!
+    const zJob3 = painter.start({
+        user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
+        items: [{ id: 'co-z3', prompt: 'Co-resident before qwen', seed: 102, image_model: zSpec }],
+        save: n => `/user/images/A/${n}`,
+    });
+    assert.equal((await waitEnded(zJob3, 'u1')).phase, 'done');
+    assert.equal(engine.isWarmExclusive, true);
+
+    // Qwen-Image-2.1 -> fail-closed unload even when woken from co-resident warm standby with 16 GB free
     const qJob = painter.start({
         user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S',
         items: [{ id: 'un-q1', prompt: 'Qwen shot', seed: 11, image_model: qwenSpec }],
         save: n => `/user/images/A/${n}`,
     });
     assert.equal((await waitEnded(qJob, 'u1')).phase, 'done');
-    assert.equal(unloadCalls, unloads0 + 1, 'Qwen-Image-2.1 must always unload KoboldCpp');
+    assert.equal(unloadCalls, unloads0 + 1, 'Qwen-Image-2.1 must unload KoboldCpp even after co-resident warm standby');
     await waitRestore(restores0 + 1);
 
     // 8-bit image model -> fail-closed unload even with 16 GB free
@@ -5405,4 +5433,501 @@ print(json.dumps(calls))
     assert.equal('output_resolution' in pyCalls[0], false, 'Z-Image must not pass output_resolution');
     assert.equal(pyCalls[1].output_resolution, 896, 'Qwen 2.1 Turbo 768x1024 ref edit must pass output_resolution=896');
     assert.equal(pyCalls[2].output_resolution, 896, 'Qwen 2.1 768x1024 ref edit must pass output_resolution=896');
+});
+
+test('Wave 1 T1-2, T1-3, T1-4: KV borrow !idle poll + kvBorrowReason telemetry, skipWarmPreRead isStoryWarm check, and Voice skipReread/cancelReread', async (t) => {
+    const { createKvBorrowCache } = await import('../server/relay/memory-cache.mjs');
+    const { createKvTelemetry } = await import('../server/relay/kv-telemetry.mjs');
+    const { createEngine } = await import('../server/relay/engine.mjs');
+
+    // 1. T1-2a: memory-cache polls !idle briefly before giving up, and reports skip reasons via onSkip
+    let perfCalls = 0;
+    let savedSlots = 0;
+    const skips = [];
+    const cache = createKvBorrowCache();
+    let totalGens = 1;
+    let slotSaved = false;
+    const fakeKcpp = async (p) => {
+        if (p === '/api/extra/perf') {
+            perfCalls++;
+            if (perfCalls === 1) return { ok: true, json: { idle: false, queue: 1, total_gens: totalGens, quiet: false } };
+            return { ok: true, json: { idle: true, queue: 0, total_gens: totalGens, quiet: true } };
+        }
+        if (p === '/api/v1/model') return { ok: true, json: { result: 'koboldcpp/gemma-4-31b' } };
+        if (p === '/api/admin/check_state') {
+            return {
+                ok: true,
+                json: {
+                    success: true,
+                    old_states: slotSaved ? [{ tokens: 4096, size: 64 * 1024 * 1024 }] : [{ tokens: 0, size: 0 }],
+                    new_tokens: 4096,
+                    new_state_size: 64 * 1024 * 1024,
+                },
+            };
+        }
+        if (p === '/api/admin/save_state') { savedSlots++; slotSaved = true; return { ok: true, json: { success: true, new_tokens: 4096, new_state_size: 64 * 1024 * 1024 } }; }
+        if (p === '/api/admin/load_state') return { ok: true, json: { success: true, new_tokens: 4096 } };
+        if (p === '/api/admin/clear_state') { slotSaved = false; return { ok: true, json: { success: true } }; }
+        return { ok: false, json: null };
+    };
+    const borrowed = await cache.borrow(
+        fakeKcpp,
+        async () => 32,
+        () => true,
+        null,
+        { idleBackoffMs: [5, 5], onSkip: (r) => skips.push(r) },
+    );
+    assert.equal(typeof borrowed, 'function', 'T1-2: borrow must succeed when KoboldCpp becomes idle on retry');
+    assert.equal(perfCalls, 2);
+    assert.equal(savedSlots, 1);
+    assert.deepEqual(skips, []);
+    totalGens = 2;
+    assert.equal(await borrowed(true), true, 'T1-2: borrowed finish must restore and clear slot');
+
+    // Still-busy KoboldCpp reports not_idle; small token count reports min_tokens
+    const busyKcpp = async (p) => (p === '/api/extra/perf'
+        ? { ok: true, json: { idle: false, queue: 1, total_gens: 1, quiet: false } }
+        : { ok: true, json: {} });
+    assert.equal(
+        await cache.borrow(busyKcpp, async () => 32, () => true, null, { idleBackoffMs: [5, 5], onSkip: (r) => skips.push(r) }),
+        null,
+    );
+    const smallKcpp = async (p) => {
+        if (p === '/api/extra/perf') return { ok: true, json: { idle: true, queue: 0, total_gens: 1, quiet: true } };
+        if (p === '/api/v1/model') return { ok: true, json: { result: 'koboldcpp/gemma-4-31b' } };
+        if (p === '/api/admin/check_state') return { ok: true, json: { success: true, old_states: [{ tokens: 0, size: 0 }], new_tokens: 300, new_state_size: 16 * 1024 * 1024 } };
+        return { ok: true, json: {} };
+    };
+    assert.equal(
+        await cache.borrow(smallKcpp, async () => 32, () => true, null, { onSkip: (r) => skips.push(r) }),
+        null,
+    );
+    assert.deepEqual(skips, ['not_idle', 'min_tokens']);
+
+    // 2. T1-2b: kvTelemetry records allowlisted kvBorrowReason on skip and stays strictly silent on Try
+    let privateNow = false;
+    const tel = createKvTelemetry({ backend: 'koboldcpp', getLane: () => 'IDLE', isPrivateActive: () => privateNow });
+    tel.record({ kind: 'helper', kvBorrow: 'skip', kvBorrowReason: 'not_idle', status: 200 });
+    tel.record({ kind: 'helper', kvBorrow: 'skip', kvBorrowReason: 'bogus_secret', status: 200 });
+    tel.record({ kind: 'helper', kvBorrow: 'skip', kvBorrowReason: 'min_tokens', status: 200 }, { isTry: true });
+    privateNow = true;
+    tel.record({ kind: 'helper', kvBorrow: 'skip', kvBorrowReason: 'low_mem', status: 200 });
+    privateNow = false;
+    const snap = tel.snapshot();
+    assert.equal(snap.recent.length, 2, 'Try and isPrivateActive entries must never be recorded');
+    assert.equal(snap.recent[0].kvBorrowReason, 'not_idle');
+    assert.equal(snap.recent[1].kvBorrowReason, null, 'Unknown kvBorrowReason values must be scrubbed to null');
+
+    // 3. T1-3: /api/depart/pre-read checks engine.isStoryWarm(scope) on skipWarmPreRead (and matches tryId '' === undefined)
+    let kcppCompletions = 0;
+    const mockSkipWarm = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            if (req.url === '/api/v1/model') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ result: 'koboldcpp/gemma-4-31b-it-Q4_K_M' }));
+            }
+            if (req.url === '/api/extra/perf') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ idle: true, queue: 0, quiet: true, total_gens: kcppCompletions }));
+            }
+            if (req.url === '/v1/completions') {
+                kcppCompletions++;
+                const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                if (body.stream) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write('data: {"choices":[{"text":"Harbor bells chime softly."}]}\n\ndata: [DONE]\n\n');
+                    return res.end();
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: 'ok' }] }));
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise(r => mockSkipWarm.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => mockSkipWarm.close(() => r())));
+
+    const { srv, base } = await startTestServer(t, {
+        prefix: 'dep-t13-',
+        makeOptions: (dir) => ({ dataRoot: path.join(dir, 'data'), kcppPort: mockSkipWarm.address().port, protectTries: false }),
+    });
+    await fetch(`${base}/api/characters/create`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Guide', description: 'Narrator' }),
+    });
+    const prose = 'Waves slap against the pilings beneath the harbor lamp. '.repeat(45);
+    await fetch(`${base}/api/chats/save`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            avatar_url: 'Guide.png', file_name: 'WarmCheck',
+            chat: [
+                { chat_metadata: { integrity: 't13-int-1', depart: { title: 'WarmCheck' } } },
+                { name: 'Guide', is_user: false, mes: prose },
+                { name: 'Alex', is_user: true, mes: '> You look out at the harbor.' },
+            ],
+        }),
+    });
+    const built = await (await fetch(`${base}/api/depart/build-prompt`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'Guide.png', file: 'WarmCheck', generationType: 'normal', modelName: 'koboldcpp/gemma-4-31b-it-Q4_K_M', usePromptToken: true, stream: true }),
+    })).json();
+    // Run a story turn so engine marks storyWarm (with tryId: undefined on saved story)
+    const turnR = await fetch(`${base}/api/relay/start?id=t13turn1&avatar=Guide.png&chat=WarmCheck&type=normal&len=1`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Depart-Read': 'off' },
+        body: JSON.stringify(built.params),
+    });
+    assert.equal(turnR.status, 200);
+    await turnR.text();
+    assert.equal(srv.getRelay().engine.isStoryWarm({ user: 'default-user', avatar: 'Guide.png', chat: 'WarmCheck', tryId: '' }), true, 'T1-3: sameContext must treat tryId "" and undefined as equal');
+    // While warm, respectSkipWarm:true returns 204 WITHOUT hitting KoboldCpp
+    const countWarmBefore = kcppCompletions;
+    const preWarm = await fetch(`${base}/api/depart/pre-read`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'Guide.png', file: 'WarmCheck', promptToken: built.promptToken, respectSkipWarm: true, kvDirty: false, modelName: 'koboldcpp/gemma-4-31b-it-Q4_K_M' }),
+    });
+    assert.equal(preWarm.status, 204, 'T1-3: warm story with respectSkipWarm must still return 204');
+    assert.equal(kcppCompletions, countWarmBefore, 'T1-3: warm story skipWarmPreRead must skip KoboldCpp');
+    // Invalidate server KV (simulating server voice helper skip / paint unload) while client kvDirty stays false -> MUST hit KoboldCpp!
+    srv.getRelay().engine.forget('WarmCheck', { user: 'default-user', avatar: 'Guide.png' });
+    assert.equal(srv.getRelay().engine.isStoryWarm({ user: 'default-user', avatar: 'Guide.png', chat: 'WarmCheck', tryId: '' }), false);
+    const countBefore = kcppCompletions;
+    const preCold = await fetch(`${base}/api/depart/pre-read`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'Guide.png', file: 'WarmCheck', promptToken: built.promptToken, respectSkipWarm: true, kvDirty: false, modelName: 'koboldcpp/gemma-4-31b-it-Q4_K_M' }),
+    });
+    assert.equal(preCold.status, 204, 'T1-3: pre-read completes with 204 when no jumpResult');
+    assert.equal(kcppCompletions, countBefore + 1, 'T1-3: cold server KV must bypass skipWarmPreRead and warm KoboldCpp even when client kvDirty is false');
+
+    // 4. T1-4: releaseWarmExclusive({ skipReread: true }) suppresses post-paint reread, and cancelReread aborts an active reread
+    let rereadHits = 0;
+    let releaseSlowReread = null;
+    let loadedName = 'koboldcpp/t14-model';
+    const mockRereadKcpp = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            if (req.url === '/api/v1/model') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ result: loadedName }));
+            }
+            if (req.url === '/api/extra/perf') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ idle: true, queue: 0, quiet: true }));
+            }
+            if (req.url === '/api/admin/reload_config') {
+                const b = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                loadedName = b.filename === 'unload_model' ? 'koboldcpp/Inactive' : 'koboldcpp/t14-model';
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: true }));
+            }
+            if (req.url === '/api/extra/abort') {
+                if (releaseSlowReread) { releaseSlowReread(); releaseSlowReread = null; }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: true }));
+            }
+            if (req.url === '/v1/completions') {
+                const b = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                if (b.stream) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write('data: {"choices":[{"text":"Story line."}]}\n\ndata: [DONE]\n\n');
+                    return res.end();
+                }
+                rereadHits++;
+                if (rereadHits === 1) {
+                    releaseSlowReread = () => {
+                        if (!res.writableEnded) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ choices: [{ text: '.' }] })); }
+                    };
+                    req.on('close', () => { releaseSlowReread = null; });
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: '.' }] }));
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise(r => mockRereadKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => mockRereadKcpp.close(() => r())));
+
+    const t14Engine = createEngine({
+        backend: 'koboldcpp',
+        kcppPort: mockRereadKcpp.address().port,
+        adminPassword: () => 'pw',
+        restoreConfig: 't14.kcpps',
+        protectTries: false,
+        memory: async () => 16,
+        timing: { settle: 5, poll: 10, unload: 2000, load: 2000 },
+        log: () => {},
+    });
+    await t14Engine.listen();
+    t.after(() => t14Engine.close());
+    const seedRes = await t14Engine.complete({
+        body: { prompt: 'x'.repeat(2400), stream: true, max_tokens: 64 },
+        ctx: { user: 'u1', role: 'admin', avatar: 'A.png', chat: 'S' },
+    });
+    await seedRes.text();
+
+    // Paint #1 -> warm standby -> releaseWarmExclusive({ skipReread: true }) -> 0 rereads!
+    let p1Done = false;
+    t14Engine.enqueueExclusive({
+        user: 'u1', keepWarm: true, forceUnload: true,
+        work: async () => {},
+        onFinished: () => { p1Done = true; },
+    });
+    for (let i = 0; i < 80 && !t14Engine.isWarmExclusive; i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(p1Done, true);
+    assert.equal(t14Engine.releaseWarmExclusive({ skipReread: true }), true);
+    for (let i = 0; i < 80 && (t14Engine.busy || t14Engine.door.holding); i++) await new Promise(r => setTimeout(r, 15));
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(rereadHits, 0, 'T1-4 Mode A: releaseWarmExclusive({ skipReread: true }) must suppress post-paint reread');
+
+    // Paint #2 -> warm standby -> normal release -> triggers slow reread -> cancelReread aborts it immediately!
+    t14Engine.enqueueExclusive({
+        user: 'u1', keepWarm: true, forceUnload: true,
+        work: async () => {},
+        onFinished: () => {},
+    });
+    for (let i = 0; i < 80 && !t14Engine.isWarmExclusive; i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(t14Engine.releaseWarmExclusive(), true);
+    for (let i = 0; i < 80 && rereadHits < 1; i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(rereadHits, 1, 'Normal releaseWarmExclusive must still trigger post-paint reread');
+    assert.equal(t14Engine.cancelReread(), true, 'T1-4 Mode B: cancelReread must abort active post-paint reread');
+    for (let i = 0; i < 80 && t14Engine.door.active > 0; i++) await new Promise(r => setTimeout(r, 15));
+    assert.equal(t14Engine.door.active, 0, 'T1-4 Mode B: door.active must drop to 0 promptly after cancelReread');
+});
+
+test('Wave 2 T2-3, T2-6, T2-9, T2-10: pre-read headroom skip, openai-compat multi-slot warm/restored, pack SSE suppression, and paint ref dedup', async (t) => {
+    const { createEngine } = await import('../server/relay/engine.mjs');
+    const { runHelperCompletion } = await import('../server/relay/llm-backend.mjs');
+    const { registerPaintRoutes } = await import('../server/relay/paint-routes.mjs');
+
+    // 1. T2-6: openai-compat with id_slot > 0 preserves storyWarm & returns restored: true with zero buffering
+    const seenBodies = [];
+    const mockLlama = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            if (req.url === '/v1/models') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ data: [{ id: 'gemma-4-31b' }] }));
+            }
+            if (req.url === '/props') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ total_slots: 2, default_generation_settings: { n_ctx: 32768 } }));
+            }
+            if (req.url === '/v1/completions') {
+                const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                seenBodies.push(body);
+                if (body.stream) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write('data: {"choices":[{"text":"Lantern light flickers."}]}\n\ndata: [DONE]\n\n');
+                    return res.end();
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: '{"ok":true}' }] }));
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise(r => mockLlama.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => mockLlama.close(() => r())));
+
+    const compatEngine = createEngine({
+        backend: 'openai-compat',
+        kcppPort: mockLlama.address().port,
+        protectTries: false,
+        log: () => {},
+    });
+    await compatEngine.listen();
+    t.after(() => compatEngine.close());
+    const scope = { user: 'u1', role: 'admin', avatar: 'A.png', chat: 'SlotStory' };
+    const stRes = await compatEngine.complete({
+        body: { prompt: 'x'.repeat(2400), stream: true, max_tokens: 48, id_slot: 0, cache_prompt: true },
+        ctx: scope,
+    });
+    await stRes.text();
+    assert.equal(compatEngine.isStoryWarm({ ...scope, tryId: '' }), true);
+    const helpOut = await runHelperCompletion({
+        engine: compatEngine,
+        prompt: 'Summarize briefly.',
+        ctx: scope,
+        modelName: 'gemma-4-31b',
+        totalSlots: 2,
+        apiType: 'openai-compat',
+    });
+    assert.equal(helpOut.ok, true);
+    assert.equal(seenBodies.at(-1).id_slot, 1, 'Multi-slot helper must route to id_slot 1');
+    assert.equal(helpOut.restored, true, 'T2-6: id_slot > 0 helper must report restored: true');
+    assert.equal(compatEngine.isStoryWarm({ ...scope, tryId: '' }), true, 'T2-6: id_slot > 0 helper must preserve slot-0 storyWarm');
+
+    // 2. T2-3 + T2-9 (server): pre-read skips readJsonlFile when comfortably within steady headroom; pack save/delete does NOT publish book-saved
+    let preReadHits = 0;
+    const mockKcpp = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+            if (req.url === '/api/v1/model') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ result: 'koboldcpp/t23-model' }));
+            }
+            if (req.url === '/api/extra/perf') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ idle: true, queue: 0, quiet: true, total_gens: preReadHits }));
+            }
+            if (req.url === '/v1/completions') {
+                preReadHits++;
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ choices: [{ text: '.' }] }));
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise(r => mockKcpp.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise(r => mockKcpp.close(() => r())));
+
+    const { srv, base, tmp } = await startTestServer(t, {
+        prefix: 'dep-w2-srv-',
+        makeOptions: (dir) => ({ dataRoot: path.join(dir, 'data'), kcppPort: mockKcpp.address().port, protectTries: false }),
+    });
+    await fetch(`${base}/api/characters/create`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Guide', description: 'Narrator' }),
+    });
+    const storyText = 'Lanterns sway over the wet quay stones as the ferry approaches. '.repeat(45);
+    await fetch(`${base}/api/chats/save`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            avatar_url: 'Guide.png', file_name: 'HeadroomStory',
+            chat: [
+                { chat_metadata: { integrity: 't23-int-1', depart: { title: 'HeadroomStory' } } },
+                { name: 'Guide', is_user: false, mes: storyText },
+                { name: 'Alex', is_user: true, mes: '> You look down the pier.' },
+            ],
+        }),
+    });
+    const built = await (await fetch(`${base}/api/depart/build-prompt`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'Guide.png', file: 'HeadroomStory', generationType: 'normal', modelName: 'koboldcpp/t23-model', usePromptToken: true, stream: true }),
+    })).json();
+    // Corrupt the on-disk file momentarily -- if T2-3 pre-check works, readJsonlFile is NEVER called and pre-read succeeds!
+    const chatDiskPath = path.join(tmp, 'data', 'default-user', 'chats', 'Guide', 'HeadroomStory.jsonl');
+    const savedDiskBytes = fs.readFileSync(chatDiskPath, 'utf8');
+    fs.writeFileSync(chatDiskPath, '{NOT_VALID_JSON');
+    try {
+        const preRes = await fetch(`${base}/api/depart/pre-read`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                avatar: 'Guide.png', file: 'HeadroomStory', promptToken: built.promptToken,
+                steadyWindow: true, lastReplyLength: 400,
+                windowStats: { start: 0, tokens: 4000, budget: 19980, baseBudget: 19980, charsPerToken: 4, lastIndex: 1 },
+                modelName: 'koboldcpp/t23-model',
+            }),
+        });
+        assert.equal(preRes.status, 204, 'T2-3: under-headroom pre-read must skip readJsonlFile completely');
+        assert.equal(preReadHits, 1);
+    } finally {
+        fs.writeFileSync(chatDiskPath, savedDiskBytes);
+    }
+
+    // T2-9 server: saving and deleting a World Rules pack must NOT emit book-saved SSE
+    const events = [];
+    const origPublish = srv.eventBus?.publish;
+    if (srv.eventBus && origPublish) {
+        srv.eventBus.publish = (type, payload, opts) => {
+            events.push(type);
+            return origPublish.call(srv.eventBus, type, payload, opts);
+        };
+    }
+    const savePack = await fetch(`${base}/api/depart/world-rules/packs`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'harbor-pack', rules: { name: 'Harbor Pack', enabled: true } }),
+    });
+    assert.equal(savePack.status, 200);
+    const delPack = await fetch(`${base}/api/depart/world-rules/packs/harbor-pack`, { method: 'DELETE' });
+    assert.equal(delPack.status, 200);
+    assert.equal(events.includes('book-saved'), false, 'T2-9: pack save/delete must NOT publish book-saved');
+
+    // 3. T2-10 (server): withReferencePictures deduplicates shared ref reads across a 5-tile batch
+    const refDir = path.join(tmp, 'ref-user', 'user', 'images', 'Guide');
+    const refChatDir = path.join(tmp, 'ref-user', 'chats', 'Guide');
+    fs.mkdirSync(refDir, { recursive: true });
+    fs.mkdirSync(refChatDir, { recursive: true });
+    fs.writeFileSync(path.join(refChatDir, 'RefStory.jsonl'), `${JSON.stringify({ chat_metadata: { integrity: 'ref-1', depart: {} } })}\n`);
+    const refPath = path.join(refDir, 'portrait.jpg');
+    fs.writeFileSync(refPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    let receivedItems = null;
+    const routes = new Map();
+    const fakeRouter = {
+        get: () => {},
+        post: (p, ...handlers) => routes.set(p, handlers.at(-1)),
+        delete: () => {},
+    };
+    registerPaintRoutes(fakeRouter, {
+        painter: {
+            provider: 'mflux',
+            listModels: async () => ({ standard: [], nsfw: [] }),
+            problems: () => [],
+            resolveModel: () => null,
+            start: ({ items }) => { receivedItems = items; return 'job-dedup-1'; },
+            status: () => ({ id: 'job-dedup-1', phase: 'done' }),
+            onEvictUser: () => {},
+            onClose: () => {},
+        },
+        memory: createMemoryStore(),
+        userKey: () => 'u-dedup',
+        matchesTry: () => true,
+        staleTry: () => false,
+    });
+    const origReadFile = fs.promises.readFile;
+    let refReadCount = 0;
+    fs.promises.readFile = async (p, ...rest) => {
+        if (String(p) === refPath) refReadCount++;
+        return origReadFile.call(fs.promises, p, ...rest);
+    };
+    try {
+        const paintHandler = routes.get('/paint');
+        let respJson = null;
+        const fakeReq = {
+            headers: {},
+            user: {
+                profile: { handle: 'u-dedup', role: 'admin' },
+                directories: {
+                    root: path.join(tmp, 'ref-user'),
+                    userImages: path.join(tmp, 'ref-user', 'user', 'images'),
+                    chats: path.join(tmp, 'ref-user', 'chats'),
+                    worlds: path.join(tmp, 'ref-user', 'worlds'),
+                },
+            },
+            body: {
+                avatar: 'Guide.png',
+                character: 'Guide',
+                chat: 'RefStory',
+                items: Array.from({ length: 5 }, (_, i) => ({
+                    id: `pose-${i}`,
+                    prompt: `Pose ${i} [ref: Guide = user/images/Guide/portrait.jpg]`,
+                    slot: 'standard',
+                    refs: true,
+                })),
+            },
+        };
+        const fakeRes = {
+            statusCode: 200,
+            status(c) { this.statusCode = c; return this; },
+            sendStatus(c) { this.statusCode = c; return this; },
+            json(obj) { respJson = obj; return this; },
+        };
+        await paintHandler(fakeReq, fakeRes);
+        assert.equal(fakeRes.statusCode, 200);
+        assert.equal(respJson?.job, 'job-dedup-1');
+        assert.equal(refReadCount, 1, 'T2-10: 5-tile batch sharing 1 portrait ref must read it ONCE, not 5 times');
+        assert.equal(receivedItems.length, 5);
+        assert.ok(receivedItems.every(it => it.ref_images?.['user/images/Guide/portrait.jpg'] === Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64')));
+    } finally {
+        fs.promises.readFile = origReadFile;
+    }
 });

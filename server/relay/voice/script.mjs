@@ -1052,6 +1052,7 @@ async function attribute(spans, rows, infer, { player = false, defaults = [], pr
             if (actor && known.has(actor)) candidate(actor);
         }
     }
+    if (!names.size && unsure.length > 0 && unsure.every(s => roleFallbacks.has(s))) return;
     if (!names.size && !(player && spans.some(s => s.speaker === PLAYER || (!s.dialogue && /\byou\b/i.test(s.text))))) return;
     if (player) names.add('You');
     const cues = unsure.map(s => {
