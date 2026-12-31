@@ -7705,6 +7705,26 @@ test('Wave 2 T2-2, T2-8, T2-9, T2-10 (frontend): memoized suggestions, layout/CS
         const afterCard = cont.getSuggestedCards(6);
         assert.notStrictEqual(afterCard, first, 'T2-2: adding a card must invalidate suggestion cache');
         assert.equal(afterCard.some(x => x.name === 'Bramwell'), false);
+
+        // Playtest regression: editing an OLDER passage via transactLines invalidates getSuggestedCards immediately before persist updates stamp
+        const { transactLines } = await import('../web/js/persistence.js');
+        let observedDuringMutate = null;
+        await transactLines(
+            store,
+            async () => ({ ok: true }),
+            (cur) => {
+                cur.lines[1].mes = 'Near the wharf, Aldric opens the brass ledger.';
+                cur.lines[2].mes = 'Later that evening, Aldric counts the crates again.';
+                cur.lines[3].mes = 'Down by the pier, Aldric nods toward the lantern.';
+            },
+            {
+                undoSnapshot: true,
+                onMutated: () => { observedDuringMutate = cont.getSuggestedCards(6); },
+            },
+        );
+        assert.ok(observedDuringMutate.some(x => x.name === 'Aldric'), 'T2-2: older-passage edit must invalidate suggestion cache synchronously via linesRev');
+        store.undo();
+        assert.equal(cont.getSuggestedCards(6).some(x => x.name === 'Aldric'), false, 'T2-2: undo must invalidate suggestion cache via linesRev');
     }
 
     // 2. T2-8a: live-reveal flushNow batches onProgress to 1 call instead of N per-word calls

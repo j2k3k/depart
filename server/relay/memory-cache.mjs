@@ -50,7 +50,7 @@ async function borrowWithStore(saveFailures, kcpp, memory, current, guard = null
     const backoff = Array.isArray(options?.idleBackoffMs) ? options.idleBackoffMs : [25, 50, 100, 150, 200];
     let before = current() ? await perf() : null;
     for (const ms of backoff) {
-        if (perfReady(before) || !current()) break;
+        if (!before || perfReady(before) || !current()) break;
         await sleep(ms);
         if (!current()) break;
         before = await perf();

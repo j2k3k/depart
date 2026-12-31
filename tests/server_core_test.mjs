@@ -5698,6 +5698,39 @@ test('Wave 1 T1-2, T1-3, T1-4: KV borrow !idle poll + kvBorrowReason telemetry, 
     assert.equal(t14Engine.cancelReread(), true, 'T1-4 Mode B: cancelReread must abort active post-paint reread');
     for (let i = 0; i < 80 && t14Engine.door.active > 0; i++) await new Promise(r => setTimeout(r, 15));
     assert.equal(t14Engine.door.active, 0, 'T1-4 Mode B: door.active must drop to 0 promptly after cancelReread');
+
+    // Paint #3 (playtest regression): releaseWarmExclusive({ skipReread: true }) called MID-PAINT skips Warm Standby AND skips reread!
+    let finishMidPaint = null;
+    const midStarted = new Promise((r) => {
+        t14Engine.enqueueExclusive({
+            user: 'u1', keepWarm: true, forceUnload: true,
+            work: async () => {
+                r();
+                await new Promise((done) => { finishMidPaint = done; });
+            },
+            onFinished: () => {},
+        });
+    });
+    await midStarted;
+    const rereadsBeforeMid = rereadHits;
+    assert.equal(t14Engine.releaseWarmExclusive({ skipReread: true }), true, 'mid-paint releaseWarmExclusive must latch pending release');
+    finishMidPaint();
+    for (let i = 0; i < 80 && (t14Engine.busy || t14Engine.door.holding || t14Engine.isWarmExclusive); i++) await new Promise(r => setTimeout(r, 15));
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(t14Engine.isWarmExclusive, false, 'mid-paint releaseWarmExclusive must skip Warm Standby on finish');
+    assert.equal(t14Engine.door.holding, false, 'mid-paint releaseWarmExclusive must release GPU immediately on finish');
+    assert.equal(rereadHits, rereadsBeforeMid, 'mid-paint releaseWarmExclusive({ skipReread: true }) must suppress post-paint reread');
+
+    // memory-cache.mjs fails fast (1 perf call, 0 backoff sleeps) when /api/extra/perf returns null
+    let nullPerfCalls = 0;
+    const nullKcpp = async (p) => {
+        if (p === '/api/extra/perf') { nullPerfCalls++; return { ok: false, json: null }; }
+        return { ok: false, json: null };
+    };
+    const tNull0 = Date.now();
+    await cache.borrow(nullKcpp, async () => 32, () => true, null, { idleBackoffMs: [80, 80, 80] });
+    assert.equal(nullPerfCalls, 1, 'null /api/extra/perf must fail fast without sleeping through backoff');
+    assert.ok(Date.now() - tNull0 < 100);
 });
 
 test('Wave 2 T2-3, T2-6, T2-9, T2-10: pre-read headroom skip, openai-compat multi-slot warm/restored, pack SSE suppression, and paint ref dedup', async (t) => {

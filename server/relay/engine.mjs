@@ -465,6 +465,8 @@ export function createEngine(o) {
     let warmStandby = null;
     let warmReleaseRequested = false;
     let warmSkipReread = false;
+    let pendingWarmRelease = false;
+    let pendingSkipReread = false;
 
     function wakeWarmStandby({ release = false, skipReread = false } = {}) {
         if (!warmStandby) return false;
@@ -587,7 +589,7 @@ export function createEngine(o) {
                 }
                 // Warm standby: finish this paint job immediately and keep the painter daemon warm until
                 // another paint arrives or any non-paint work (LLM turn, voice, model swap, close) needs the GPU.
-                if (shouldHoldWarm && !yieldedToForeground && !isClosing() && !queue.length && !scheduler.hasAnyWaiters()) {
+                if (shouldHoldWarm && !pendingWarmRelease && !yieldedToForeground && !isClosing() && !queue.length && !scheduler.hasAnyWaiters()) {
                     const finishedTask = activeTask;
                     activeTask = null;
                     current = null;
@@ -619,11 +621,13 @@ export function createEngine(o) {
         } catch (error) {
             activeTask?.onError?.(error);
         } finally {
-            const skipReread = warmSkipReread;
+            const skipReread = warmSkipReread || pendingSkipReread;
             door.warmStandby = false;
             warmStandby = null;
             warmReleaseRequested = false;
             warmSkipReread = false;
+            pendingWarmRelease = false;
+            pendingSkipReread = false;
             if (warmReleaser) {
                 const releaseFn = warmReleaser;
                 warmReleaser = null;
@@ -713,6 +717,8 @@ export function createEngine(o) {
             } finally {
                 running = false;
                 current = null;
+                pendingWarmRelease = false;
+                pendingSkipReread = false;
                 if (door.holding) scheduler.releaseExclusive();
                 else scheduler.kick();
             }
@@ -734,7 +740,15 @@ export function createEngine(o) {
         get lane() { return front.getLane(); },
         get busy() { return !!current || queue.length > 0; },
         get isWarmExclusive() { return Boolean(warmStandby); },
-        releaseWarmExclusive({ skipReread = false } = {}) { return wakeWarmStandby({ release: true, skipReread }); },
+        releaseWarmExclusive({ skipReread = false } = {}) {
+            if (wakeWarmStandby({ release: true, skipReread })) return true;
+            if ((current && !current._swap) || queue.some((t) => !t._swap)) {
+                pendingWarmRelease = true;
+                if (skipReread) pendingSkipReread = true;
+                return true;
+            }
+            return false;
+        },
         cancelReread: front.cancelReread,
         hasForegroundWaiters: scheduler.hasForegroundWaiters,
         hasOtherTenantWaiter: scheduler.hasOtherTenantWaiter,

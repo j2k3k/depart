@@ -205,10 +205,15 @@ export function transactPassage(store, persistStoryFn, msgIndex, mutator, {
             if (!msg) return null;
             const prev = structuredClone(msg);
             return {
-                mutate: () => mutator(msg, curSession),
+                mutate: () => {
+                    const out = mutator(msg, curSession);
+                    if (out !== false) curSession.linesRev = (curSession.linesRev || 0) + 1;
+                    return out;
+                },
                 restore: () => {
                     for (const k of Object.keys(msg)) delete msg[k];
                     Object.assign(msg, structuredClone(prev));
+                    curSession.linesRev = (curSession.linesRev || 0) + 1;
                 },
             };
         },
@@ -242,12 +247,15 @@ export function transactLines(store, persistStoryFn, mutator, {
                         const opts = undoSnapshot === true ? {} : undoSnapshot;
                         store.pushUndoSnapshot({ ...opts, preclonedMessages: prevLines.slice(1) });
                     }
-                    return mutator(curSession);
+                    const out = mutator(curSession);
+                    if (out !== false) curSession.linesRev = (curSession.linesRev || 0) + 1;
+                    return out;
                 },
                 restore: () => {
                     curSession.lines = prevLines;
                     curSession.undoStack = prevUndo;
                     curSession.redoStack = prevRedo;
+                    curSession.linesRev = (curSession.linesRev || 0) + 1;
                 },
             };
         },

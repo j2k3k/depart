@@ -632,7 +632,7 @@ export function createVoiceRelay({
         const last = chat.at(-1);
         const playerMode = owner.session?.getPlayerMode?.() || 'inherit';
         const hasStoryPlayer = playerMode !== 'off' && Boolean(owner.session?.info?.('@player')?.attached);
-        const userPlayerDef = (!owner.held && owner.dirs?.root) ? readPlayerDefault(owner.dirs.root, { includeAudio: false }) : null;
+        const userPlayerDef = owner.dirs?.root ? readPlayerDefault(owner.dirs.root, { includeAudio: false }) : null;
         const playerChoice = resolveCatalog(cachedWorldRules(owner)).find(p => p.forPlayer);
         const effectiveHasPlayer = playerMode !== 'off' && Boolean(hasStoryPlayer || userPlayerDef || playerChoice);
         if (mode !== 'narrator' && effectiveHasPlayer && last?.is_user && !last.is_system && matchSayLine(last.mes) !== null) {

@@ -99,6 +99,7 @@ export function createStore({ storage = globalThis.localStorage } = {}) {
             book: '',
             stamp: '',
             lines: [], // [header, ...messages]
+            linesRev: 0,
             bookData: { entries: {} },
             bookRev: 0,
             bookStamp: '',
@@ -412,6 +413,7 @@ export function createStore({ storage = globalThis.localStorage } = {}) {
             book,
             stamp,
             lines,
+            linesRev: 0,
             bookData: bookData?.entries ? bookData : { entries: {} },
             bookRev: Number(bookRev) || 0,
             bookStamp: String(bookStamp || ''),
@@ -523,6 +525,7 @@ export function createStore({ storage = globalThis.localStorage } = {}) {
             continuity: snap.continuity !== null ? cloneContinuity(meta) : null,
         });
         state.session.lines = header ? [header, ...snap.messages] : snap.messages;
+        state.session.linesRev = (state.session.linesRev || 0) + 1;
         if (meta && snap.bookmarks !== null) meta.bookmarks = snap.bookmarks;
         if (meta && snap.continuity !== null) restoreContinuity(meta, snap.continuity);
         state.session.selectedPassage = null;

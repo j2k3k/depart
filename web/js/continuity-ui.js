@@ -123,6 +123,7 @@ export function createContinuityController({
         const cacheKey = [
             session.generation,
             session.stamp || '',
+            session.linesRev || 0,
             messages.length,
             messages.at(-1)?.mes?.length || 0,
             session.bookStamp || '',

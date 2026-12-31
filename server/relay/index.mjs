@@ -395,11 +395,9 @@ export async function createRelay(router, options = {}) {
     };
     const releaseWarmPainter = () => {
         const cancelledReread = Boolean(engine?.cancelReread?.());
-        return Boolean(
-            painter?.releaseWarm?.({ skipReread: true })
-            || engine?.releaseWarmExclusive?.({ skipReread: true })
-            || cancelledReread,
-        );
+        const releasedPainter = Boolean(painter?.releaseWarm?.({ skipReread: true }));
+        const releasedEngine = Boolean(engine?.releaseWarmExclusive?.({ skipReread: true }));
+        return releasedPainter || releasedEngine || cancelledReread;
     };
     voices = createVoiceRelay({
         memory,

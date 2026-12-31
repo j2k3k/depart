@@ -170,28 +170,24 @@ export function renderPlotTab(ctx) {
 
     const curAvatar = store.state.session.avatar;
     const curFile = store.state.session.file;
-    let worldRulesPickerLoaded = false;
-    const refreshWorldRulesPicker = () => {
-        worldRulesPickerLoaded = true;
-        return api.listWorldRuleSources?.().then((data) => {
-            if (!store.isCurrent(gen)) return;
-            const picker = bodyEl.querySelector('#plotWorldRulesPicker');
-            if (!picker || !data) return;
-            picker.innerHTML = renderWorldRuleSourceOptions({
-                packs: data.packs,
-                stories: data.stories,
-                selected: picker.value || '',
-                emptyLabel: 'Import from another story or pack...',
-                excludeAvatar: curAvatar,
-                excludeFile: curFile,
-                packDetail: 'tags',
-            });
-        }).catch(() => { worldRulesPickerLoaded = false; });
-    };
+    const refreshWorldRulesPicker = () => api.listWorldRuleSources?.().then((data) => {
+        if (!store.isCurrent(gen)) return;
+        const picker = bodyEl.querySelector('#plotWorldRulesPicker');
+        if (!picker || !data) return;
+        picker.innerHTML = renderWorldRuleSourceOptions({
+            packs: data.packs,
+            stories: data.stories,
+            selected: picker.value || '',
+            emptyLabel: 'Import from another story or pack...',
+            excludeAvatar: curAvatar,
+            excludeFile: curFile,
+            packDetail: 'tags',
+        });
+    }).catch(() => {});
     const setupDisclosure = bodyEl.querySelector('#plotSetupDisclosure');
     setupDisclosure?.addEventListener('toggle', () => {
         state.plotSetupOpen = !!setupDisclosure.open;
-        if (state.plotSetupOpen && !worldRulesPickerLoaded) void refreshWorldRulesPicker();
+        if (state.plotSetupOpen) void refreshWorldRulesPicker();
     });
     if (state.plotSetupOpen) void refreshWorldRulesPicker();
     bodyEl.querySelectorAll('#plotTitle, #plotPlayer, #plotPlayerLooks, #plotEssentials, #plotNote, #plotNoteDepth, #plotSummary, #plotIsolate').forEach(el => {

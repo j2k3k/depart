@@ -417,7 +417,7 @@ export function createFrontDoor({
 
         const isSoleActive = door.active <= 1;
         let onFinish = null;
-        const storyWarmPrompt = !work.memoryWork && typeof j.prompt === 'string' && j.prompt.length > 2000
+        const storyWarmPrompt = !work.memoryWork && typeof j.prompt === 'string' && j.prompt.length > 500
             && (j.stream || j.max_tokens === 1 || j.max_new_tokens === 1);
         const isStoryTurn = !work.memoryWork && typeof j.prompt === 'string' && j.prompt.length > 0
             && (j.stream || j.max_tokens === 1 || j.max_new_tokens === 1);
