@@ -42,6 +42,34 @@ function isOpenAiReasoningModel(bareHost, model) {
         && /^(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))/i.test(String(model || '').trim());
 }
 
+function isUnsupportedThinkingError(rawText) {
+    const t = String(rawText || '').toLowerCase();
+    if (!t) return false;
+    if (/context[\s_-]*length|maximum context|too many tokens/i.test(t)) return false;
+    const mentionsParam = /reasoning(?:_effort|\b)|thinking(?:_budget|_level|_config|\b)/i.test(t);
+    const mentionsReject = /mandatory|cannot be disabled|can't be disabled|unsupported|not supported|not allowed|invalid|unknown|unrecognized|must be|does not support|doesn't support/i.test(t);
+    return mentionsParam && mentionsReject;
+}
+
+function resolveSkipThinkingPatch({ bareHost, model, skipThinking, allowSkipThinking }) {
+    if (!skipThinking || !allowSkipThinking) return null;
+    const host = String(bareHost || '').toLowerCase();
+    const id = String(model || '').trim();
+    if (host === 'openrouter.ai') {
+        return { reasoning: { enabled: false } };
+    }
+    if (isOpenAiReasoningModel(host, id)) {
+        return /^gpt-5(?:[-.]|$)/i.test(id)
+            ? { reasoning_effort: 'none' }
+            : { reasoning_effort: 'low' };
+    }
+    if (host === 'generativelanguage.googleapis.com') {
+        if (/gemini-2\.5-flash/i.test(id)) return { reasoning_effort: 'none' };
+        if (/gemini-(?:2\.5-pro|[34](?:[-.]|$))/i.test(id)) return { reasoning_effort: 'low' };
+    }
+    return null;
+}
+
 function isUnsupportedJsonModeError(rawText) {
     const t = String(rawText || '').toLowerCase();
     if (!t) return false;
@@ -285,7 +313,7 @@ export function mapRemoteUpstreamError({
     };
 }
 
-function buildOpenAiPayload(body, { model, bareHost, allowJsonMode = true }) {
+function buildOpenAiPayload(body, { model, bareHost, allowJsonMode = true, allowSkipThinking = true }) {
     const msgs = [];
     const sys = String(body.system || '').trim();
     if (sys) msgs.push({ role: 'system', content: sys });
@@ -300,11 +328,14 @@ function buildOpenAiPayload(body, { model, bareHost, allowJsonMode = true }) {
 
     const maxTokens = Math.max(16, Math.min(16384, Number(body.max_tokens || body.max_new_tokens || 2048) || 2048));
     const reasoningModel = isOpenAiReasoningModel(bareHost, model);
+    const skipThinking = body.skip_thinking !== false && body.skipThinking !== false;
+    const thinkingPatch = resolveSkipThinkingPatch({ bareHost, model, skipThinking, allowSkipThinking });
     const payload = {
         model,
         messages: msgs,
         stream: Boolean(body.stream),
         ...(reasoningModel ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
+        ...(thinkingPatch || {}),
     };
 
     if (!reasoningModel) {
@@ -797,6 +828,7 @@ export function createRemoteEngine(rawCfg = {}, {
     const activeHelpersByUser = new Map();
     const activeControllers = new Set();
     const noJsonModeCache = new Set();
+    const noSkipThinkingCache = new Set();
     const modelCtxMap = new Map();
     let modelsCache = { key: '', fetchedAt: 0, lastAttemptAt: 0, models: [] };
 
@@ -936,12 +968,18 @@ export function createRemoteEngine(rawCfg = {}, {
         const { reqCtl, cleanup: cleanupController } = trackAbortController(user, signal);
 
         const subPath = protocol === 'anthropic' ? '/messages' : '/chat/completions';
-        const jsonCacheKey = `${parsedUrl.baseUrl}|${targetModel}`;
+        const modelCacheKey = `${parsedUrl.baseUrl}|${targetModel}`;
+        const skipThinking = body.skip_thinking !== false && body.skipThinking !== false;
 
-        const sendOnce = async (allowJsonMode) => {
+        const sendOnce = async (allowJsonMode, allowSkipThinking) => {
             const payload = protocol === 'anthropic'
                 ? buildAnthropicPayload(body, { model: targetModel })
-                : buildOpenAiPayload(body, { model: targetModel, bareHost: parsedUrl.bareHost, allowJsonMode });
+                : buildOpenAiPayload(body, {
+                    model: targetModel,
+                    bareHost: parsedUrl.bareHost,
+                    allowJsonMode,
+                    allowSkipThinking,
+                });
             const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
             const headers = {
                 ...buildHeaders({ stream: Boolean(payload.stream) }),
@@ -963,21 +1001,37 @@ export function createRemoteEngine(rawCfg = {}, {
         };
 
         try {
-            let allowJson = Boolean(body.jsonMode) && protocol === 'openai-chat' && !noJsonModeCache.has(jsonCacheKey);
-            let opened = await sendOnce(allowJson);
+            let allowJson = Boolean(body.jsonMode) && !body.stream && protocol === 'openai-chat' && !noJsonModeCache.has(modelCacheKey);
+            let allowSkipThinking = protocol === 'openai-chat'
+                && !noSkipThinkingCache.has(modelCacheKey)
+                && Boolean(resolveSkipThinkingPatch({
+                    bareHost: parsedUrl.bareHost,
+                    model: targetModel,
+                    skipThinking,
+                    allowSkipThinking: true,
+                }));
+            let opened = await sendOnce(allowJson, allowSkipThinking);
+            let probedErr = null;
 
-            // One cached fallback ONLY if an OpenAI-compat endpoint actually rejects response_format: json_object.
-            if (!body.stream && allowJson && (opened.status === 400 || opened.status === 422)) {
+            // Cached 1x fallback if an OpenAI-compat provider rejects reasoning-disable or json_object for this model.
+            for (let attempt = 0; attempt < 2 && (allowJson || allowSkipThinking) && (opened.status === 400 || opened.status === 422); attempt++) {
                 const { text: probeErr } = await readBoundedText(opened.res, MAX_ERROR_BYTES, { isTry }).catch(() => ({ text: '' }));
-                if (isUnsupportedJsonModeError(probeErr)) {
-                    if (noJsonModeCache.size >= MAX_NO_JSON_CACHE_SIZE) noJsonModeCache.clear();
-                    noJsonModeCache.add(jsonCacheKey);
-                    opened = await sendOnce(false);
-                } else {
-                    cleanupController();
-                    releaseSlot();
-                    return buildErrorResponse(mapError({ status: opened.status, rawBody: probeErr, model: targetModel, isAdmin, isTry }));
+                if (allowSkipThinking && isUnsupportedThinkingError(probeErr)) {
+                    if (noSkipThinkingCache.size >= MAX_NO_JSON_CACHE_SIZE) noSkipThinkingCache.clear();
+                    noSkipThinkingCache.add(modelCacheKey);
+                    allowSkipThinking = false;
+                    opened = await sendOnce(allowJson, allowSkipThinking);
+                    continue;
                 }
+                if (allowJson && isUnsupportedJsonModeError(probeErr)) {
+                    if (noJsonModeCache.size >= MAX_NO_JSON_CACHE_SIZE) noJsonModeCache.clear();
+                    noJsonModeCache.add(modelCacheKey);
+                    allowJson = false;
+                    opened = await sendOnce(allowJson, allowSkipThinking);
+                    continue;
+                }
+                probedErr = probeErr;
+                break;
             }
 
             if (reqCtl.signal.aborted) {
@@ -988,14 +1042,15 @@ export function createRemoteEngine(rawCfg = {}, {
             }
 
             if (opened.status < 200 || opened.status >= 300) {
-                const { text: errRaw } = await readBoundedText(opened.res, MAX_ERROR_BYTES, { isTry }).catch(() => ({ text: '' }));
+                const errRaw = probedErr !== null
+                    ? probedErr
+                    : (await readBoundedText(opened.res, MAX_ERROR_BYTES, { isTry }).catch(() => ({ text: '' }))).text;
                 cleanupController();
                 releaseSlot();
                 return buildErrorResponse(mapError({ status: opened.status, rawBody: errRaw, model: targetModel, isAdmin, isTry }));
             }
 
             if (body.stream) {
-                const skipThinking = body.skip_thinking !== false && body.skipThinking !== false;
                 let streamErrorInfo = null;
                 const webStream = createNormalizedSseStream(opened.res, {
                     protocol,

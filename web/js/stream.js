@@ -54,8 +54,10 @@ export function waitForForeground(sig) {
 }
 
 export function parseSseChunk(carry, chunkText) {
+    const joined = `${carry || ''}${chunkText || ''}`;
     const { events, carry: nextCarry } = parseSseFrames(carry, chunkText, { mode: 'line' });
     let delta = '';
+    let hasReasoning = /(?:^|\r?\n):[ \t]*thinking(?:\r?\n)/i.test(joined);
     let done = false;
     let error = null;
     let errorCode = '';
@@ -71,11 +73,16 @@ export function parseSseChunk(carry, chunkText) {
                 else if (typeof obj.code === 'string') errorCode = obj.code;
                 continue;
             }
-            const piece = obj?.choices?.[0]?.text ?? obj?.choices?.[0]?.delta?.content ?? obj?.content ?? '';
+            const choice = obj?.choices?.[0];
+            if ((typeof choice?.delta?.reasoning_content === 'string' && choice.delta.reasoning_content)
+                || (typeof choice?.delta?.reasoning === 'string' && choice.delta.reasoning)) {
+                hasReasoning = true;
+            }
+            const piece = choice?.text ?? choice?.delta?.content ?? obj?.content ?? '';
             if (typeof piece === 'string') delta += piece;
         } catch { /* ignore partial/heartbeat line */ }
     }
-    return { delta, done, error, errorCode, carry: nextCarry };
+    return { delta, hasReasoning, done, error, errorCode, carry: nextCarry };
 }
 
 function waitForReconnectDelay(ms, sig) {
@@ -111,6 +118,9 @@ function createRelayReader({ api, getJobId, onToken, signal, deferAck = false })
             queued = false;
             rawText += parsed.delta;
             onToken?.(splitReasoning(rawText), rawText);
+        } else if (parsed.hasReasoning && !rawText.trim()) {
+            queued = false;
+            onToken?.({ text: '', reasoning: '', inThought: true }, rawText);
         }
         if (parsed.error) {
             throw Object.assign(new Error(parsed.error), {

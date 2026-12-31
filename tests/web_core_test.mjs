@@ -8055,3 +8055,32 @@ test('Wave 3 T3-2a: adaptive undoStack depth cap scales cleanly by story length 
     for (let i = 0; i < 15; i++) store.pushUndoSnapshot({ preclonedMessages: [] });
     assert.equal(store.state.session.undoStack.length, 8, 'T3-2a: 3,000-passage story must floor undoStack at 8');
 });
+
+test('Thinking plumbing (Option A): broadened splitReasoning tags and SSE reasoning/heartbeat detection', () => {
+    assert.equal(splitReasoning('Leading note.\n<channel|>The rain stops.').text, 'The rain stops.');
+    assert.equal(splitReasoning('<|thought|>hidden plan<|thought|>The gate opens.').text, 'The gate opens.');
+    assert.equal(splitReasoning('<thought>check lore</thought>\nLanterns glow.').text, 'Lanterns glow.');
+    assert.equal(splitReasoning('<reasoning>step 1</reasoning>A bell rings.').text, 'A bell rings.');
+    assert.equal(splitReasoning('[THINK]plan beat[/THINK]\nShe steps inside.').text, 'She steps inside.');
+
+    const openMagistral = splitReasoning('[THINK]still thinking...');
+    assert.equal(openMagistral.text, '');
+    assert.equal(openMagistral.inThought, true);
+
+    const openThought = splitReasoning('<thought>checking continuity');
+    assert.equal(openThought.text, '');
+    assert.equal(openThought.inThought, true);
+
+    // parseSseChunk detects separate reasoning_content / reasoning / : thinking heartbeat without leaking prose
+    const rc = parseSseChunk('', 'data: {"choices":[{"delta":{"reasoning_content":"planning"}}]}\n\n');
+    assert.equal(rc.delta, '');
+    assert.equal(rc.hasReasoning, true);
+
+    const orR = parseSseChunk('', 'data: {"choices":[{"delta":{"reasoning":"planning"}}]}\n\n');
+    assert.equal(orR.delta, '');
+    assert.equal(orR.hasReasoning, true);
+
+    const hb = parseSseChunk('', ': thinking\n\n');
+    assert.equal(hb.delta, '');
+    assert.equal(hb.hasReasoning, true);
+});

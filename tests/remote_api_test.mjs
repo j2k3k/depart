@@ -17,6 +17,7 @@ import {
     resolveAndValidateEndpoint,
 } from '../server/security/remote-url.mjs';
 import { createRemoteEngine, mapRemoteUpstreamError } from '../server/relay/remote-api.mjs';
+import { runHelperCompletion } from '../server/relay/llm-backend.mjs';
 import { buildStoryRequest, turnsToChatMessages } from '../shared/prompt-builder.mjs';
 import { SAMPLER_PRESETS } from '../shared/prompt-presets.mjs';
 
@@ -1503,5 +1504,157 @@ test('remote-api: Anthropic Breakpoint #2 uses cumulative prefix length >= 2048 
         assert.equal(typeof sentPayloads[1].messages[0].content, 'string', 'cumulative prefix < 2048 must not attach Breakpoint #2');
     } finally {
         await engine.close();
+    }
+});
+
+test('Thinking plumbing (Option A): provider-safe skip-thinking flags, 400 mandatory-reasoning fallback cache, and remote helper headroom', async () => {
+    // 1. OpenRouter sends reasoning: { enabled: false }, falls back cleanly on mandatory-reasoning 400, and caches
+    const orCalls = [];
+    const orEngine = createRemoteEngine({
+        enabled: true,
+        provider: 'openrouter',
+        protocol: 'openai-chat',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: 'sk-or-test-1234',
+        model: 'deepseek/deepseek-r1',
+    }, {
+        transportFactory: () => ({
+            async openRequest(opts) {
+                const bodyObj = JSON.parse(opts.body.toString('utf8'));
+                orCalls.push(bodyObj);
+                if (bodyObj.reasoning?.enabled === false) {
+                    return {
+                        status: 400,
+                        headers: {},
+                        res: makeMockStream(['{"error":{"message":"Reasoning is mandatory for this model and cannot be disabled."}}']),
+                    };
+                }
+                if (bodyObj.stream) {
+                    return {
+                        status: 200,
+                        headers: {},
+                        res: makeMockStream([
+                            'data: {"choices":[{"delta":{"reasoning":"internal"}}]}\n\n',
+                            'data: {"choices":[{"delta":{"content":"Storm clouds gather."}}]}\n\n',
+                            'data: [DONE]\n\n',
+                        ]),
+                    };
+                }
+                return {
+                    status: 200,
+                    headers: {},
+                    res: makeMockStream([JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] })]),
+                };
+            },
+            destroy() {},
+        }),
+    });
+
+    try {
+        // Streaming call tries reasoning.enabled:false, gets 400, retries without it, and caches
+        const s1 = await orEngine.complete({
+            body: { messages: [{ role: 'user', content: 'Go.' }], stream: true, max_tokens: 550, skip_thinking: true },
+            ctx: { user: 'alice', role: 'admin' },
+        });
+        assert.equal(s1.ok, true);
+        const s1Text = await readWebStreamText(s1.body);
+        assert.ok(s1Text.includes('Storm clouds gather.'));
+        assert.equal(orCalls.length, 2);
+        assert.deepEqual(orCalls[0].reasoning, { enabled: false });
+        assert.equal(orCalls[1].reasoning, undefined);
+
+        // Second call uses cache and omits reasoning on attempt 1
+        const s2 = await orEngine.complete({
+            body: { messages: [{ role: 'user', content: 'Next.' }], stream: true, max_tokens: 550, skip_thinking: true },
+            ctx: { user: 'alice', role: 'admin' },
+        });
+        assert.equal(s2.ok, true);
+        await readWebStreamText(s2.body);
+        assert.equal(orCalls.length, 3);
+        assert.equal(orCalls[2].reasoning, undefined);
+
+        // Optional-reasoning model (different id) still receives reasoning: { enabled: false }
+        const hOpt = await orEngine.complete({
+            body: { model: 'qwen/qwen3-235b', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: true },
+            ctx: { user: 'alice', role: 'admin' },
+            priority: 'bg',
+        });
+        assert.equal(hOpt.ok, true);
+        assert.deepEqual(orCalls[3].reasoning, { enabled: false });
+
+        // runHelperCompletion on always-reasoning model adds bounded thinking headroom and passes skip_thinking: true
+        const helperOut = await runHelperCompletion({
+            engine: orEngine,
+            systemPrompt: 'Return JSON.',
+            prompt: 'Extract.',
+            responseLength: 220,
+            modelName: 'deepseek/deepseek-r1',
+            ctx: { user: 'alice', role: 'admin' },
+        });
+        assert.equal(helperOut.ok, true);
+        assert.equal(orCalls.at(-1).max_tokens, 1244, 'always-reasoning remote helper must receive +1024 headroom');
+    } finally {
+        await orEngine.close();
+    }
+
+    // 2. OpenAI sends reasoning_effort: 'none' for gpt-5, 'low' for o3, and omits for gpt-4.1
+    const oaiCalls = [];
+    const oaiEngine = createRemoteEngine({
+        enabled: true,
+        provider: 'openai',
+        protocol: 'openai-chat',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-oai-test',
+        model: 'gpt-5',
+        helperModel: 'gpt-4.1-mini',
+    }, {
+        transportFactory: () => ({
+            async openRequest(opts) {
+                oaiCalls.push(JSON.parse(opts.body.toString('utf8')));
+                return { status: 200, headers: {}, res: makeMockStream([JSON.stringify({ choices: [{ message: { content: 'ok' } }] })]) };
+            },
+            destroy() {},
+        }),
+    });
+    try {
+        await oaiEngine.complete({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: true }, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(oaiCalls.at(-1).reasoning_effort, 'none');
+        await oaiEngine.complete({ body: { model: 'o3', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: true }, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(oaiCalls.at(-1).reasoning_effort, 'low');
+        await oaiEngine.complete({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: false }, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(oaiCalls.at(-1).reasoning_effort, undefined);
+        const fastHelper = await runHelperCompletion({ engine: oaiEngine, prompt: 'Hi', responseLength: 220, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(fastHelper.ok, true);
+        assert.equal(oaiCalls.at(-1).reasoning_effort, undefined);
+        assert.equal(oaiCalls.at(-1).max_tokens, 220, 'non-reasoning helper keeps exact responseLength');
+    } finally {
+        await oaiEngine.close();
+    }
+
+    // 3. Google Gemini OpenAI-compat sends 'none' for 2.5-flash and 'low' for 2.5-pro / 3.x
+    const gemCalls = [];
+    const gemEngine = createRemoteEngine({
+        enabled: true,
+        provider: 'gemini',
+        protocol: 'openai-chat',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: 'AIza-test',
+        model: 'gemini-2.5-flash',
+    }, {
+        transportFactory: () => ({
+            async openRequest(opts) {
+                gemCalls.push(JSON.parse(opts.body.toString('utf8')));
+                return { status: 200, headers: {}, res: makeMockStream([JSON.stringify({ choices: [{ message: { content: 'ok' } }] })]) };
+            },
+            destroy() {},
+        }),
+    });
+    try {
+        await gemEngine.complete({ body: { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: true }, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(gemCalls.at(-1).reasoning_effort, 'none');
+        await gemEngine.complete({ body: { model: 'gemini-2.5-pro', messages: [{ role: 'user', content: 'Hi' }], stream: false, skip_thinking: true }, ctx: { user: 'a', role: 'admin' } });
+        assert.equal(gemCalls.at(-1).reasoning_effort, 'low');
+    } finally {
+        await gemEngine.close();
     }
 });

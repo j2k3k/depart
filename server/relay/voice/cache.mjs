@@ -23,12 +23,12 @@ export function completedText(chunks) {
         if (data === '[DONE]') { complete = true; break; }
         let choice;
         try { choice = JSON.parse(data).choices?.[0]; } catch { return ''; }
-        if (!choice || choice.index > 0 || choice.reasoning_content || choice.delta?.reasoning_content) return '';
+        if (!choice || choice.index > 0 || choice.reasoning_content || choice.reasoning || choice.delta?.reasoning_content || choice.delta?.reasoning) return '';
         text += choice.text ?? choice.delta?.content ?? '';
         if (text.length > 30000) return '';
         if (choice.finish_reason === 'stop') complete = true;
     }
-    if (!complete || /<think|<\|(?:channel|turn)|<tool_call/i.test(text)) return '';
+    if (!complete || /<think|<\|(?:channel|turn|thought)|<tool_call|<thought|<reasoning|\[THINK\]/i.test(text)) return '';
     return text.trim();
 }
 

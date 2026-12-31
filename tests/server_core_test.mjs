@@ -5964,3 +5964,51 @@ test('Wave 2 T2-3, T2-6, T2-9, T2-10: pre-read headroom skip, openai-compat mult
         fs.promises.readFile = origReadFile;
     }
 });
+
+test('Thinking plumbing (Option A): /api/depart/build-prompt thinking headroom and voice completedText reasoning guards', async (t) => {
+    const { base } = await startTestServer(t, {
+        prefix: 'depart-think-headroom-',
+        makeOptions: (dir) => ({
+            dataRoot: path.join(dir, 'data'),
+            modelsDir: path.join(dir, 'models'),
+            kcpp: { backend: 'koboldcpp', host: '127.0.0.1', port: 59991, protectTries: false },
+        }),
+    });
+    const reqBody = {
+        avatar: 'Narrator.png',
+        file: 'Story',
+        character: { name: 'Narrator', description: 'Calm narrator.' },
+        chat: [{ name: 'Traveler', is_user: true, mes: 'Look around.' }],
+        chatMetadata: {},
+        modelName: 'gemma-4-31b-it.gguf',
+        capabilities: { promptFormat: 'gemma4', thinkingStyle: 'gemma_channel', nCtx: 20480 },
+    };
+
+    const rOff = await fetch(`${base}/api/depart/build-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reqBody, settings: { length: 'auto', skipThinking: true } }),
+    }).then(r => r.json());
+    assert.equal(rOff.params.max_tokens, 550, 'skipThinking: true keeps exact REPLY_TOKENS.auto (550)');
+    assert.equal(rOff.params.max_new_tokens, 550);
+
+    const rOn = await fetch(`${base}/api/depart/build-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reqBody, settings: { length: 'auto', skipThinking: false } }),
+    }).then(r => r.json());
+    assert.equal(rOn.params.max_tokens, 1574, 'skipThinking: false adds +1024 thinking headroom (550 + 1024)');
+    assert.equal(rOn.params.max_new_tokens, 1574);
+
+    const rExplicit = await fetch(`${base}/api/depart/build-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reqBody, maxTokens: 400, settings: { length: 'auto', skipThinking: false } }),
+    }).then(r => r.json());
+    assert.equal(rExplicit.params.max_tokens, 400, 'explicit maxTokens override is preserved verbatim');
+
+    const { completedText } = await import('../server/relay/voice/cache.mjs');
+    assert.equal(completedText([Buffer.from('data: {"choices":[{"delta":{"reasoning":"plan"}}]}\n\ndata: {"choices":[{"delta":{"content":"Hi."}}]}\n\ndata: [DONE]\n\n')]), '');
+    assert.equal(completedText([Buffer.from('data: {"choices":[{"delta":{"content":"[THINK]plan[/THINK]Hi."}}]}\n\ndata: [DONE]\n\n')]), '');
+    assert.equal(completedText([Buffer.from('data: {"choices":[{"delta":{"content":"Hi."}}]}\n\ndata: [DONE]\n\n')]), 'Hi.');
+});

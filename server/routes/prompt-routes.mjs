@@ -267,7 +267,14 @@ export function registerPromptRoutes(router, { tokenizer, getRelay }) {
             } else {
                 maxContext = b.maxContext ?? winPreset.tokens;
             }
-            const rawMaxTokens = b.maxTokens ?? (REPLY_TOKENS[settings.length] || REPLY_TOKENS.auto);
+            const basePresetTokens = REPLY_TOKENS[settings.length] || REPLY_TOKENS.auto;
+            const alwaysReasoningRemote = isRemoteRoute
+                && /(?:^|\/)(?:o[134](?:[-.]|$)|deepseek-reasoner|deepseek-r1|qwq|gemini-2\.5-pro)/i.test(String(effectiveModelName || '').trim());
+            const needsThinkingHeadroom = b.maxTokens === undefined && (
+                alwaysReasoningRemote
+                || (settings.skipThinking === false && (isRemoteRoute || effectiveCapabilities?.thinkingStyle !== 'none'))
+            );
+            const rawMaxTokens = b.maxTokens ?? (basePresetTokens + (needsThinkingHeadroom ? 1024 : 0));
             const maxReplyCap = Math.max(64, Math.min(isRemoteRoute ? (isAdminRole(role) ? 4096 : 2048) : 4096, Math.floor(maxContext / 2)));
             const maxTokens = Math.max(16, Math.min(maxReplyCap, Number(rawMaxTokens) || REPLY_TOKENS.auto));
             const samplers = b.samplers ?? (SAMPLER_PRESETS[settings.style] || SAMPLER_PRESETS.balanced).values;

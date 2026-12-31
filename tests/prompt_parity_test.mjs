@@ -1374,4 +1374,16 @@ test('Wave 3 T3-1: inlineLore defaults on for Remote API, Qwen 4, Llama 3, Mistr
             assert.equal(rTrig.wi.worldInfoAfter, rQuiet.wi.worldInfoAfter, `T3-1 (${cfg.modelName}): Turn 0 worldInfoAfter must stay identical`);
         }
     }
+
+    // Qwen 4 helper requests include the Reasoning effort off header when skipThinking is true
+    const qwen4Helper = buildRawRequest({
+        systemPrompt: 'Return JSON.',
+        prompt: 'Extract facts.',
+        modelName: 'qwen4-35b-a3b.gguf',
+        skipThinking: true,
+    });
+    assert.ok(
+        qwen4Helper.prompt.startsWith('<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'),
+        'buildRawRequest on Qwen 4 must emit the Reasoning effort off header when skipThinking is true',
+    );
 });

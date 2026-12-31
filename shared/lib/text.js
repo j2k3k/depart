@@ -626,27 +626,33 @@ export function findSentenceBreaks(text, { prefix = '', complete = true } = {}) 
 }
 
 /**
- * Separates reasoning blocks (both `<think>...</think>` and Gemma 4 `<|channel>thought...<channel|>`)
- * from story/helper text, returning `{ text, reasoning, inThought }`.
+ * Separates reasoning blocks (Gemma 4 `<|channel>thought...<channel|>`, `<think>...</think>`,
+ * `<|thought|>...<|thought|>`, `<thought>...</thought>`, `<reasoning>...</reasoning>`,
+ * and Mistral `[THINK]...[/THINK]`) from story/helper text, returning `{ text, reasoning, inThought }`.
  */
 export function splitReasoning(raw) {
     let text = String(raw || '');
     const thoughts = [];
     let inThought = false;
+    const capture = (_m, inner) => {
+        if (inner && inner.trim()) thoughts.push(inner.trim());
+        return '';
+    };
 
     // 1. Completed Gemma 4 <|channel>thought...<channel|> blocks first (so mentions of <think> inside them don't truncate story text)
-    text = text.replace(/<\|channel>thought([\s\S]*?)<channel\|>\s*/gi, (_m, inner) => {
-        if (inner.trim()) thoughts.push(inner.trim());
-        return '';
-    });
+    text = text.replace(/<\|channel>thought([\s\S]*?)<channel\|>\s*/gi, capture);
+    // 1b. Stray closing <channel|> (when prompt prefilled <|channel>thought)
+    if (!/<\|channel>thought/i.test(text) && /<channel\|>/i.test(text)) {
+        const closeIdx = text.search(/<channel\|>/i);
+        const leading = text.slice(0, closeIdx).trim();
+        if (leading) thoughts.push(leading);
+        text = text.slice(closeIdx + 10).replace(/^\s+/, '');
+    }
     // 2. Completed <think>...</think> blocks (innermost-first so nested tags never leak)
     const nestedThinkRe = /<think>((?:(?!<think>)[\s\S])*?)<\/think>\s*/gi;
     while (nestedThinkRe.test(text)) {
         nestedThinkRe.lastIndex = 0;
-        text = text.replace(nestedThinkRe, (_m, inner) => {
-            if (inner.trim()) thoughts.push(inner.trim());
-            return '';
-        });
+        text = text.replace(nestedThinkRe, capture);
     }
     // 2b. Stray closing </think> (when prompt prefilled an opening <think>)
     if (!/<think>/i.test(text) && /<\/think>/i.test(text)) {
@@ -655,18 +661,33 @@ export function splitReasoning(raw) {
         if (leading) thoughts.push(leading);
         text = text.slice(closeIdx + 8).replace(/^\s+/, '');
     }
-    // 3. Unclosed <think>... while streaming or truncated
-    const openThink = text.search(/<think>/i);
-    if (openThink >= 0) {
-        thoughts.push(text.slice(openThink + 7).trim());
-        text = text.slice(0, openThink);
-        inThought = true;
+    // 2c. Additional completed reasoning tag formats used by open reasoning models
+    text = text.replace(/<\|thought\|>([\s\S]*?)<\|thought\|>\s*/gi, capture);
+    text = text.replace(/<thought>([\s\S]*?)<\/thought>\s*/gi, capture);
+    text = text.replace(/<reasoning>([\s\S]*?)<\/reasoning>\s*/gi, capture);
+    text = text.replace(/\[THINK\]([\s\S]*?)\[\/THINK\]\s*/gi, capture);
+
+    // 3. Unclosed reasoning blocks while streaming or truncated
+    const openPatterns = [
+        { re: /<think>/i, len: 7 },
+        { re: /<\|channel>thought/i, len: 17 },
+        { re: /<\|thought\|>/i, len: 11 },
+        { re: /<thought>/i, len: 9 },
+        { re: /<reasoning>/i, len: 11 },
+        { re: /\[THINK\]/i, len: 7 },
+    ];
+    let firstOpen = -1;
+    let firstLen = 0;
+    for (const p of openPatterns) {
+        const idx = text.search(p.re);
+        if (idx >= 0 && (firstOpen < 0 || idx < firstOpen)) {
+            firstOpen = idx;
+            firstLen = p.len;
+        }
     }
-    // 4. Unclosed Gemma 4 <|channel>thought... ("<|channel>thought".length === 17)
-    const openGemma = text.search(/<\|channel>thought/i);
-    if (openGemma >= 0) {
-        thoughts.push(text.slice(openGemma + 17).trim());
-        text = text.slice(0, openGemma);
+    if (firstOpen >= 0) {
+        thoughts.push(text.slice(firstOpen + firstLen).trim());
+        text = text.slice(0, firstOpen);
         inThought = true;
     }
 

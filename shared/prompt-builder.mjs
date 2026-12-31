@@ -651,7 +651,7 @@ export function buildRawRequest({
     const rendered = renderPromptTurns(
         { turns, tailText, tailRole: 'assistant', isContinue: false, hadEmptyThink },
         caps,
-        { skipThinking: effectiveSkipThinking, qwen4Profile: 'standard', emptyThinkText: '<think>\n\n</think>\n' },
+        { skipThinking: effectiveSkipThinking, qwen4Profile: 'default', emptyThinkText: '<think>\n\n</think>\n' },
     );
     const finalPrompt = rendered.prompt;
     const appliedGemma = rendered.appliedFormat === 'gemma4';

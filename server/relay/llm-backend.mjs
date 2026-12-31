@@ -685,14 +685,20 @@ export async function runHelperCompletion({
     if (engine.isRemote) {
         const userText = String(prompt || '').trim();
         const sysText = String(systemPrompt || '').trim();
+        const effectiveRemoteModel = String(knownModelName || engine.helperModel || engine.model || '').trim();
+        const alwaysReasoningModel = /(?:^|\/)(?:o[134](?:[-.]|$)|deepseek-reasoner|deepseek-r1|qwq|gemini-2\.5-pro)/i.test(effectiveRemoteModel);
+        const remoteMaxTokens = alwaysReasoningModel
+            ? Math.min(2048, Math.max(responseLength, responseLength + 1024))
+            : responseLength;
         const remoteRes = await engine.complete({
             body: {
                 system: sysText,
                 systemStable: Boolean(sysText),
                 messages: [{ role: 'user', content: userText || 'Respond briefly.' }],
-                max_tokens: responseLength,
+                max_tokens: remoteMaxTokens,
                 temperature,
                 stream: false,
+                skip_thinking: true,
                 jsonMode: Boolean(jsonMode || grammar),
                 ...(knownModelName ? { model: knownModelName } : {}),
             },

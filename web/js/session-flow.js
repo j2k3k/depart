@@ -90,9 +90,10 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                     onQueued: () => {
                         if (store.isCurrent(gen)) turnRunner.beginProgress(pendingWaitLabel());
                     },
-                    onToken: ({ text }) => {
+                    onToken: ({ text, inThought }) => {
                         if (!store.isCurrent(gen)) return;
                         if (text.trim()) turnRunner.endProgress();
+                        else if (inThought) turnRunner.beginProgress('Thinking...');
                         renderer.updateLiveText(applyTurnDelta(slot, text));
                     },
                     onReconnecting: (attempt) => turnRunner.beginProgress(`Reconnecting (${attempt})…`),
@@ -101,10 +102,6 @@ export function createSessionFlow({ ctx, getDeps = null, storyListEl }) {
                 const clean = trimToLastSentence(res.text) || res.text;
                 if (clean) {
                     const full = applyTurnDelta(slot, clean);
-                    if (res.reasoning && slot.msg) {
-                        slot.msg.extra ||= {};
-                        slot.msg.extra.reasoning = res.reasoning;
-                    }
                     const revealDone = renderer.finishLiveReveal(full);
                     await persistCurrentStory().catch(() => {});
                     turnRunner?.clearPendingUserTurn?.();

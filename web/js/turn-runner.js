@@ -697,10 +697,6 @@ export function createTurnRunner({
                 return;
             }
             const combined = applyTurnDelta(slot, finalText);
-            if (slot.msg && result.reasoning) {
-                slot.msg.extra ||= {};
-                slot.msg.extra.reasoning = result.reasoning;
-            }
             store.getMeta().lastPlayedAt = Date.now();
             const revealDone = renderer.finishLiveReveal(combined);
             voices?.onTurnReceived(slot.targetMsgIdx, isSwipe ? 'swipe' : (isExtend ? 'continue' : type), combinedSignal.aborted);
