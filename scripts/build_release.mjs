@@ -16,8 +16,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FORBIDDEN_PATH_RES, auditFiles } from './hygiene-rules.mjs';
-import { runNpmSync } from '../server/platform.mjs';
-import { extractTarGzSafe } from '../server/updater.mjs';
+import { applyUpdate, extractTarGzSafe } from '../server/updater.mjs';
 import { RELAY_PREFIX } from '../shared/lib/constants.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +30,15 @@ const RELEASE_NAME = `${PKG.name}-${PKG.version}`;
 
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(HERE, 'install-manifest.json'), 'utf8'));
 const RELEASE_DIRS = MANIFEST.appDirs;
+const RELEASE_DIR_SET = new Set(MANIFEST.appDirs);
+const RELEASE_FILE_SET = new Set(MANIFEST.appFiles);
 const RELEASE_ROOTS = [...MANIFEST.appDirs, ...MANIFEST.appFiles];
+
+function isCorePackageFile(rel) {
+    const posix = String(rel || '').replace(/\\/g, '/');
+    const top = posix.split('/')[0];
+    return RELEASE_DIR_SET.has(top) || RELEASE_FILE_SET.has(posix);
+}
 
 function walkFiles(baseDir, { roots = [''], skipForbidden = false } = {}) {
     const out = [];
@@ -334,7 +341,10 @@ async function buildAndVerifyImportersAddon({ workRoot, packDest }) {
 
     const tgzName = `depart-importers-${manifest.version}.tgz`;
     const tgzPath = path.join(packDest, tgzName);
-    const tarCreate = spawnSync('tar', ['-czf', tgzPath, '-C', stageRoot, 'importers'], { encoding: 'utf8' });
+    const tarCreate = spawnSync('tar', ['-czf', tgzPath, '-C', stageRoot, 'importers'], {
+        encoding: 'utf8',
+        env: { ...process.env, COPYFILE_DISABLE: '1' },
+    });
     if (tarCreate.status !== 0) {
         throw new Error(`Failed to pack ${tgzName}:\n${tarCreate.stderr || tarCreate.stdout}`);
     }
@@ -367,13 +377,12 @@ async function main() {
     const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-release-'));
     const verifyClone = path.join(workRoot, RELEASE_NAME);
     const fakeHome = path.join(workRoot, 'home');
-    const npmCache = path.join(workRoot, 'npm-cache');
     fs.mkdirSync(fakeHome, { recursive: true });
 
     try {
         // 1-4. Copy clean release tree and verify hygiene, lint, tests, and playable E2E smoke
         copyTree(files, verifyClone);
-        const isolatedEnv = await verifyReleaseTree(verifyClone, {
+        await verifyReleaseTree(verifyClone, {
             files,
             fakeHome,
             label: 'Clean-clone',
@@ -381,42 +390,84 @@ async function main() {
             verbose: true,
         });
 
-        // 5. Verify npm pack allowlist & emit dist/ artifacts (unless --verify-only)
+        // 5. Pack core release tarball strictly from install-manifest roots (preserving package-lock.json & .gitignore,
+        //    which `npm pack` always strips and which Depart's updater requires for `isDepart()` and `npm ci`).
+        const coreFiles = files.filter(isCorePackageFile);
         const packDest = VERIFY_ONLY ? path.join(workRoot, 'pack-out') : path.join(ROOT, 'dist');
         fs.mkdirSync(packDest, { recursive: true });
-        const packArgs = ['pack', '--pack-destination', packDest, '--cache', npmCache];
-        let packOut;
-        try {
-            packOut = runNpmSync(packArgs, { cwd: verifyClone, env: isolatedEnv, encoding: 'utf8' });
-        } catch (err) {
-            throw new Error(`npm pack failed:\n${err?.stderr || err?.stdout || err?.message || err}`);
-        }
-        const tgzName = String(packOut || '').trim().split(/\r?\n/).pop().trim();
+        const tgzName = `${RELEASE_NAME}.tgz`;
         const tgzPath = path.join(packDest, tgzName);
+        const pkgStageRoot = path.join(workRoot, 'pkg-stage');
+        const pkgStageDir = path.join(pkgStageRoot, 'package');
+        copyTree(coreFiles, pkgStageDir);
+        const tarPack = spawnSync('tar', ['-czf', tgzPath, '-C', pkgStageRoot, 'package'], {
+            encoding: 'utf8',
+            env: { ...process.env, COPYFILE_DISABLE: '1' },
+        });
+        if (tarPack.status !== 0) {
+            throw new Error(`tar pack failed:\n${tarPack.stderr || tarPack.stdout}`);
+        }
         assert.ok(fs.existsSync(tgzPath), `Expected packed archive at ${tgzPath}`);
 
-        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(tgzPath)).digest('hex');
-        const sizeMB = (fs.statSync(tgzPath).size / (1024 * 1024)).toFixed(2);
-        console.log(`PASS  npm tarball packed (${tgzName}, ${sizeMB} MB, sha256=${sha256.slice(0, 16)}...)`);
+        const gzBuf = fs.readFileSync(tgzPath);
+        const sha256 = crypto.createHash('sha256').update(gzBuf).digest('hex');
+        const shaLine = `${sha256}  ${tgzName}\n`;
+        const sizeMB = (gzBuf.length / (1024 * 1024)).toFixed(2);
+        console.log(`PASS  release tarball packed (${tgzName}, ${sizeMB} MB, sha256=${sha256.slice(0, 16)}...)`);
 
-        // 5b. Unpack actual tarball and verify hygiene, lint, and playable E2E smoke on the shipped artifact!
+        // 5b. Extract with Depart's exact runtime extractor (`extractTarGzSafe`), verify required files,
+        //     run a real `applyUpdate()` dry-run from a simulated older install, and run lint + playable smoke!
         const unpackRoot = path.join(workRoot, 'unpacked');
         fs.mkdirSync(unpackRoot, { recursive: true });
-        const tarRes = spawnSync('tar', ['-xzf', tgzPath, '-C', unpackRoot], { encoding: 'utf8' });
-        if (tarRes.status !== 0) throw new Error(`Failed to extract ${tgzName}:\n${tarRes.stderr || tarRes.stdout}`);
+        extractTarGzSafe(gzBuf, unpackRoot);
         const unpackedPkg = path.join(unpackRoot, 'package');
-        assert.ok(fs.existsSync(path.join(unpackedPkg, 'package.json')), 'Unpacked tarball missing package/package.json');
+        for (const reqFile of ['package.json', 'package-lock.json', 'bin/depart.mjs', 'server/index.mjs', 'web/index.html']) {
+            assert.ok(fs.existsSync(path.join(unpackedPkg, reqFile)), `Unpacked tarball missing required updater file: package/${reqFile}`);
+        }
+        for (const reqDir of RELEASE_DIRS) {
+            assert.ok(fs.existsSync(path.join(unpackedPkg, reqDir)), `Unpacked tarball missing required directory: package/${reqDir}`);
+        }
         const unpackedFiles = walkFiles(unpackedPkg);
+        assert.equal(unpackedFiles.length, coreFiles.length, `Tarball file count (${unpackedFiles.length}) must match manifest core file count (${coreFiles.length})`);
         await verifyReleaseTree(unpackedPkg, { files: unpackedFiles, fakeHome, label: 'Unpacked tarball' });
-        console.log(`PASS  unpacked .tgz parity verified (${unpackedFiles.length} files, lint + playable smoke)`);
+
+        // Verify Depart's real `applyUpdate()` upgrades a simulated older non-git install cleanly using this exact tarball
+        const simInstall = path.join(workRoot, 'upgrade-sim');
+        copyTree(coreFiles, simInstall);
+        const oldPkg = JSON.parse(fs.readFileSync(path.join(simInstall, 'package.json'), 'utf8'));
+        oldPkg.version = '0.1.0';
+        fs.writeFileSync(path.join(simInstall, 'package.json'), JSON.stringify(oldPkg, null, 2) + '\n');
+        fs.mkdirSync(path.join(simInstall, 'data.noindex'), { recursive: true });
+        fs.writeFileSync(path.join(simInstall, 'data.noindex', 'keep.txt'), 'preserve-user-data');
+        const dlUrl = `https://github.com/j2k3k/depart/releases/download/v${PKG.version}/${tgzName}`;
+        const shaUrl = `${dlUrl}.sha256`;
+        const simRes = await applyUpdate({
+            projectRoot: simInstall,
+            downloadUrl: dlUrl,
+            sha256Url: shaUrl,
+            archiveName: tgzName,
+            targetVersion: PKG.version,
+            targetRef: `v${PKG.version}`,
+            runNpmCi: null,
+            fetchImpl: async (url) => {
+                if (url === dlUrl) return new Response(gzBuf, { status: 200 });
+                if (url === shaUrl) return new Response(shaLine, { status: 200 });
+                return new Response('not found', { status: 404 });
+            },
+        });
+        assert.equal(simRes.ok, true);
+        assert.equal(simRes.version, PKG.version);
+        assert.ok(fs.existsSync(path.join(simInstall, 'package-lock.json')), 'Updated install missing package-lock.json');
+        assert.equal(fs.readFileSync(path.join(simInstall, 'data.noindex', 'keep.txt'), 'utf8'), 'preserve-user-data');
+        console.log(`PASS  unpacked .tgz parity & real applyUpdate() verified (${unpackedFiles.length} files, lint + playable smoke)`);
 
         // 5c. Pack & verify optional External Importers add-on (`depart-importers-<ver>.tgz`, excluded from core bundle)
         const addonArtifact = await buildAndVerifyImportersAddon({ workRoot, packDest });
 
         if (!VERIFY_ONLY) {
             const distFolder = path.join(ROOT, 'dist', RELEASE_NAME);
-            copyTree(files, distFolder);
-            fs.writeFileSync(`${tgzPath}.sha256`, `${sha256}  ${tgzName}\n`);
+            copyTree(coreFiles, distFolder);
+            fs.writeFileSync(`${tgzPath}.sha256`, shaLine);
             if (addonArtifact) {
                 fs.writeFileSync(`${addonArtifact.tgzPath}.sha256`, `${addonArtifact.sha256}  ${addonArtifact.tgzName}\n`);
             }

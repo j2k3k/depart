@@ -438,7 +438,17 @@ export async function checkForUpdates({ projectRoot, repoUrl = DEFAULT_UPDATE_RE
         const cmpRel = compareSemver(ver, local.version);
         if (cmpRel > 0) {
             const assets = Array.isArray(rel.assets) ? rel.assets : [];
-            const tgz = assets.find(a => /\.(?:tgz|tar\.gz)$/i.test(String(a?.name || '')) && a?.browser_download_url);
+            const isCoreAsset = (a) => {
+                const name = String(a?.name || '').trim();
+                return Boolean(a?.browser_download_url) && /^depart-\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\.(?:tgz|tar\.gz)$/i.test(name);
+            };
+            const isFallbackArchive = (a) => {
+                const name = String(a?.name || '').trim();
+                return Boolean(a?.browser_download_url)
+                    && /\.(?:tgz|tar\.gz)$/i.test(name)
+                    && !/^depart-(?:importers|addon)/i.test(name);
+            };
+            const tgz = assets.find(isCoreAsset) || assets.find(isFallbackArchive) || null;
             const sha = tgz
                 ? assets.find(a => a?.browser_download_url && (a.name === `${tgz.name}.sha256` || /^SHA256SUMS(?:\.txt)?$/i.test(String(a.name || ''))))
                 : null;

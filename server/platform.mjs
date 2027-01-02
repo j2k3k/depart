@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { formatHostForUrl, isLoopbackHost, parseLoopbackUrl } from '../shared/lib/loopback.js';
 
 export { formatHostForUrl, isLoopbackHost, parseLoopbackUrl };
@@ -528,33 +528,6 @@ function resolveNpmInvocation({ platform = process.platform, execPath = process.
     const cli = candidates.find(cand => isRegularNpmCli(cand, p, existsSync));
     if (cli) return { cmd: execPath, prefix: [cli], shell: false };
     return { cmd: platform === 'win32' ? 'npm.cmd' : 'npm', prefix: [], shell: platform === 'win32' };
-}
-
-/**
- * Runs an `npm` command synchronously using a verified `npm-cli.js` next to `process.execPath`
- * (avoiding Windows `.cmd` shell quirks and stripping Depart secret env vars).
- */
-export function runNpmSync(args = [], {
-    cwd,
-    timeout = 180_000,
-    stdio = 'pipe',
-    env,
-    encoding = 'utf8',
-    platform = process.platform,
-    execPath = process.execPath,
-    existsSync = fs.existsSync,
-    execFileSyncImpl = execFileSync,
-} = {}) {
-    const inv = resolveNpmInvocation({ platform, execPath, env, existsSync });
-    return execFileSyncImpl(inv.cmd, [...inv.prefix, ...args], {
-        ...(cwd !== undefined ? { cwd } : {}),
-        env: sanitizeNpmEnv(env ?? process.env),
-        timeout,
-        stdio,
-        encoding,
-        windowsHide: true,
-        ...(inv.shell ? { shell: true } : {}),
-    });
 }
 
 /**

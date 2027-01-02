@@ -920,3 +920,62 @@ test('B-CORE-1: install-manifest generatedDirPrefixes, exported parseExpectedSha
     assert.equal(fs.existsSync(freshAddonDir), true, 'fresh .depart-addon-tmp-* dir must not be swept');
     assert.equal(fs.existsSync(path.join(outsideTarget, 'marker.txt')), true, 'symlinked .depart-addon-tmp-* target must never be deleted');
 });
+
+test('Release asset selection skips add-on tarballs even when listed before core depart-<ver>.tgz', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'depart-asset-sel-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const appDir = path.join(tmp, 'app');
+    makeFakeInstall(appDir, { version: '0.1.10', commit: '' });
+
+    // 1. Add-on tarball appears FIRST in GitHub assets list -> must still pick depart-0.1.18.tgz
+    const withBoth = await checkForUpdates({
+        projectRoot: appDir,
+        fetchImpl: async () => new Response(JSON.stringify({
+            tag_name: 'v0.1.18',
+            name: 'Depart v0.1.18',
+            body: 'Release notes',
+            assets: [
+                {
+                    name: 'depart-importers-0.1.18.tgz',
+                    browser_download_url: 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-importers-0.1.18.tgz',
+                },
+                {
+                    name: 'depart-importers-0.1.18.tgz.sha256',
+                    browser_download_url: 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-importers-0.1.18.tgz.sha256',
+                },
+                {
+                    name: 'depart-0.1.18.tgz',
+                    browser_download_url: 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-0.1.18.tgz',
+                },
+                {
+                    name: 'depart-0.1.18.tgz.sha256',
+                    browser_download_url: 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-0.1.18.tgz.sha256',
+                },
+            ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    });
+    assert.equal(withBoth.updateAvailable, true);
+    assert.equal(withBoth.archiveName, 'depart-0.1.18.tgz');
+    assert.equal(withBoth.downloadUrl, 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-0.1.18.tgz');
+    assert.equal(withBoth.sha256Url, 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-0.1.18.tgz.sha256');
+
+    // 2. If only an add-on tarball exists, fall back to tag source tarball rather than downloading the add-on
+    const addonOnly = await checkForUpdates({
+        projectRoot: appDir,
+        fetchImpl: async () => new Response(JSON.stringify({
+            tag_name: 'v0.1.18',
+            name: 'Depart v0.1.18',
+            body: 'Release notes',
+            assets: [
+                {
+                    name: 'depart-importers-0.1.18.tgz',
+                    browser_download_url: 'https://github.com/j2k3k/depart/releases/download/v0.1.18/depart-importers-0.1.18.tgz',
+                },
+            ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    });
+    assert.equal(addonOnly.updateAvailable, true);
+    assert.equal(addonOnly.archiveName, '');
+    assert.equal(addonOnly.downloadUrl, 'https://github.com/j2k3k/depart/archive/refs/tags/v0.1.18.tar.gz');
+    assert.equal(addonOnly.sha256Url, '');
+});
